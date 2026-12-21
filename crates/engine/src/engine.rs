@@ -58,6 +58,10 @@ pub const RETRY_BASE_S: u64 = 5;
 pub const RETRY_MAX_S: u64 = 600;
 /// Maximum activity records kept in memory for doctor/status.
 const MAX_ACTIVITY: usize = 500;
+/// Activity metadata batch flush threshold (events).
+pub(crate) const ACTIVITY_FLUSH_BATCH_SIZE: usize = 25;
+/// Per-participant directory device-key cache TTL (10 minutes).
+pub(crate) const DEVICE_KEYS_CACHE_TTL_MS: u64 = 10 * 60 * 1_000;
 /// Maximum number of grants tracked simultaneously in per-grant rate/repeat/auto-turn maps.
 pub const MAX_TRACKED_GRANTS: usize = 1_024;
 /// Maximum label length for peer-supplied display names / titles in doorbells & cards.
@@ -627,6 +631,14 @@ pub struct AnswerJob {
     pub token: CancellationToken,
 }
 
+/// Grantee-side per-grant backoff ledger for reconnect `SessionConnect` / `RoomHistoryRequest`
+/// probes (`attempts` capped at 5 before server grant reconciliation & local retirement).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantProbeLedgerEntry {
+    pub attempts: u8,
+    pub next_allowed_at: Timestamp,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     pub paused: bool,
@@ -823,6 +835,31 @@ pub struct State {
     /// Per-endpoint async locks serializing `endpoints.ring(...)` + coalesce evaluation so concurrent
     /// rings observe refusals and `DoorbellKind` compatibility accurately (`ASTRA-15`, `F-10`).
     pub endpoint_ring_locks: BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>,
+    /// Timestamp when the relay transitioned away from `Connected` (for brief-reconnect de-amplification).
+    pub last_disconnected_at: Option<Timestamp>,
+    /// Timestamp of the last full REST control-plane sync (`reconcile_on_start`, full reconnect, or safety sync).
+    pub last_full_sync_at: Option<Timestamp>,
+    /// Last control-plane `ServerFrame::Ready.state_rev` that was fully synced.
+    pub last_synced_state_rev: Option<i64>,
+    /// Timestamp of the last `/.well-known/agent-chat` refresh (refreshed on connect + every 6 hours).
+    pub last_server_info_refresh_at: Option<Timestamp>,
+    /// Timestamp of the last own-identity (`/api/v1/me`) cache refresh (refreshed on connect + every 6 hours).
+    pub last_identity_cache_refresh_at: Option<Timestamp>,
+    /// Last published `(transport_key, direct_candidates)` tuple so unchanged presence is never re-sent.
+    pub last_published_presence: Option<(Vec<u8>, Vec<String>)>,
+    /// Timestamp of the last peer presence fetch (rate-limits non-forced fetches to 5 min).
+    pub last_presence_fetch_at: Option<Timestamp>,
+    /// Buffered content-free activity metadata awaiting 60 s or >=25-event batch flush.
+    pub pending_activity_meta: Vec<agentchat_server_contract::ActivityEventDto>,
+    /// Owner-side rate limiter for `Control::GrantRevoked` replies to unauthorized `SessionConnect`
+    /// envelopes (at most 1 per `(grant, sender_device)` per 6 hours).
+    pub grant_revoked_reply_sent: BTreeMap<(GrantId, DeviceId), Timestamp>,
+    /// Grantee-side per-grant retry ledger (`attempts`, `next_allowed_at`) for reconnect probes.
+    pub grant_probe_ledger: BTreeMap<GrantId, GrantProbeLedgerEntry>,
+    /// Per-participant directory device-key cache (`10 min` TTL, invalidated on `Changed("devices")`
+    /// or proof verification failure).
+    pub device_keys_cache:
+        BTreeMap<ParticipantId, (Timestamp, Vec<agentchat_server_contract::DeviceRecord>)>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1145,10 +1182,123 @@ impl Engine {
             duration_ms: 0,
             at,
         };
-        let directory = Arc::clone(&self.inner.directory);
-        self.inner.tasks.spawn(async move {
-            let _ = directory.post_activity_meta(&event).await;
-        });
+        let batch_to_flush: Option<Vec<agentchat_server_contract::ActivityEventDto>> = {
+            let mut st = self.state();
+            if st.pending_activity_meta.len() >= MAX_ACTIVITY {
+                let drop_count = st.pending_activity_meta.len() + 1 - MAX_ACTIVITY;
+                st.pending_activity_meta.drain(..drop_count);
+            }
+            st.pending_activity_meta.push(event);
+            if st.pending_activity_meta.len() >= ACTIVITY_FLUSH_BATCH_SIZE {
+                let take = st
+                    .pending_activity_meta
+                    .len()
+                    .min(ACTIVITY_FLUSH_BATCH_SIZE);
+                Some(st.pending_activity_meta.drain(..take).collect())
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = batch_to_flush {
+            let directory = Arc::clone(&self.inner.directory);
+            self.inner.tasks.spawn(async move {
+                Self::send_activity_batch(directory.as_ref(), &batch).await;
+            });
+        }
+    }
+
+    async fn send_activity_batch(
+        directory: &dyn Directory,
+        events: &[agentchat_server_contract::ActivityEventDto],
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        match directory.post_activity_meta_batch(events).await {
+            Ok(()) => {}
+            Err(DirectoryError::NotImplemented(_) | DirectoryError::NotFound(_)) => {
+                for ev in events {
+                    let _ = directory.post_activity_meta(ev).await;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Flushes any buffered content-free activity metadata to the server (zero HTTP calls when empty).
+    pub async fn flush_activity_meta(&self) {
+        loop {
+            let batch: Vec<agentchat_server_contract::ActivityEventDto> = {
+                let mut st = self.state();
+                if st.pending_activity_meta.is_empty() {
+                    return;
+                }
+                let take = st
+                    .pending_activity_meta
+                    .len()
+                    .min(ACTIVITY_FLUSH_BATCH_SIZE);
+                st.pending_activity_meta.drain(..take).collect()
+            };
+            Self::send_activity_batch(self.inner.directory.as_ref(), &batch).await;
+        }
+    }
+
+    /// Returns cached directory devices for `participant` (10 min TTL), fetching on cache miss or expiry.
+    pub(crate) async fn cached_participant_devices(
+        &self,
+        participant: &ParticipantId,
+    ) -> Result<Vec<agentchat_server_contract::DeviceRecord>, DirectoryError> {
+        let now = self.now();
+        {
+            let st = self.state();
+            if let Some((fetched_at, cached)) = st.device_keys_cache.get(participant)
+                && now.as_millis().saturating_sub(fetched_at.as_millis()) < DEVICE_KEYS_CACHE_TTL_MS
+            {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = self.inner.directory.devices(participant).await?;
+        {
+            let mut st = self.state();
+            if st.device_keys_cache.len() >= MAX_TRACKED_GRANTS
+                && !st.device_keys_cache.contains_key(participant)
+                && let Some(oldest_key) = st
+                    .device_keys_cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                st.device_keys_cache.remove(&oldest_key);
+            }
+            st.device_keys_cache
+                .insert(participant.clone(), (now, fresh.clone()));
+        }
+        Ok(fresh)
+    }
+
+    /// Invalidates cached directory device keys for one participant or all participants.
+    pub(crate) fn invalidate_device_keys_cache(&self, participant: Option<&ParticipantId>) {
+        let mut st = self.state();
+        match participant {
+            Some(p) => {
+                st.device_keys_cache.remove(p);
+            }
+            None => st.device_keys_cache.clear(),
+        }
+    }
+
+    /// Clears sync/presence/device caches on sign-out or server origin change.
+    pub(crate) fn clear_sync_caches(&self) {
+        let mut st = self.state();
+        st.last_disconnected_at = None;
+        st.last_full_sync_at = None;
+        st.last_synced_state_rev = None;
+        st.last_server_info_refresh_at = None;
+        st.last_identity_cache_refresh_at = None;
+        st.last_published_presence = None;
+        st.last_presence_fetch_at = None;
+        st.device_keys_cache.clear();
+        st.grant_revoked_reply_sent.clear();
     }
 
     /// Records a content-free local activity item for desktop views and toast notifications
@@ -1789,6 +1939,15 @@ impl Engine {
     /// Rebuilds the Sessions rows from the store + live endpoints.
     pub async fn refresh_sessions_view(&self) {
         let endpoints = self.inner.endpoints.list().await;
+        self.refresh_sessions_view_with_snapshot(&endpoints).await;
+    }
+
+    /// Rebuilds the Sessions rows from the store + a pre-fetched endpoint snapshot (avoids
+    /// triggering redundant `ConnectorHost::refresh()` passes).
+    pub(crate) async fn refresh_sessions_view_with_snapshot(
+        &self,
+        endpoints: &[agentchat_ports::EndpointSummary],
+    ) {
         let shared = self
             .inner
             .store
@@ -2364,8 +2523,10 @@ impl Engine {
         self.inner.tasks.close();
     }
 
-    /// Waits for spawned background tasks (answer jobs, best-effort posts) to finish.
+    /// Waits for spawned background tasks (answer jobs, best-effort posts) to finish and flushes
+    /// any buffered content-free activity metadata.
     pub async fn drain(&self) {
+        self.flush_activity_meta().await;
         self.inner.tasks.close();
         self.inner.tasks.wait().await;
         self.inner.tasks.reopen();

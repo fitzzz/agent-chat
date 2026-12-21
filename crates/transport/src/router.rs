@@ -398,6 +398,25 @@ impl Link for HybridRouter {
         self.links.relay.is_connected().await
     }
 
+    async fn publish_presence(
+        &self,
+        transport_key: Option<&[u8]>,
+        candidates: &[String],
+    ) -> Result<bool, LinkError> {
+        self.links
+            .relay
+            .publish_presence(transport_key, candidates)
+            .await
+    }
+
+    fn is_push_capable(&self) -> bool {
+        self.links.relay.is_push_capable()
+    }
+
+    fn relay_state_rev(&self) -> Option<i64> {
+        self.links.relay.relay_state_rev()
+    }
+
     fn local_presence(&self) -> Option<(Vec<u8>, Vec<String>)> {
         self.links
             .direct

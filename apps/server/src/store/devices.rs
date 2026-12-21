@@ -36,9 +36,14 @@ pub struct DeviceRow {
 /// How long a device counts as online after its last authenticated request or relay frame.
 pub const ONLINE_WINDOW_MS: i64 = 90_000;
 
-/// How long a device's LAN presence advertisement stays fresh after its last `PUT /presence` or
-/// WebSocket `Presence` frame (independent of normal API traffic or pings).
+/// How long a device's LAN presence advertisement stays fresh after its last `PUT /presence`,
+/// WebSocket `Presence` frame, or in-window keepalive touch (`ONLINE_WINDOW_MS = 90 s`).
 pub const PRESENCE_WINDOW_MS: i64 = ONLINE_WINDOW_MS;
+
+/// Minimum interval between `devices::touch()` database writes (45 s, strictly `<= ONLINE_WINDOW_MS / 2`
+/// so multi-replica deployments never drop live WS-connected devices from `is_online()` or
+/// `has_fresh_presence()`).
+pub const TOUCH_THROTTLE_MS: i64 = 45_000;
 
 impl DeviceRow {
     pub fn device_id(&self) -> laravel::Result<DeviceId> {
@@ -276,11 +281,15 @@ pub async fn update_keys(id: i64, keys: &DevicePublicKeys) -> laravel::Result<()
 }
 
 /// Records LAN presence hints (transport key + direct candidates).
+///
+/// Returns `Ok(true)` when `(transport_key, direct_candidates, presence_at.is_some())` actually
+/// changed compared to the previously stored row, and `Ok(false)` when an identical presence
+/// advertisement was re-published (preventing redundant peer push storms from older clients).
 pub async fn update_presence(
     id: i64,
     transport_key: Option<&B64>,
     direct_candidates: &[String],
-) -> laravel::Result<()> {
+) -> laravel::Result<bool> {
     if direct_candidates.len() > MAX_DIRECT_CANDIDATES
         || direct_candidates
             .iter()
@@ -307,25 +316,155 @@ pub async fn update_presence(
     } else {
         Some(now)
     };
+    let prev = find(id).await?;
+    let changed = prev.as_ref().is_none_or(|row| {
+        row.transport_key != transport_key
+            || row.direct_candidates_json != candidates
+            || row.presence_at.is_some() != presence_at.is_some()
+            || (presence_at.is_some() && !row.has_fresh_presence(now))
+    });
     db::query!(
         "UPDATE devices SET transport_key = {transport_key}, direct_candidates_json = {candidates}, \
          presence_at = {presence_at}, last_seen_at = {now} WHERE id = {id} AND revoked_at IS NULL"
     )
     .update()
     .await?;
-    Ok(())
+    Ok(changed)
 }
 
-/// Marks a device as seen now (throttled to one write per 30 s per device).
+/// Marks a device as seen now (throttled to one write per 45 s per device, strictly within
+/// `ONLINE_WINDOW_MS / 2 = 45 s`) and refreshes `presence_at` in the same single `UPDATE` when
+/// an already-fresh presence advertisement is active (`presence_at IS NOT NULL AND presence_at >=
+/// now - PRESENCE_WINDOW_MS`), keeping WS-connected devices fresh without resurrecting expired or
+/// withdrawn LAN presence (`SV-53`).
 pub async fn touch(id: i64) -> laravel::Result<()> {
     let now = now_ms();
-    let stale = now - 30_000;
+    let stale = now - TOUCH_THROTTLE_MS;
+    let presence_stale = now - PRESENCE_WINDOW_MS;
     db::query!(
-        "UPDATE devices SET last_seen_at = {now} WHERE id = {id} AND last_seen_at < {stale}"
+        "UPDATE devices \
+         SET last_seen_at = {now}, \
+             presence_at = CASE \
+                 WHEN presence_at IS NOT NULL AND presence_at >= {presence_stale} THEN {now} \
+                 ELSE presence_at \
+             END \
+         WHERE id = {id} AND revoked_at IS NULL AND last_seen_at <= {stale}"
     )
     .update()
     .await?;
     Ok(())
+}
+
+fn fnv1a_step(hash: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(FNV_PRIME);
+}
+
+#[derive(db::FromRow)]
+struct SessionStateRevRow {
+    id: i64,
+    answering_mode: String,
+    action_policy: Option<String>,
+    stopped_at: Option<i64>,
+}
+
+#[derive(db::FromRow)]
+struct GrantStateRevRow {
+    id: i64,
+    revoked_at: Option<i64>,
+    muted: bool,
+    grantee_shared_session_id: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct UserSettingsStateRevRow {
+    default_answering_mode: String,
+    allow_own_computer_actions: bool,
+    updated_at: i64,
+}
+
+#[derive(db::FromRow)]
+struct SettingReqStateRevRow {
+    id: i64,
+    status: String,
+    decided_at: Option<i64>,
+}
+
+/// Computes a deterministic 63-bit control-plane state revision for `(user_id, device_id)` across
+/// sessions (including in-place mode/action-policy updates), grants, user settings, and setting
+/// requests, advertised in `ServerFrame::Ready.state_rev` so reconnecting daemons can skip
+/// unchanged REST sync bursts.
+pub async fn state_rev_for_device(user_id: i64, device_id: i64) -> laravel::Result<i64> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+    let sessions: Vec<SessionStateRevRow> = db::query!(
+        "SELECT id, answering_mode, action_policy, stopped_at \
+         FROM shared_sessions WHERE device_id = {device_id} ORDER BY id"
+    )
+    .select_as()
+    .await?;
+    for s in sessions {
+        fnv1a_step(&mut hash, &s.id.to_le_bytes());
+        fnv1a_step(&mut hash, s.answering_mode.as_bytes());
+        fnv1a_step(
+            &mut hash,
+            s.action_policy.as_deref().unwrap_or("").as_bytes(),
+        );
+        fnv1a_step(&mut hash, &s.stopped_at.unwrap_or(-1).to_le_bytes());
+    }
+
+    let grants: Vec<GrantStateRevRow> = db::query!(
+        "SELECT g.id, g.revoked_at, g.muted, g.grantee_shared_session_id \
+         FROM grants g \
+         JOIN shared_sessions s ON s.id = g.shared_session_id \
+         WHERE s.device_id = {device_id} OR g.grantee_user_id = {user_id} \
+         ORDER BY g.id"
+    )
+    .select_as()
+    .await?;
+    for g in grants {
+        fnv1a_step(&mut hash, &g.id.to_le_bytes());
+        fnv1a_step(&mut hash, &g.revoked_at.unwrap_or(-1).to_le_bytes());
+        fnv1a_step(&mut hash, &[u8::from(g.muted)]);
+        fnv1a_step(
+            &mut hash,
+            g.grantee_shared_session_id
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
+    }
+
+    let user_settings: Option<UserSettingsStateRevRow> = db::query!(
+        "SELECT default_answering_mode, allow_own_computer_actions, updated_at \
+         FROM user_settings WHERE user_id = {user_id}"
+    )
+    .select_one_as()
+    .await?;
+    if let Some(us) = user_settings {
+        fnv1a_step(&mut hash, us.default_answering_mode.as_bytes());
+        fnv1a_step(&mut hash, &[u8::from(us.allow_own_computer_actions)]);
+        fnv1a_step(&mut hash, &us.updated_at.to_le_bytes());
+    }
+
+    let reqs: Vec<SettingReqStateRevRow> = db::query!(
+        "SELECT id, status, decided_at FROM setting_requests \
+         WHERE device_id = {device_id} ORDER BY id"
+    )
+    .select_as()
+    .await?;
+    for r in reqs {
+        fnv1a_step(&mut hash, &r.id.to_le_bytes());
+        fnv1a_step(&mut hash, r.status.as_bytes());
+        fnv1a_step(&mut hash, &r.decided_at.unwrap_or(-1).to_le_bytes());
+    }
+
+    Ok(i64::try_from(hash & (i64::MAX as u64)).unwrap_or(0))
 }
 
 /// Revokes a device owned by `user_id` and atomically tears down all of its sessions, shares,

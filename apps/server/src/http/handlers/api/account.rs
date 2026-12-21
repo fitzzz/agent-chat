@@ -20,8 +20,12 @@ use crate::domain::limits::{
 use crate::domain::{clean_label, new_device_id, now_ms, secrets};
 use crate::http::extract::{ApiJson, QueryParams};
 use crate::http::guards::{DeviceUser, transport_allowed};
-use crate::http::support::{clean_os, directory_entries, directory_entry, server_url};
+use crate::http::support::{
+    clean_os, directory_entries, directory_entry, notify_presence_peers, notify_user,
+    notify_users_except_device, server_url,
+};
 use crate::identity::ServerIdentity;
+use crate::relay::hub::Hub;
 use crate::store::{devices, friends, logins, shares, users};
 
 const NO_STORE: [(&str, &str); 1] = [("cache-control", "no-store")];
@@ -89,7 +93,7 @@ pub async fn start_login(request: Request) -> laravel::Result<Response> {
 ///
 /// The bearer token is minted on the first poll after approval, returned exactly once, and
 /// stored only as a SHA-256 hash. Refused over plain HTTP when HTTPS-only mode is active.
-pub async fn poll_login(request: Request) -> laravel::Result<Response> {
+pub async fn poll_login(hub: Inject<Hub>, request: Request) -> laravel::Result<Response> {
     let config = laravel::config();
     if !transport_allowed(&request, config.section::<ServerSettings>()) {
         return Err(laravel::abort_with(
@@ -109,6 +113,7 @@ pub async fn poll_login(request: Request) -> laravel::Result<Response> {
         return Err(laravel::abort_with(404, "unknown device code"));
     };
     let now = now_ms();
+    let mut minted: Option<(i64, i64)> = None;
     let response = match login.status.as_str() {
         logins::CONSUMED => DeviceLoginPollResponse::Expired,
         logins::DENIED => DeviceLoginPollResponse::Denied,
@@ -125,9 +130,19 @@ pub async fn poll_login(request: Request) -> laravel::Result<Response> {
             logins::record_poll(login.id).await?;
             DeviceLoginPollResponse::Pending
         }
-        logins::APPROVED => mint_device(&login).await?,
+        logins::APPROVED => {
+            let (resp, minted_ids) = mint_device(&login).await?;
+            minted = minted_ids;
+            resp
+        }
         _ => DeviceLoginPollResponse::Expired,
     };
+    if let Some((user_id, device_pk)) = minted {
+        let mut peer_ids = friends::visible_peer_ids(user_id).await?;
+        peer_ids.push(user_id);
+        notify_users_except_device(&hub, &peer_ids, Some(device_pk), "devices").await?;
+        notify_user(&hub, user_id, "directory").await?;
+    }
     Ok(Json(response).with_headers(NO_STORE))
 }
 
@@ -140,7 +155,9 @@ async fn parse_body<T: serde::de::DeserializeOwned>(request: Request) -> laravel
         .map_err(|error| laravel::abort_with(422, format!("invalid request body: {error}")))
 }
 
-async fn mint_device(login: &logins::LoginRow) -> laravel::Result<DeviceLoginPollResponse> {
+async fn mint_device(
+    login: &logins::LoginRow,
+) -> laravel::Result<(DeviceLoginPollResponse, Option<(i64, i64)>)> {
     let login_id = login.id;
     let user_id = login
         .user_id
@@ -150,10 +167,10 @@ async fn mint_device(login: &logins::LoginRow) -> laravel::Result<DeviceLoginPol
     let os = login.os.clone();
     laravel::db::transaction(async |_tx| {
         if devices::validate_keys(&keys).is_err() {
-            return Ok(DeviceLoginPollResponse::Expired);
+            return Ok((DeviceLoginPollResponse::Expired, None));
         }
         if !logins::claim_approved(login_id).await? {
-            return Ok(DeviceLoginPollResponse::Expired);
+            return Ok((DeviceLoginPollResponse::Expired, None));
         }
         let user = users::find(user_id).await?.ok_or_else(|| {
             laravel::abort_with(410, "the approving participant no longer exists")
@@ -164,13 +181,16 @@ async fn mint_device(login: &logins::LoginRow) -> laravel::Result<DeviceLoginPol
         let device_pk =
             devices::insert(user.id, &device_id, &device_name, &os, &keys, &token_hash).await?;
         logins::attach_device(login_id, device_pk).await?;
-        Ok(DeviceLoginPollResponse::Approved {
-            participant: user.participant()?,
-            device: device_id,
-            handle: user.handle.clone(),
-            display_name: user.name.clone(),
-            bearer_token: token,
-        })
+        Ok((
+            DeviceLoginPollResponse::Approved {
+                participant: user.participant()?,
+                device: device_id,
+                handle: user.handle.clone(),
+                display_name: user.name.clone(),
+                bearer_token: token,
+            },
+            Some((user.id, device_pk)),
+        ))
     })
     .await
 }
@@ -185,6 +205,7 @@ pub async fn me(
 /// `PUT /api/v1/devices/keys`: KEM rotation. The Ed25519 identity key can never change.
 pub async fn update_keys(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     ApiJson(body): ApiJson<UpdateDeviceKeysRequest>,
 ) -> laravel::Result<NoContent> {
     devices::validate_keys(&body.keys)?;
@@ -195,6 +216,9 @@ pub async fn update_keys(
         ));
     }
     devices::update_keys(me.device_pk(), &body.keys).await?;
+    let mut peer_ids = friends::visible_peer_ids(me.user_pk()).await?;
+    peer_ids.push(me.user_pk());
+    notify_users_except_device(&hub, &peer_ids, Some(me.device_pk()), "devices").await?;
     Ok(NoContent)
 }
 
@@ -254,14 +278,18 @@ pub async fn user_devices(
 /// `PUT /api/v1/presence`
 pub async fn put_presence(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     ApiJson(body): ApiJson<PresenceUpdate>,
 ) -> laravel::Result<NoContent> {
-    devices::update_presence(
+    let changed = devices::update_presence(
         me.device_pk(),
         body.transport_key.as_ref(),
         &body.direct_candidates,
     )
     .await?;
+    if changed {
+        notify_presence_peers(&hub, me.user_pk(), me.device_pk()).await?;
+    }
     Ok(NoContent)
 }
 

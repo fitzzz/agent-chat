@@ -3,11 +3,11 @@
 //! server session & setting-request sync, runtime KEM rotation, LAN presence), and key
 //! publication after KEM rotation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use agentchat_ports::{Reachability, RingAttemptStatus};
-use agentchat_protocol::{B64, DeviceAddr};
+use agentchat_ports::{DirectoryError, Reachability, RingAttemptStatus};
+use agentchat_protocol::{B64, DeviceAddr, ParticipantId};
 use agentchat_server_contract::{PresenceUpdate, UpdateDeviceKeysRequest};
 use agentchat_viewmodel::{ConnectionState, DomainEvent, SetupView};
 use futures_util::StreamExt as _;
@@ -17,12 +17,31 @@ use crate::engine::Engine;
 
 /// Outbox retry / housekeeping tick.
 pub const TICK_MS: u64 = 2_000;
-/// Local pull-based connector discovery refresh period (in ticks = 6 s at default TICK_MS).
+/// Active local pull-based connector discovery refresh period (in ticks = 6 s at default TICK_MS)
+/// when a tray/UI view is subscribed or a ring/hold is pending.
 pub const DISCOVERY_EVERY_TICKS: u64 = 3;
-/// Setting-request, server-session & peer LAN presence sync period (in ticks = 30 s).
+/// Idle local pull-based connector discovery refresh period (in ticks = 30 s at default TICK_MS).
+pub const DISCOVERY_IDLE_EVERY_TICKS: u64 = 15;
+/// Legacy setting-request sync constant (kept exported; runtime uses push-driven 15 m / 60 s).
 pub const SETTINGS_EVERY_TICKS: u64 = 15;
-/// Local SQLite housekeeping prune period (in ticks = 10 min at default TICK_MS).
+/// Degraded (HTTP long-poll / disconnected) fallback sync period (in ticks = 60 s).
+pub const DEGRADED_SYNC_EVERY_TICKS: u64 = 30;
+/// Push-healthy (WS / SSE) safety reconciliation period (in ticks = 15 min, plus jitter).
+pub const PUSH_SAFETY_SYNC_EVERY_TICKS: u64 = 450;
+/// Maximum jitter ticks added to the 15 min push safety reconciliation (up to 90 s).
+const PUSH_SAFETY_JITTER_TICKS: u64 = 45;
+/// Buffered content-free activity metadata flush period (in ticks = 60 s).
+pub const ACTIVITY_FLUSH_EVERY_TICKS: u64 = 30;
+/// Local SQLite housekeeping & KEM maintenance period (in ticks = 10 min at default TICK_MS).
 pub const PRUNE_EVERY_TICKS: u64 = 300;
+/// Refresh cadence for `/.well-known/agent-chat` and `/api/v1/me` (6 hours).
+pub const SERVER_INFO_REFRESH_MS: u64 = 6 * 3_600 * 1_000;
+/// Minimum interval between non-forced peer presence fetches (5 minutes).
+pub const PRESENCE_FETCH_MIN_INTERVAL_MS: u64 = 5 * 60 * 1_000;
+/// Maximum offline duration eligible for brief-reconnect REST sync skipping (60 s).
+pub const BRIEF_RECONNECT_OFFLINE_MAX_MS: u64 = 60_000;
+/// Maximum age of the last full sync eligible for brief-reconnect REST sync skipping (5 min).
+pub const BRIEF_RECONNECT_SYNC_FRESH_MS: u64 = 5 * 60 * 1_000;
 
 /// What `reconcile_on_start` repaired.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,6 +103,7 @@ impl Engine {
         self.load_server_paired_grants().await;
         self.load_pending_server_grant_revokes().await;
         self.load_pending_server_connects().await;
+        self.load_grant_probe_ledger().await;
         self.load_rooms().await;
         self.load_room_history().await;
         self.load_room_relays().await;
@@ -207,6 +227,15 @@ impl Engine {
         }
         self.publish_local_presence().await;
         self.sync_active_peer_presences().await;
+        {
+            let now = self.now();
+            let rev = self.inner.link.relay_state_rev();
+            let mut st = self.state();
+            st.last_full_sync_at = Some(now);
+            if rev.is_some() {
+                st.last_synced_state_rev = rev;
+            }
+        }
         self.refresh_sessions_view().await;
         report
     }
@@ -219,9 +248,11 @@ impl Engine {
         if let Ok(info) = self.inner.directory.server_info().await
             && info.mailbox_ttl_s > 0
         {
+            let now = self.now();
             let mut st = self.state();
             if st.server_info_generation == generation {
                 st.server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+                st.last_server_info_refresh_at = Some(now);
             }
         }
     }
@@ -276,23 +307,66 @@ impl Engine {
         rotated
     }
 
-    /// Publishes this device's LAN transport key and direct candidates to the directory (best effort).
-    pub(crate) async fn publish_local_presence(&self) {
+    /// Publishes this device's LAN transport key and direct candidates (best effort), preferring
+    /// WebSocket `ClientFrame::Presence` when connected and falling back to `PUT /api/v1/presence`
+    /// only for non-WS mode. Skips redundant writes when `(transport_key, direct_candidates)` is
+    /// unchanged unless `force` is true (e.g. startup or fresh connect).
+    pub(crate) async fn publish_local_presence_if_changed(&self, force: bool) {
         let Some((transport_key, direct_candidates)) = self.inner.link.local_presence() else {
             return;
         };
-        let _ = self
+        if !force {
+            let unchanged = self
+                .state()
+                .last_published_presence
+                .as_ref()
+                .is_some_and(|(k, c)| k == &transport_key && c == &direct_candidates);
+            if unchanged {
+                return;
+            }
+        }
+        if matches!(
+            self.inner
+                .link
+                .publish_presence(Some(&transport_key), &direct_candidates)
+                .await,
+            Ok(true)
+        ) {
+            self.state().last_published_presence = Some((transport_key, direct_candidates));
+            return;
+        }
+        if self
             .inner
             .directory
             .publish_presence(&PresenceUpdate {
-                transport_key: Some(B64(transport_key)),
-                direct_candidates,
+                transport_key: Some(B64(transport_key.clone())),
+                direct_candidates: direct_candidates.clone(),
             })
-            .await;
+            .await
+            .is_ok()
+        {
+            self.state().last_published_presence = Some((transport_key, direct_candidates));
+        }
     }
 
-    /// Admits and refreshes LAN presence routes for all pinned peers holding an active grant or share.
-    pub(crate) async fn sync_active_peer_presences(&self) {
+    /// Publishes this device's LAN transport key and direct candidates unconditionally (startup / connect).
+    pub(crate) async fn publish_local_presence(&self) {
+        self.publish_local_presence_if_changed(true).await;
+    }
+
+    /// Admits and refreshes LAN presence routes for all pinned peers holding an active grant or
+    /// share in ONE unfiltered `GET /api/v1/presence` call (falling back to per-participant queries
+    /// on test doubles/older adapters that do not implement `fetch_all_presence`). Non-forced calls
+    /// are rate-limited to once per 5 minutes.
+    pub(crate) async fn sync_active_peer_presences_with_force(&self, force: bool) {
+        let now = self.now();
+        if !force
+            && self.state().last_presence_fetch_at.is_some_and(|t| {
+                now.as_millis().saturating_sub(t.as_millis()) < PRESENCE_FETCH_MIN_INTERVAL_MS
+            })
+        {
+            return;
+        }
         let mut peers: BTreeSet<DeviceAddr> = BTreeSet::new();
         let active_grants = self.active_grants_by_session().await;
         for ids in active_grants.values() {
@@ -312,14 +386,153 @@ impl Engine {
                 }
             }
         }
-        for peer in peers {
-            self.sync_pinned_peer_presence(&peer).await;
+        if peers.is_empty() {
+            return;
+        }
+        self.state().last_presence_fetch_at = Some(now);
+        match self.inner.directory.fetch_all_presence().await {
+            Ok(all) => {
+                for peer in &peers {
+                    let found = all
+                        .iter()
+                        .find(|p| p.participant == peer.participant && p.device == peer.device);
+                    self.apply_pinned_peer_presence(peer, found).await;
+                }
+            }
+            Err(DirectoryError::NotImplemented(_) | DirectoryError::NotFound(_)) => {
+                // Group by participant so we issue at most one request per participant.
+                let mut by_participant: BTreeMap<ParticipantId, Vec<DeviceAddr>> = BTreeMap::new();
+                for peer in peers {
+                    by_participant
+                        .entry(peer.participant.clone())
+                        .or_default()
+                        .push(peer);
+                }
+                for (participant, participant_peers) in by_participant {
+                    let Ok(presences) = self.inner.directory.fetch_presence(&participant).await
+                    else {
+                        continue;
+                    };
+                    for peer in &participant_peers {
+                        let found = presences.iter().find(|p| p.device == peer.device);
+                        self.apply_pinned_peer_presence(peer, found).await;
+                    }
+                }
+            }
+            Err(_) => {}
         }
     }
 
+    /// Refreshes LAN presence routes for all active peers unconditionally (startup / connect / push).
+    pub(crate) async fn sync_active_peer_presences(&self) {
+        self.sync_active_peer_presences_with_force(true).await;
+    }
+
+    /// Routes server-pushed `Changed { what }` notices to the narrowest local refresh handler.
+    pub async fn handle_change_notice(&self, notice: &str) {
+        match notice {
+            "sessions" | "grants" | "settings" => {
+                let _ = self.sync_server_sessions().await;
+            }
+            "setting_requests" => {
+                let _ = self.sync_setting_requests().await;
+            }
+            "presence" => {
+                self.sync_active_peer_presences_with_force(true).await;
+            }
+            "directory" => {
+                self.refresh_own_identity_cache().await;
+            }
+            "devices" => {
+                self.invalidate_device_keys_cache(None);
+            }
+            _ => {
+                self.invalidate_device_keys_cache(None);
+                let _ = self.sync_server_sessions().await;
+                let _ = self.sync_setting_requests().await;
+            }
+        }
+    }
+
+    /// Handles relay transition to `ConnectionState::Connected`, skipping the multi-endpoint REST
+    /// sync burst when `Ready.state_rev` matches the last synced revision OR on a brief (<60 s)
+    /// reconnect with a recent (<5 min) full sync, while always running local outbox/inbox/turn work.
+    pub async fn handle_reconnect(&self) {
+        let now = self.now();
+        let current_rev = self.inner.link.relay_state_rev();
+        let (skip_rest_burst, need_identity_refresh) = {
+            let st = self.state();
+            let rev_matches = current_rev.is_some() && current_rev == st.last_synced_state_rev;
+            let brief_reconnect = st.last_disconnected_at.is_some_and(|d| {
+                now.as_millis().saturating_sub(d.as_millis()) < BRIEF_RECONNECT_OFFLINE_MAX_MS
+            }) && st.last_full_sync_at.is_some_and(|s| {
+                now.as_millis().saturating_sub(s.as_millis()) < BRIEF_RECONNECT_SYNC_FRESH_MS
+            });
+            let id_stale = st.last_identity_cache_refresh_at.is_none_or(|t| {
+                now.as_millis().saturating_sub(t.as_millis()) >= SERVER_INFO_REFRESH_MS
+            });
+            (rev_matches || brief_reconnect, id_stale)
+        };
+
+        if !skip_rest_burst {
+            // `F-13`: Reset cached server TTL and bump generation before discovery
+            // so an in-place relay downgrade safely falls back to 72 h on failure.
+            {
+                let mut st = self.state();
+                st.server_mailbox_ttl_s = None;
+                st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            }
+            self.refresh_server_info().await;
+            if need_identity_refresh {
+                self.refresh_own_identity_cache().await;
+            }
+            let _ = self.sync_server_sessions().await;
+            let _ = self.sync_setting_requests().await;
+            self.publish_local_presence_if_changed(true).await;
+            self.sync_active_peer_presences_with_force(true).await;
+            let mut st = self.state();
+            st.last_full_sync_at = Some(self.now());
+            if current_rev.is_some() {
+                st.last_synced_state_rev = current_rev;
+            }
+        } else {
+            self.publish_local_presence_if_changed(false).await;
+        }
+
+        if self.inner.identity.keys_unpublished() {
+            self.publish_device_keys().await;
+        }
+        self.expire_confined_turns().await;
+        self.resume_pending_room_relays().await;
+        self.retry_outbox().await;
+        if !self.state().pending_inbox_ids.is_empty() {
+            let _ = self.resume_pending_inbox().await;
+        }
+        if !self.state().pending_loopback_ids.is_empty() {
+            let _ = self.resume_pending_loopback().await;
+        }
+        self.reannounce_room_caps(true).await;
+        self.reannounce_host_room_caps(true).await;
+        self.request_room_history_catchup_all().await;
+    }
+
+    fn has_pending_ring(&self) -> bool {
+        let st = self.state();
+        !st.live_deliveries.is_empty()
+            || !st.live_turn_reservations.is_empty()
+            || !st.pending_hook_proof.is_empty()
+            || !st.startup_ring_endpoints.is_empty()
+            || !st.holds.is_empty()
+    }
+
     fn apply_connection_state(&self, next: ConnectionState) -> bool {
+        let now = self.now();
         let mut st = self.state();
-        let changed = st.connection != Some(next);
+        let prev = st.connection;
+        let changed = prev != Some(next);
+        if prev == Some(ConnectionState::Connected) && next != ConnectionState::Connected {
+            st.last_disconnected_at = Some(now);
+        }
         st.connection = Some(next);
         drop(st);
         if changed {
@@ -354,6 +567,10 @@ impl Engine {
         let mut liveness = self.inner.link.liveness();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut n: u64 = 0;
+        let mut ticks_since_discovery: u64 = 0;
+        let mut ticks_since_sync: u64 = 0;
+        let safety_sync_every =
+            PUSH_SAFETY_SYNC_EVERY_TICKS + (self.inner.ids.u64() % PUSH_SAFETY_JITTER_TICKS);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -372,7 +589,10 @@ impl Engine {
                     None => break,
                 },
                 item = changes.next(), if changes_open => match item {
-                    Some(_) => self.refresh_sessions_view().await,
+                    Some(_) => {
+                        let snapshot = self.inner.endpoints.cached_list().await;
+                        self.refresh_sessions_view_with_snapshot(&snapshot).await;
+                    }
                     None => changes_open = false,
                 },
                 notice = async {
@@ -381,10 +601,7 @@ impl Engine {
                         None => std::future::pending().await,
                     }
                 }, if link_changes.is_some() => match notice {
-                    Some(_) => {
-                        let _ = self.sync_server_sessions().await;
-                        let _ = self.sync_setting_requests().await;
-                    }
+                    Some(what) => self.handle_change_notice(&what).await,
                     None => link_changes = None,
                 },
                 reach = async {
@@ -397,40 +614,16 @@ impl Engine {
                         let next = reachability_to_connection(reach);
                         let changed = self.apply_connection_state(next);
                         if changed && next == ConnectionState::Connected {
-                            // `F-13`: Reset cached server TTL and bump generation before discovery
-                            // so an in-place relay downgrade safely falls back to 72 h on failure.
-                            {
-                                let mut st = self.state();
-                                st.server_mailbox_ttl_s = None;
-                                st.server_info_generation =
-                                    st.server_info_generation.wrapping_add(1);
-                            }
-                            self.refresh_server_info().await;
-                            let _ = self.sync_server_sessions().await;
-                            let _ = self.sync_setting_requests().await;
-                            self.publish_local_presence().await;
-                            self.sync_active_peer_presences().await;
-                            if self.inner.identity.keys_unpublished() {
-                                self.publish_device_keys().await;
-                            }
-                            self.expire_confined_turns().await;
-                            self.resume_pending_room_relays().await;
-                            self.retry_outbox().await;
-                            if !self.state().pending_inbox_ids.is_empty() {
-                                let _ = self.resume_pending_inbox().await;
-                            }
-                            if !self.state().pending_loopback_ids.is_empty() {
-                                let _ = self.resume_pending_loopback().await;
-                            }
-                            self.reannounce_room_caps(true).await;
-                            self.reannounce_host_room_caps(true).await;
-                            self.request_room_history_catchup_all().await;
+                            self.handle_reconnect().await;
+                            ticks_since_sync = 0;
                         }
                     }
                     None => liveness = None,
                 },
                 _ = tick.tick() => {
                     n = n.wrapping_add(1);
+                    ticks_since_discovery = ticks_since_discovery.saturating_add(1);
+                    ticks_since_sync = ticks_since_sync.saturating_add(1);
                     self.expire_confined_turns().await;
                     self.resume_pending_room_relays().await;
                     self.retry_outbox().await;
@@ -440,21 +633,69 @@ impl Engine {
                     if !self.state().pending_loopback_ids.is_empty() {
                         let _ = self.resume_pending_loopback().await;
                     }
-                    let _ = self.maybe_rotate_kem().await;
-                    if n % DISCOVERY_EVERY_TICKS == 1 {
+                    // Adaptive local discovery: 6 s when a UI view is subscribed or a ring/hold
+                    // is pending; 30 s when idle. Fetch ONE snapshot for both reap and view rebuild.
+                    let discovery_every =
+                        if self.inner.views.receiver_count() > 0 || self.has_pending_ring() {
+                            DISCOVERY_EVERY_TICKS
+                        } else {
+                            DISCOVERY_IDLE_EVERY_TICKS
+                        };
+                    if ticks_since_discovery >= discovery_every {
+                        ticks_since_discovery = 0;
                         self.prune_stale_hook_proofs().await;
-                        self.reap_dead_sessions().await;
-                        self.refresh_sessions_view().await;
+                        let snapshot = self.inner.endpoints.list().await;
+                        self.reap_dead_sessions_with_snapshot(&snapshot).await;
+                        self.refresh_sessions_view_with_snapshot(&snapshot).await;
                     }
-                    if n % SETTINGS_EVERY_TICKS == 1 {
-                        self.refresh_server_info().await;
-                        self.refresh_own_identity_cache().await;
+                    // Flush buffered activity metadata every 60 s (zero HTTP calls when empty).
+                    if n.is_multiple_of(ACTIVITY_FLUSH_EVERY_TICKS) {
+                        self.flush_activity_meta().await;
+                    }
+                    // Push-driven sync: skip 30 s REST polling behind healthy WS/SSE push;
+                    // run jittered 15 min safety sync when push-healthy, or 60 s when degraded.
+                    let is_push_healthy = self.state().connection
+                        == Some(ConnectionState::Connected)
+                        && self.inner.link.is_push_capable();
+                    let sync_every = if is_push_healthy {
+                        safety_sync_every
+                    } else {
+                        DEGRADED_SYNC_EVERY_TICKS
+                    };
+                    if ticks_since_sync >= sync_every {
+                        ticks_since_sync = 0;
+                        let now = self.now();
+                        let (refresh_info, refresh_identity) = {
+                            let st = self.state();
+                            let info_stale = st.last_server_info_refresh_at.is_none_or(|t| {
+                                now.as_millis().saturating_sub(t.as_millis()) >= SERVER_INFO_REFRESH_MS
+                            });
+                            let id_stale = st.last_identity_cache_refresh_at.is_none_or(|t| {
+                                now.as_millis().saturating_sub(t.as_millis()) >= SERVER_INFO_REFRESH_MS
+                            });
+                            (info_stale, id_stale)
+                        };
+                        if refresh_info {
+                            self.refresh_server_info().await;
+                        }
+                        if refresh_identity {
+                            self.refresh_own_identity_cache().await;
+                        }
                         let _ = self.sync_server_sessions().await;
                         let _ = self.sync_setting_requests().await;
-                        self.publish_local_presence().await;
-                        self.sync_active_peer_presences().await;
+                        self.publish_local_presence_if_changed(false).await;
+                        if !is_push_healthy {
+                            self.sync_active_peer_presences_with_force(false).await;
+                        }
+                        let rev = self.inner.link.relay_state_rev();
+                        let mut st = self.state();
+                        st.last_full_sync_at = Some(self.now());
+                        if rev.is_some() {
+                            st.last_synced_state_rev = rev;
+                        }
                     }
                     if n.is_multiple_of(PRUNE_EVERY_TICKS) {
+                        let _ = self.maybe_rotate_kem().await;
                         let _ = self.inner.store.prune(self.now()).await;
                         self.sweep_expired_room_relays().await;
                         self.prune_terminal_tickets();

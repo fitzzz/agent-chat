@@ -281,9 +281,11 @@ fn load_ws_descriptor(env: &ConnectorEnv) -> Option<ControlEndpoint> {
     if let Some(pid_raw) = val.get("pid").and_then(Value::as_u64) {
         let target_pid = u32::try_from(pid_raw).ok()?;
         let started_opt = val.get("started_at_ms").and_then(Value::as_u64);
-        let live = env.processes.list_processes().into_iter().any(|info| {
-            info.pid.0 == target_pid && started_opt.is_none_or(|s| info.started_at_ms == s)
-        });
+        let pid = serde_json::from_value(json!(target_pid)).ok()?;
+        let live = env
+            .processes
+            .info(pid)
+            .is_some_and(|info| started_opt.is_none_or(|s| info.started_at_ms == s));
         if !live {
             return None;
         }

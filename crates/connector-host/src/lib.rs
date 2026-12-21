@@ -689,27 +689,40 @@ impl ConnectorHost {
             }
         }
         let graph = SessionGraph::build(candidates, self.env.processes.as_ref());
+        let summaries = self.summaries_of(&graph);
         let changed: Vec<EndpointId> = {
             let old = read(&self.graph);
+            let old_summaries: BTreeMap<EndpointId, EndpointSummary> = self
+                .summaries_of(&old)
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect();
             let mut ids: BTreeSet<EndpointId> = BTreeSet::new();
-            for ep in graph.endpoints() {
-                if old.get(&ep.id) != Some(ep) {
-                    ids.insert(ep.id.clone());
+            for summary in &summaries {
+                if old_summaries.get(&summary.id) != Some(summary) {
+                    ids.insert(summary.id.clone());
                 }
             }
-            for ep in old.endpoints() {
-                if graph.get(&ep.id).is_none() {
-                    ids.insert(ep.id.clone());
+            for id in old_summaries.keys() {
+                if graph.get(id).is_none() {
+                    ids.insert(id.clone());
                 }
             }
             ids.into_iter().collect()
         };
-        let summaries = self.summaries_of(&graph);
         *write(&self.graph) = graph;
         for id in changed {
             let _ = self.changes.send(id);
         }
         summaries
+    }
+
+    /// Returns endpoint summaries from the most recently built `SessionGraph` without re-running
+    /// connector discovery (used by change-event view rebuilds to avoid self-triggering loops).
+    #[must_use]
+    pub fn cached_summaries(&self) -> Vec<EndpointSummary> {
+        let graph = read(&self.graph);
+        self.summaries_of(&graph)
     }
 
     fn listener_wake_allowed(&self, ep: &GraphEndpoint) -> bool {
@@ -1351,6 +1364,10 @@ async fn ring_from_step2(
 impl Endpoints for ConnectorHost {
     async fn list(&self) -> Vec<EndpointSummary> {
         self.refresh().await
+    }
+
+    async fn cached_list(&self) -> Vec<EndpointSummary> {
+        self.cached_summaries()
     }
 
     /// Kernel-PID MCP binding (Law L9): fails closed (`None`) when `peer` is absent or descends

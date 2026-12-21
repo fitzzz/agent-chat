@@ -21,6 +21,14 @@ use super::{
 use crate::engine::{Direction, Engine, EngineError, Ticket};
 use crate::pipeline::outbound::SendOutcome;
 
+/// Decision from the per-grant reconnect probe backoff ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantProbeDecision {
+    Send,
+    Backoff,
+    NeedsReconcile,
+}
+
 /// Encrypted `SecretStore` key persisting accepted-but-unpaired grant expiries (`T-12`).
 pub const GRANT_EXPIRIES_SECRET_KEY: &str = "agentchat/grant-expiries";
 const GRANT_EXPIRIES_AAD: &[u8] = b"agentchat/v1/grant-expiries";
@@ -43,6 +51,25 @@ const PENDING_GRANT_REVOKES_AAD: &[u8] = b"agentchat/v1/pending-grant-revokes";
 
 /// Encrypted `SecretStore` key persisting pending server `POST /api/v1/grants/{grant}/connect` retries (`T-18`).
 pub const PENDING_SERVER_CONNECTS_SECRET_KEY: &str = "agentchat/pending-server-connects";
+
+/// Encrypted `SecretStore` key persisting grantee-side reconnect probe backoff ledger.
+pub const GRANT_PROBE_LEDGER_SECRET_KEY: &str = "agentchat/grant-probe-ledger";
+const GRANT_PROBE_LEDGER_AAD: &[u8] = b"agentchat/v1/grant-probe-ledger";
+
+/// Maximum unanswered reconnect probe attempts before reconciling against `GET /api/v1/grants`
+/// and locally retiring any grant absent from the server's active set.
+pub(crate) const GRANT_PROBE_MAX_ATTEMPTS: u8 = 5;
+
+/// Exponential backoff delay (seconds) after `attempts` unanswered probes: `5m -> 30m -> 2h -> 24h`.
+pub(crate) const fn grant_probe_backoff_s(attempts: u8) -> u64 {
+    match attempts {
+        0 => 0,
+        1 => 5 * 60,
+        2 => 30 * 60,
+        3 => 2 * 3_600,
+        _ => 24 * 3_600,
+    }
+}
 const PENDING_SERVER_CONNECTS_AAD: &[u8] = b"agentchat/v1/pending-server-connects";
 
 /// Maximum capability tokens retained per grant in `peer_grant_caps` (`F-12`).
@@ -87,6 +114,14 @@ struct StoredPeerGrantCaps {
 enum StoredPeerGrantCapsWire {
     Scoped(StoredPeerGrantCaps),
     Legacy(BTreeMap<GrantId, BTreeSet<String>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReannounceOutcome {
+    Skipped,
+    DeliveredLive,
+    Attempted,
+    RelayRejected,
 }
 
 impl Engine {
@@ -638,16 +673,15 @@ impl Engine {
     }
 
     /// Sends one `Control::SessionConnect` advertising `local_wire_caps()` for a single active
-    /// remote guest `ReceivedShareRecord` (never for an owner's reverse route). Returns `true`
-    /// iff `SendOutcome::Sent { delivered_live: true, .. }`.
+    /// remote guest `ReceivedShareRecord` (never for an owner's reverse route).
     async fn send_session_connect_reannounce(
         &self,
         record: &agentchat_ports::ReceivedShareRecord,
         now: Timestamp,
-    ) -> bool {
+    ) -> ReannounceOutcome {
         let me = self.me();
         if record.owner == me {
-            return false;
+            return ReannounceOutcome::Skipped;
         }
         let is_revoked_or_owner_reverse = {
             let st = self.state();
@@ -660,13 +694,13 @@ impl Engine {
                     .any(|hr| hr.members.contains_key(&record.grant))
         };
         if is_revoked_or_owner_reverse || self.is_received_share_expired(record, now).await {
-            return false;
+            return ReannounceOutcome::Skipped;
         }
         let Ok(Some(local_grant)) = self.inner.store.grant(&record.grant).await else {
-            return false;
+            return ReannounceOutcome::Skipped;
         };
         if local_grant.revoked {
-            return false;
+            return ReannounceOutcome::Skipped;
         }
         let Ok(Some(local_session)) = self
             .inner
@@ -674,18 +708,18 @@ impl Engine {
             .get_shared_session(&local_grant.session)
             .await
         else {
-            return false;
+            return ReannounceOutcome::Skipped;
         };
         // `T-24` (`AST-046`): Allow dual-role endpoints (hosting a share with
         // `is_grantee == false` while also holding a matching active `ReceivedShare`).
         if local_session.stopped {
-            return false;
+            return ReannounceOutcome::Skipped;
         }
         let Ok(Some(owner_pin)) = self.inner.store.get_pinned_device(&record.owner).await else {
-            return false;
+            return ReannounceOutcome::Skipped;
         };
         if owner_pin.revoked {
-            return false;
+            return ReannounceOutcome::Skipped;
         }
         let proof = match self.load_grant_key(&record.grant).await {
             Some(key) => agentchat_crypto::share_link_proof(
@@ -715,14 +749,19 @@ impl Engine {
                 caps: crate::room::local_wire_caps(),
             }),
         };
-        matches!(
-            self.send_body(&record.owner, &record.grant, body, false)
-                .await,
+        match self
+            .send_body(&record.owner, &record.grant, body, false)
+            .await
+        {
             Ok(SendOutcome::Sent {
                 delivered_live: true,
                 ..
-            })
-        )
+            }) => ReannounceOutcome::DeliveredLive,
+            Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized | ReasonCode::Expired)) => {
+                ReannounceOutcome::RelayRejected
+            }
+            _ => ReannounceOutcome::Attempted,
+        }
     }
 
     /// Immediately re-announces `local_wire_caps()` for a single active remote guest grant (used
@@ -735,7 +774,9 @@ impl Engine {
         let Some(record) = received.into_iter().find(|r| &r.grant == grant) else {
             return;
         };
-        if self.send_session_connect_reannounce(&record, now).await {
+        if self.send_session_connect_reannounce(&record, now).await
+            == ReannounceOutcome::DeliveredLive
+        {
             let target_caps: BTreeSet<String> =
                 crate::room::local_wire_caps().into_iter().collect();
             {
@@ -756,22 +797,32 @@ impl Engine {
     /// - pre-existing `v0.128..v0.132` upgraded rooms & 1:1 shares (`announced_wire_caps` incomplete);
     /// - guest-upgraded-first / host-rolled-back-then-re-upgraded (`peer_grant_caps` lacks `ttl_7d_v1`);
     /// - guest-rolled-back-then-re-upgraded (re-announces once per daemon start, `F-04` / `F-05`).
+    ///
+    /// Reconnect probes are gated by the per-grant exponential backoff ledger (`5m -> 30m -> 2h ->
+    /// 24h`) with a 5-strike cap that reconciles against `GET /api/v1/grants` and locally retires
+    /// dead/revoked grants so WS reconnects never cause a `SessionConnect` storm.
     pub(crate) async fn reannounce_room_caps(&self, on_reconnect: bool) {
         let now = self.now();
         let target_caps: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
-        let (announced_wire, boot_announced, peer_caps) = {
+        let (announced_wire, boot_announced, peer_caps, revoked_received) = {
             let st = self.state();
             (
                 st.announced_wire_caps.clone(),
                 st.boot_announced_wire_caps.clone(),
                 st.peer_grant_caps.clone(),
+                st.revoked_received.clone(),
             )
         };
         let Ok(received) = self.inner.store.list_received_shares().await else {
             return;
         };
         let mut newly_announced = Vec::new();
+        let mut reconcile_candidates = Vec::new();
+        let mut ledger_dirty = false;
         for record in received {
+            if revoked_received.contains(&record.grant) {
+                continue;
+            }
             let announced_ok = announced_wire
                 .get(&record.grant)
                 .is_some_and(|c| target_caps.is_subset(c));
@@ -783,8 +834,33 @@ impl Engine {
             if !should_send {
                 continue;
             }
-            if self.send_session_connect_reannounce(&record, now).await {
-                newly_announced.push(record.grant);
+            match self.check_grant_probe_allowed(&record.grant, now) {
+                GrantProbeDecision::Send => {
+                    match self.send_session_connect_reannounce(&record, now).await {
+                        ReannounceOutcome::Skipped => {}
+                        ReannounceOutcome::DeliveredLive => {
+                            newly_announced.push(record.grant.clone());
+                            if self.record_grant_probe_attempt(&record.grant, now) {
+                                ledger_dirty = true;
+                            }
+                        }
+                        ReannounceOutcome::Attempted => {
+                            if self.record_grant_probe_attempt(&record.grant, now) {
+                                ledger_dirty = true;
+                            }
+                        }
+                        ReannounceOutcome::RelayRejected => {
+                            if self.record_grant_probe_attempt(&record.grant, now) {
+                                ledger_dirty = true;
+                            }
+                            reconcile_candidates.push(record.grant.clone());
+                        }
+                    }
+                }
+                GrantProbeDecision::Backoff => {}
+                GrantProbeDecision::NeedsReconcile => {
+                    reconcile_candidates.push(record.grant.clone());
+                }
             }
         }
         if !newly_announced.is_empty() {
@@ -801,6 +877,212 @@ impl Engine {
             }
             self.persist_rooms().await;
         }
+        if ledger_dirty {
+            self.persist_grant_probe_ledger().await;
+        }
+        if !reconcile_candidates.is_empty() {
+            self.reconcile_unanswered_grants(&reconcile_candidates, now)
+                .await;
+        }
+    }
+
+    pub(crate) async fn load_grant_probe_ledger(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        if let Some(map) = self
+            .get_encrypted_secret::<BTreeMap<GrantId, crate::engine::GrantProbeLedgerEntry>>(
+                GRANT_PROBE_LEDGER_SECRET_KEY,
+                GRANT_PROBE_LEDGER_AAD,
+            )
+            .await
+        {
+            let mut st = self.state();
+            for (g, entry) in map {
+                st.grant_probe_ledger.entry(g).or_insert(entry);
+            }
+        }
+    }
+
+    pub(crate) async fn persist_grant_probe_ledger(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.state().grant_probe_ledger.clone();
+        if snapshot.is_empty() {
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .delete(GRANT_PROBE_LEDGER_SECRET_KEY)
+                .await;
+            return;
+        }
+        let _ = self
+            .put_encrypted_secret(
+                GRANT_PROBE_LEDGER_SECRET_KEY,
+                GRANT_PROBE_LEDGER_AAD,
+                &snapshot,
+            )
+            .await;
+    }
+
+    /// Resets a grant's reconnect probe backoff ledger once the peer answers (e.g. `Receipt`,
+    /// `PeerCaps`, `RoomState`, `RoomHistoryReplay`, `ShareAccept`).
+    pub(crate) async fn clear_grant_probe_ledger(&self, grant: &GrantId) {
+        let removed = self.state().grant_probe_ledger.remove(grant).is_some();
+        if removed {
+            self.persist_grant_probe_ledger().await;
+        }
+    }
+
+    pub(crate) fn check_grant_probe_allowed(
+        &self,
+        grant: &GrantId,
+        now: Timestamp,
+    ) -> GrantProbeDecision {
+        let st = self.state();
+        let Some(entry) = st.grant_probe_ledger.get(grant) else {
+            return GrantProbeDecision::Send;
+        };
+        if entry.attempts >= GRANT_PROBE_MAX_ATTEMPTS {
+            if now >= entry.next_allowed_at {
+                GrantProbeDecision::NeedsReconcile
+            } else {
+                GrantProbeDecision::Backoff
+            }
+        } else if now < entry.next_allowed_at {
+            GrantProbeDecision::Backoff
+        } else {
+            GrantProbeDecision::Send
+        }
+    }
+
+    /// Records one outbound reconnect probe attempt and advances its exponential backoff window.
+    pub(crate) fn record_grant_probe_attempt(&self, grant: &GrantId, now: Timestamp) -> bool {
+        let mut st = self.state();
+        if st.grant_probe_ledger.len() >= crate::engine::MAX_TRACKED_GRANTS
+            && !st.grant_probe_ledger.contains_key(grant)
+            && let Some(oldest) = st
+                .grant_probe_ledger
+                .iter()
+                .min_by_key(|(_, e)| e.next_allowed_at)
+                .map(|(k, _)| k.clone())
+        {
+            st.grant_probe_ledger.remove(&oldest);
+        }
+        let entry = st.grant_probe_ledger.entry(grant.clone()).or_default();
+        entry.attempts = entry.attempts.saturating_add(1);
+        let delay_s = grant_probe_backoff_s(entry.attempts);
+        // Once the 5-strike cap is reached, allow immediate server grant reconciliation on the
+        // next check (which then sets a 24h floor if still active, or retires the grant locally).
+        entry.next_allowed_at = if entry.attempts >= GRANT_PROBE_MAX_ATTEMPTS {
+            now
+        } else {
+            now.saturating_add_secs(delay_s)
+        };
+        true
+    }
+
+    /// Reconciles grants that reached `GRANT_PROBE_MAX_ATTEMPTS` unanswered probes against the
+    /// server's authoritative active grant set (`GET /api/v1/grants`, with `get_share` fallback
+    /// for pre-v0.129 servers) and locally retires any grant absent from the active set.
+    pub(crate) async fn reconcile_unanswered_grants(&self, grants: &[GrantId], now: Timestamp) {
+        if grants.is_empty() {
+            return;
+        }
+        let mut to_retire: Vec<GrantId> = Vec::new();
+        let mut still_active: Vec<GrantId> = Vec::new();
+        match self.inner.directory.active_device_grants().await {
+            Ok(active) => {
+                let active_set: BTreeSet<GrantId> = active.into_iter().map(|g| g.grant).collect();
+                for grant in grants {
+                    if active_set.contains(grant) {
+                        still_active.push(grant.clone());
+                    } else {
+                        to_retire.push(grant.clone());
+                    }
+                }
+            }
+            Err(
+                agentchat_ports::DirectoryError::NotImplemented(_)
+                | agentchat_ports::DirectoryError::NotFound(_),
+            ) => {
+                // Legacy pre-v0.129 server without `/api/v1/grants`: probe each share directly.
+                let received = self
+                    .inner
+                    .store
+                    .list_received_shares()
+                    .await
+                    .unwrap_or_default();
+                for grant in grants {
+                    let Some(rec) = received.iter().find(|r| &r.grant == grant) else {
+                        to_retire.push(grant.clone());
+                        continue;
+                    };
+                    match self.inner.directory.get_share(&rec.share).await {
+                        Ok(share) if share.revoked || share.expires_at <= now => {
+                            to_retire.push(grant.clone());
+                        }
+                        Err(
+                            agentchat_ports::DirectoryError::NotFound(_)
+                            | agentchat_ports::DirectoryError::Forbidden(_),
+                        ) => {
+                            to_retire.push(grant.clone());
+                        }
+                        _ => still_active.push(grant.clone()),
+                    }
+                }
+            }
+            Err(_) => {
+                // Transient network error: back off 30 minutes before retrying reconciliation.
+                let retry_at = now.saturating_add_secs(30 * 60);
+                {
+                    let mut st = self.state();
+                    for grant in grants {
+                        if let Some(entry) = st.grant_probe_ledger.get_mut(grant) {
+                            entry.next_allowed_at = retry_at;
+                        }
+                    }
+                }
+                self.persist_grant_probe_ledger().await;
+                return;
+            }
+        }
+
+        if !still_active.is_empty() {
+            let quiet_until = now.saturating_add_secs(24 * 3_600);
+            let mut st = self.state();
+            for grant in &still_active {
+                if let Some(entry) = st.grant_probe_ledger.get_mut(grant) {
+                    entry.next_allowed_at = quiet_until;
+                }
+            }
+        }
+        if !to_retire.is_empty() {
+            let received = self
+                .inner
+                .store
+                .list_received_shares()
+                .await
+                .unwrap_or_default();
+            let mut gone_peers = BTreeSet::new();
+            for grant in &to_retire {
+                let peer = received
+                    .iter()
+                    .find(|r| &r.grant == grant)
+                    .map(|r| r.owner.clone());
+                self.mark_received_revoked(grant.clone()).await;
+                let _ = self.inner.store.delete_received_share_by_grant(grant).await;
+                self.cleanup_closed_grant(grant, peer.as_ref()).await;
+                self.forget_guest_room(grant).await;
+                if let Some(p) = peer {
+                    self.teardown_mirrored_grant(&p, grant).await;
+                    gone_peers.insert(p);
+                }
+            }
+            if !gone_peers.is_empty() {
+                self.prune_revoked_peer_routes(&gone_peers).await;
+            }
+            self.refresh_sessions_view().await;
+        }
+        self.persist_grant_probe_ledger().await;
     }
 
     /// Host side: on startup or reconnect, unicasts a legacy-readable `Control::RoomState` (same
@@ -1290,6 +1572,7 @@ impl Engine {
             st.server_paired_grants.clear();
             st.pending_server_grant_revokes.clear();
             st.pending_server_connects.clear();
+            st.grant_probe_ledger.clear();
             st.own_handle_cache = None;
             st.own_display_name_cache = None;
             st.own_device_name_cache = None;
@@ -1306,6 +1589,7 @@ impl Engine {
             SERVER_PAIRED_GRANTS_SECRET_KEY,
             PENDING_GRANT_REVOKES_SECRET_KEY,
             PENDING_SERVER_CONNECTS_SECRET_KEY,
+            GRANT_PROBE_LEDGER_SECRET_KEY,
         ] {
             let _ = self.inner.platform.secrets.delete(key).await;
         }

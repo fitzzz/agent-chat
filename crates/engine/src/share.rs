@@ -973,9 +973,12 @@ impl Engine {
             .any(|s| s.expires_at > now)
     }
 
-    /// Best-effort LAN presence sync for an already-pinned peer: admits the peer's transport key
-    /// into the LAN allowlist and refreshes its direct address candidates.
-    pub(crate) async fn sync_pinned_peer_presence(&self, peer: &DeviceAddr) {
+    /// Applies an authoritative presence lookup result for one already-pinned peer.
+    pub(crate) async fn apply_pinned_peer_presence(
+        &self,
+        peer: &DeviceAddr,
+        presence: Option<&agentchat_server_contract::PeerPresence>,
+    ) {
         let Ok(Some(pinned)) = self.inner.store.get_pinned_device(peer).await else {
             return;
         };
@@ -983,10 +986,7 @@ impl Engine {
             let _ = self.inner.link.revoke_peer(peer).await;
             return;
         }
-        let Ok(presences) = self.inner.directory.fetch_presence(&peer.participant).await else {
-            return;
-        };
-        let Some(p) = presences.into_iter().find(|p| p.device == peer.device) else {
+        let Some(p) = presence else {
             // Authoritative empty/absent presence clears stale direct LAN candidates (TC-26).
             let _ = self
                 .inner
@@ -1009,6 +1009,23 @@ impl Engine {
                 .update_peer_candidates(peer, None, &[])
                 .await;
         }
+    }
+
+    /// Best-effort LAN presence sync for an already-pinned peer: admits the peer's transport key
+    /// into the LAN allowlist and refreshes its direct address candidates.
+    pub(crate) async fn sync_pinned_peer_presence(&self, peer: &DeviceAddr) {
+        let Ok(Some(pinned)) = self.inner.store.get_pinned_device(peer).await else {
+            return;
+        };
+        if pinned.revoked {
+            let _ = self.inner.link.revoke_peer(peer).await;
+            return;
+        }
+        let Ok(presences) = self.inner.directory.fetch_presence(&peer.participant).await else {
+            return;
+        };
+        let found = presences.iter().find(|p| p.device == peer.device);
+        self.apply_pinned_peer_presence(peer, found).await;
     }
 
     /// `share.open`: grantee side of the `#fragment` flow.

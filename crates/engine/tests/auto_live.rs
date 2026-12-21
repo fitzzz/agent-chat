@@ -415,6 +415,8 @@ async fn zero_click_live_question_lease_at_release_cooling_and_release() {
             == TaskState::Completed)
         .await
     );
+    alice.engine.flush_activity_meta().await;
+    bob.engine.flush_activity_meta().await;
     assert!(
         eventually(2_000, || {
             let team = world.team.lock();

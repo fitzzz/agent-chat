@@ -1383,6 +1383,7 @@ impl Engine {
             st.server_mailbox_ttl_s = None;
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
+        self.clear_sync_caches();
         let _auth = self.inner.auth_lock.lock().await;
 
         let has_saved_bearer = self
@@ -1458,6 +1459,7 @@ impl Engine {
             st.server_mailbox_ttl_s = None;
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
+        self.clear_sync_caches();
         self.write_server_url_mirror(&normalized);
         self.prune_own_devices_for_current_server().await;
         self.refresh_server_info().await;
@@ -1758,6 +1760,7 @@ impl Engine {
             st.server_mailbox_ttl_s = None;
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
+        self.clear_sync_caches();
         let _auth = self.inner.auth_lock.lock().await;
         // 2. Clear ServerClient in-memory bearer credentials and disconnect/reset live relay session.
         self.inner.directory.clear_credentials().await?;

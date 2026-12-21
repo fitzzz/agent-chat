@@ -2,6 +2,7 @@
 
 use agentchat_server_contract::{FriendRequestDto, FriendsListResponse};
 use laravel::auth::Authenticated;
+use laravel::container::Inject;
 use laravel::http::NoContent;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -12,7 +13,8 @@ use crate::domain::limits::{
 };
 use crate::domain::{is_valid_handle, to_ts};
 use crate::http::guards::DeviceUser;
-use crate::http::support::directory_entries;
+use crate::http::support::{directory_entries, notify_users_bulk};
+use crate::relay::hub::Hub;
 use crate::store::friends::FriendRequestOutcome;
 use crate::store::{friends, users};
 
@@ -133,6 +135,7 @@ pub struct FriendActionResponse {
 /// `POST /api/v1/friends`: send a friend request by exact handle.
 pub async fn request(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     request: Request,
 ) -> laravel::Result<Json<FriendActionResponse>> {
     let ip = request.ip().to_string();
@@ -158,7 +161,11 @@ pub async fn request(
     let outcome = friends::send_request(me.user_pk(), target.id).await?;
     let status = match outcome {
         FriendRequestOutcome::Sent => "pending",
-        FriendRequestOutcome::AcceptedMutual | FriendRequestOutcome::AlreadyFriends => "accepted",
+        FriendRequestOutcome::AcceptedMutual => {
+            notify_users_bulk(&hub, &[me.user_pk(), target.id], "directory").await?;
+            "accepted"
+        }
+        FriendRequestOutcome::AlreadyFriends => "accepted",
         FriendRequestOutcome::AlreadyPending => "pending",
     };
     Ok(Json(FriendActionResponse {
@@ -170,6 +177,7 @@ pub async fn request(
 /// `POST /api/v1/friends/{handle}/accept`
 pub async fn accept(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     Params(raw_handle): Params<String>,
 ) -> laravel::Result<Json<FriendActionResponse>> {
     let handle = normalize_handle_input(&raw_handle);
@@ -179,6 +187,7 @@ pub async fn accept(
     if !friends::accept(me.user_pk(), other.id).await? {
         return Err(laravel::abort_with(404, "friend request not found"));
     }
+    notify_users_bulk(&hub, &[me.user_pk(), other.id], "directory").await?;
     Ok(Json(FriendActionResponse {
         status: "accepted",
         handle: other.handle,
@@ -203,6 +212,7 @@ pub async fn decline(
 /// `DELETE /api/v1/friends/{handle}`
 pub async fn remove(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     Params(raw_handle): Params<String>,
 ) -> laravel::Result<NoContent> {
     let handle = normalize_handle_input(&raw_handle);
@@ -212,5 +222,6 @@ pub async fn remove(
     if !friends::remove(me.user_pk(), other.id).await? {
         return Err(laravel::abort_with(404, "friend not found"));
     }
+    notify_users_bulk(&hub, &[me.user_pk(), other.id], "directory").await?;
     Ok(NoContent)
 }

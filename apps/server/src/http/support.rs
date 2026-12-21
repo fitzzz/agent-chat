@@ -109,8 +109,13 @@ pub async fn notify_user(hub: &Hub, user_id: i64, what: &str) -> laravel::Result
 }
 
 /// Tells every active device of a batch of participants that `what` changed in one device query
-/// per chunk (zero N+1 queries).
-pub async fn notify_users_bulk(hub: &Hub, user_ids: &[i64], what: &str) -> laravel::Result<()> {
+/// per chunk (zero N+1 queries), optionally skipping one originating device.
+pub async fn notify_users_except_device(
+    hub: &Hub,
+    user_ids: &[i64],
+    exclude_device: Option<i64>,
+    what: &str,
+) -> laravel::Result<()> {
     if user_ids.is_empty() {
         return Ok(());
     }
@@ -119,10 +124,27 @@ pub async fn notify_users_bulk(hub: &Hub, user_ids: &[i64], what: &str) -> larav
     unique.dedup();
     for chunk in unique.chunks(500) {
         for device in devices::for_users_active(chunk).await? {
+            if Some(device.id) == exclude_device {
+                continue;
+            }
             notify_device(hub, device.id, what).await;
         }
     }
     Ok(())
+}
+
+/// Tells every active device of a batch of participants that `what` changed in one device query
+/// per chunk (zero N+1 queries).
+pub async fn notify_users_bulk(hub: &Hub, user_ids: &[i64], what: &str) -> laravel::Result<()> {
+    notify_users_except_device(hub, user_ids, None, what).await
+}
+
+/// Tells direct-grant peers and the user's other active devices that `device_id`'s LAN presence
+/// changed (excluding group co-member-only relations and `device_id` itself).
+pub async fn notify_presence_peers(hub: &Hub, user_id: i64, device_id: i64) -> laravel::Result<()> {
+    let mut user_ids = crate::store::shares::direct_grant_related_user_ids(user_id).await?;
+    user_ids.push(user_id);
+    notify_users_except_device(hub, &user_ids, Some(device_id), "presence").await
 }
 
 /// Tells one device that `what` changed.

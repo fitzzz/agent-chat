@@ -775,7 +775,15 @@ async fn serve_ws(s: FakeServer, mut ws: WebSocket) {
     let mut rx = s.subscribe(&device);
     let mut changed_rx = s.subscribe_changed(&device);
     let mut kick = s.kick.subscribe();
-    if !send(&mut ws, &ServerFrame::Ready { head: s.head() }).await {
+    if !send(
+        &mut ws,
+        &ServerFrame::Ready {
+            head: s.head(),
+            state_rev: None,
+        },
+    )
+    .await
+    {
         return;
     }
     for item in s.pending_for(&device, resume_after) {

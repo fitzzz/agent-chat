@@ -108,7 +108,7 @@ async fn connect(device: &TestDevice, resume_after: u64) -> (Session, u64) {
     session.send(&hello(device, resume_after)).await;
     session.send(&prove(device, &NONCE, ORIGIN)).await;
     match session.next().await {
-        ServerFrame::Ready { head } => (session, head),
+        ServerFrame::Ready { head, .. } => (session, head),
         other => panic!("expected ready, got {other:?}"),
     }
 }
@@ -200,6 +200,12 @@ async fn challenge_prove_deliver_resume_and_ack(app: Application) {
     )
     .await;
     assert!(alice.quiet());
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Changed {
+            what: "presence".into()
+        }
+    );
 
     // A rejected send is answered with a coarse reason code, and the session stays up.
     let (fake_id, mut forged) = seal(&p.bob, &p.alice, &p.grant, b"x", 3_600, 72);
@@ -554,4 +560,160 @@ async fn live_ws_reconciles_missed_hub_wakeup_and_missed_revocation(app: Applica
             .unwrap()
     );
     assert_eq!(sess.closed().await, CLOSE_POLICY);
+}
+
+#[laravel::test]
+async fn ws_pump_sends_rfc6455_protocol_ping_frames(_app: Application) {
+    use laravel::axum::extract::ws::WebSocketUpgrade;
+    use laravel::axum::routing::get;
+    use tokio::sync::mpsc;
+
+    let router = laravel::axum::Router::new().route(
+        "/ping-test",
+        get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|socket| async move {
+                let (in_tx, _in_rx) = mpsc::channel::<String>(8);
+                let (_out_tx, out_rx) = mpsc::channel::<Outbound>(8);
+                app::relay::ws::pump_with_ping_interval(
+                    socket,
+                    in_tx,
+                    out_rx,
+                    std::time::Duration::from_millis(40),
+                )
+                .await;
+            })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = laravel::axum::serve(listener, router).await;
+    });
+
+    let mut client = ws_client::WsClient::connect(addr, "/ping-test").await;
+    let (opcode, _payload) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.recv_raw())
+            .await
+            .expect("server must send RFC 6455 Ping within timeout");
+    assert_eq!(opcode, 0x9, "expected RFC 6455 Ping frame (opcode 0x9)");
+    server.abort();
+}
+
+#[laravel::test]
+async fn ready_state_rev_and_presence_push_and_45s_touch_preserve_90s_windows(app: Application) {
+    let p = pair(&app).await;
+
+    // 1. ServerFrame::Ready advertises state_rev; unchanged reconnect sees identical state_rev.
+    let mut s1 = Session::open().await;
+    s1.send(&hello(&p.alice, 0)).await;
+    s1.send(&prove(&p.alice, &NONCE, ORIGIN)).await;
+    let rev1 = match s1.next().await {
+        ServerFrame::Ready { state_rev, .. } => state_rev.expect("state_rev present"),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    drop(s1);
+
+    let mut s2 = Session::open().await;
+    s2.send(&hello(&p.alice, 0)).await;
+    s2.send(&prove(&p.alice, &NONCE, ORIGIN)).await;
+    let rev2 = match s2.next().await {
+        ServerFrame::Ready { state_rev, .. } => state_rev.expect("state_rev present"),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_eq!(rev1, rev2, "state_rev must remain stable without mutations");
+    drop(s2);
+
+    // Tightening session mode mutates state_rev immediately.
+    app.put(format!("/api/v1/sessions/{}/mode", p.share.session))
+        .token(&p.alice.token)
+        .json(serde_json::json!({ "mode": "ask_me_first" }))
+        .await
+        .assert_no_content();
+    let mut s3 = Session::open().await;
+    s3.send(&hello(&p.alice, 0)).await;
+    s3.send(&prove(&p.alice, &NONCE, ORIGIN)).await;
+    let rev3 = match s3.next().await {
+        ServerFrame::Ready { state_rev, .. } => state_rev.expect("state_rev present"),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_ne!(rev2, rev3, "session mode change must advance state_rev");
+
+    // 2. ClientFrame::Presence pushes Changed("presence") to direct-grant peer ONLY when changed.
+    let (mut bob, _) = connect(&p.bob, 0).await;
+    let tk = agentchat_protocol::B64(vec![0x22; 32]);
+    let cands = vec!["10.0.0.10:4444".to_string()];
+    s3.send(&ClientFrame::Presence {
+        transport_key: Some(tk.clone()),
+        direct_candidates: cands.clone(),
+    })
+    .await;
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Changed {
+            what: "presence".into()
+        }
+    );
+    // Re-sending identical presence must NOT emit another Changed("presence") storm.
+    s3.send(&ClientFrame::Presence {
+        transport_key: Some(tk.clone()),
+        direct_candidates: cands.clone(),
+    })
+    .await;
+    let dup = tokio::time::timeout(std::time::Duration::from_millis(80), bob.rx.recv()).await;
+    assert!(dup.is_err(), "unchanged presence must not re-push Changed");
+
+    // 3. devices::touch() 45s throttle refreshes fresh presence_at in-place across >90s
+    // while keeping is_online() & has_fresh_presence() true, and NEVER resurrects NULL presence.
+    let before = app::store::devices::find(p.alice.device_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let t0 = before.presence_at.expect("presence_at set");
+    // At +30s (< 45s throttle), touch() is a no-op.
+    app.travel(30.seconds());
+    app::store::devices::touch(p.alice.device_pk).await.unwrap();
+    let at_30 = app::store::devices::find(p.alice.device_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(at_30.last_seen_at, before.last_seen_at);
+    assert_eq!(at_30.presence_at, Some(t0));
+
+    // At +50s (>= 45s throttle, < 90s window), touch() updates both last_seen_at and presence_at.
+    app.travel(20.seconds());
+    app::store::devices::touch(p.alice.device_pk).await.unwrap();
+    let at_50 = app::store::devices::find(p.alice.device_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let now_50 = app::domain::now_ms();
+    assert!(at_50.last_seen_at > before.last_seen_at);
+    assert_eq!(at_50.presence_at, Some(at_50.last_seen_at));
+    assert!(at_50.is_online(now_50));
+    assert!(at_50.has_fresh_presence(now_50));
+
+    // At +100s total (50s after the +50s touch -> past original 90s window!), touch() refreshes again
+    // so both is_online() and has_fresh_presence() stay true indefinitely while connected!
+    app.travel(50.seconds());
+    app::store::devices::touch(p.alice.device_pk).await.unwrap();
+    let at_100 = app::store::devices::find(p.alice.device_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let now_100 = app::domain::now_ms();
+    assert!(at_100.is_online(now_100));
+    assert!(at_100.has_fresh_presence(now_100));
+
+    // Explicit withdrawal sets presence_at = NULL; subsequent touch() must leave it NULL!
+    app::store::devices::update_presence(p.alice.device_pk, None, &[])
+        .await
+        .unwrap();
+    app.travel(50.seconds());
+    app::store::devices::touch(p.alice.device_pk).await.unwrap();
+    let withdrawn = app::store::devices::find(p.alice.device_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(withdrawn.presence_at.is_none());
+    assert!(!withdrawn.has_fresh_presence(app::domain::now_ms()));
 }

@@ -692,6 +692,7 @@ impl Engine {
                     return InboundOutcome::Dropped("receipt sender mismatch");
                 }
                 self.acknowledge(&of).await;
+                self.clear_grant_probe_ledger(&header.grant).await;
                 InboundOutcome::Processed
             }
             Control::ShareRedeem {
@@ -942,7 +943,10 @@ impl Engine {
                     })
                     .await
                 {
-                    Ok(()) => InboundOutcome::Processed,
+                    Ok(()) => {
+                        self.clear_grant_probe_ledger(&grant).await;
+                        InboundOutcome::Processed
+                    }
                     Err(
                         crate::engine::EngineError::Internal(_)
                         | crate::engine::EngineError::Unavailable(_),
@@ -990,7 +994,10 @@ impl Engine {
                     )
                     .await
                 {
-                    Ok(()) => InboundOutcome::Processed,
+                    Ok(()) => {
+                        self.clear_grant_probe_ledger(&grant).await;
+                        InboundOutcome::Processed
+                    }
                     Err(
                         crate::engine::EngineError::Internal(_)
                         | crate::engine::EngineError::Unavailable(_),
@@ -1036,6 +1043,7 @@ impl Engine {
                     InboundOutcome::Dropped("peer caps unauthorized")
                 } else {
                     self.record_peer_grant_caps(&grant, &caps).await;
+                    self.clear_grant_probe_ledger(&grant).await;
                     InboundOutcome::Processed
                 }
             }

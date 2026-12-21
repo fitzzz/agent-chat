@@ -1,5 +1,7 @@
 //! Herdr `hc` OpenRPC door: NDJSON JSON-RPC 2.0 over the `hc` terminal socket via `LocalIpc`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use agentchat_connector_api::ConnectorEnv;
@@ -49,6 +51,9 @@ pub(crate) struct HcSocketDoor {
     socket_env: String,
     socket_path: Option<String>,
     timeout_ms: u64,
+    /// Per-PID-lifetime cache of `(pid, started_at_ms) -> Option<socket_path>` so process
+    /// environments are inspected at most once per PID lifetime.
+    env_cache: Mutex<HashMap<(u32, u64), Option<String>>>,
 }
 
 impl HcSocketDoor {
@@ -63,6 +68,7 @@ impl HcSocketDoor {
             socket_env,
             socket_path,
             timeout_ms,
+            env_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -73,12 +79,30 @@ impl HcSocketDoor {
             return vec![p.clone()];
         }
         let wanted = [self.socket_env.as_str()];
+        let procs = self.env.processes.list_processes();
+        let live_keys: HashSet<(u32, u64)> =
+            procs.iter().map(|p| (p.pid.0, p.started_at_ms)).collect();
+        let mut cache = self.env_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|k, _| live_keys.contains(k));
         let mut out = Vec::new();
-        for p in &self.env.processes.list_processes() {
-            for (k, v) in self.env.processes.env_vars(p.pid, &wanted) {
-                if k == self.socket_env && !v.is_empty() && !out.iter().any(|e| e == v.as_str()) {
-                    out.push(v.as_str().to_string());
-                }
+        for p in &procs {
+            let key = (p.pid.0, p.started_at_ms);
+            let value = cache
+                .entry(key)
+                .or_insert_with(|| {
+                    self.env
+                        .processes
+                        .env_vars(p.pid, &wanted)
+                        .into_iter()
+                        .find_map(|(k, v)| {
+                            (k == self.socket_env && !v.is_empty()).then(|| v.as_str().to_string())
+                        })
+                })
+                .clone();
+            if let Some(sock) = value
+                && !out.iter().any(|e| e == &sock)
+            {
+                out.push(sock);
             }
         }
         out
@@ -198,5 +222,88 @@ pub(crate) async fn ndjson_call(
             "hc connect timed out after {} ms",
             timeout.as_millis()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agentchat_testkit::FakeSpawner;
+
+    use super::*;
+
+    #[test]
+    fn socket_env_cache_caches_per_pid_lifetime_prunes_dead_and_refreshes_on_reuse() {
+        let (env, procs) = crate::harness::env(
+            &json!({
+                "processes": [
+                    {
+                        "pid": 100,
+                        "parent": 1,
+                        "started_at_ms": 5000,
+                        "name": "hc",
+                        "cmdline": ["hc"],
+                        "env": {"HC_SOCKET": "/tmp/hc-1.sock"}
+                    },
+                    {
+                        "pid": 200,
+                        "parent": 1,
+                        "started_at_ms": 6000,
+                        "name": "bash",
+                        "cmdline": ["bash"],
+                        "env": {}
+                    }
+                ]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        let door = HcSocketDoor::new(env, "HC_SOCKET".to_string(), None, 1_000);
+        assert_eq!(door.endpoints(), vec!["/tmp/hc-1.sock"]);
+        assert_eq!(door.env_cache.lock().unwrap().len(), 2);
+
+        // Clearing the fake inspector's env table while keeping (100, 5000) alive proves
+        // repeated discovery passes read strictly from the cache without calling env_vars().
+        procs.envs.lock().unwrap().clear();
+        assert_eq!(door.endpoints(), vec!["/tmp/hc-1.sock"]);
+        assert_eq!(door.env_cache.lock().unwrap().len(), 2);
+
+        // Removing dead PID 200 prunes its cache entry on the next pass.
+        let pid_200 = procs
+            .processes
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .find(|p| p.0 == 200)
+            .unwrap();
+        procs.remove(pid_200);
+        assert_eq!(door.endpoints(), vec!["/tmp/hc-1.sock"]);
+        assert_eq!(door.env_cache.lock().unwrap().len(), 1);
+        assert!(door.env_cache.lock().unwrap().contains_key(&(100, 5000)));
+
+        // PID reuse (same PID 100, newer started_at_ms) misses the cache and re-reads env_vars.
+        let pid_100 = procs
+            .processes
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .find(|p| p.0 == 100)
+            .unwrap();
+        {
+            let mut pmap = procs.processes.lock().unwrap();
+            pmap.get_mut(&pid_100).unwrap().started_at_ms = 9999;
+        }
+        procs.envs.lock().unwrap().insert(
+            pid_100,
+            std::collections::BTreeMap::from([(
+                "HC_SOCKET".to_string(),
+                "/tmp/hc-reused.sock".to_string(),
+            )]),
+        );
+        assert_eq!(door.endpoints(), vec!["/tmp/hc-reused.sock"]);
+        assert_eq!(door.env_cache.lock().unwrap().len(), 1);
+        assert!(door.env_cache.lock().unwrap().contains_key(&(100, 9999)));
     }
 }

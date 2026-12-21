@@ -263,3 +263,46 @@ async fn sse_drains_multi_page_backlog(app: Application) {
     assert_eq!(delivered, total);
     assert!(response.text().contains("event: available"));
 }
+
+#[laravel::test]
+async fn sse_stream_sets_unbuffered_headers_and_activity_batch_records_events(app: Application) {
+    let p = pair(&app).await;
+    let response = app
+        .get("/api/v1/mailbox/stream?after=0&max_s=0")
+        .token(&p.alice.token)
+        .await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "text/event-stream")
+        .assert_header("x-accel-buffering", "no");
+
+    // Additive POST /api/v1/activity/batch accepts multiple content-free activity events.
+    let now = agentchat_protocol::Timestamp(support::now_ms());
+    let batch = vec![
+        agentchat_server_contract::ActivityEventDto {
+            kind: agentchat_server_contract::ActivityEventKind::RequestSent,
+            peer: Some(p.bob.participant.clone()),
+            shared_session: Some(p.share.session.clone()),
+            answering_mode: Some(agentchat_protocol::AnsweringMode::LiveReadOnly),
+            outcome: "request_sent".to_string(),
+            redactions: 0,
+            duration_ms: 0,
+            at: now,
+        },
+        agentchat_server_contract::ActivityEventDto {
+            kind: agentchat_server_contract::ActivityEventKind::RequestReceived,
+            peer: Some(p.bob.participant.clone()),
+            shared_session: Some(p.share.session.clone()),
+            answering_mode: Some(agentchat_protocol::AnsweringMode::LiveReadOnly),
+            outcome: "request_received".to_string(),
+            redactions: 0,
+            duration_ms: 0,
+            at: now,
+        },
+    ];
+    app.post("/api/v1/activity/batch")
+        .token(&p.alice.token)
+        .json(batch)
+        .await
+        .assert_no_content();
+}

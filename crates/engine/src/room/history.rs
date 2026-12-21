@@ -632,7 +632,11 @@ impl Engine {
 
     /// Probes every active remote `room_history_v1`-capable `GuestRoom` for missed history on
     /// reconnect so guests waking after >72h/7d sleep catch up even without a roster change.
+    ///
+    /// Gated by the per-grant exponential backoff ledger (`5m -> 30m -> 2h -> 24h`, 5-strike cap)
+    /// so brief WS reconnects never storm dead/unresponsive hosts.
     pub(crate) async fn request_room_history_catchup_all(&self) {
+        let now = self.now();
         let grants: Vec<GrantId> = {
             let st = self.state();
             let me = self.me();
@@ -649,8 +653,28 @@ impl Engine {
                 .map(|(g, _)| g.clone())
                 .collect()
         };
+        let mut reconcile_candidates = Vec::new();
+        let mut ledger_dirty = false;
         for grant in grants {
-            self.maybe_request_room_history(&grant, 0, true).await;
+            match self.check_grant_probe_allowed(&grant, now) {
+                crate::room::persist::GrantProbeDecision::Send => {
+                    self.maybe_request_room_history(&grant, 0, true).await;
+                    if self.record_grant_probe_attempt(&grant, now) {
+                        ledger_dirty = true;
+                    }
+                }
+                crate::room::persist::GrantProbeDecision::Backoff => {}
+                crate::room::persist::GrantProbeDecision::NeedsReconcile => {
+                    reconcile_candidates.push(grant);
+                }
+            }
+        }
+        if ledger_dirty {
+            self.persist_grant_probe_ledger().await;
+        }
+        if !reconcile_candidates.is_empty() {
+            self.reconcile_unanswered_grants(&reconcile_candidates, now)
+                .await;
         }
     }
 

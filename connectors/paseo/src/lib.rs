@@ -9,8 +9,9 @@
 //! the host never writes to a child's socket or pipe (see `connector-host::SessionGraph`).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
@@ -114,12 +115,11 @@ fn expand_home_path(raw: &str) -> PathBuf {
     expand_home_path_with(raw, |k| std::env::var_os(k))
 }
 
-/// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid` /
-/// `%USERPROFILE%\.paseo\paseo.pid`) when `paseo ls -g --json` does not include per-agent PIDs,
-/// so `SessionGraph` can verify kernel process ancestry for nested `agy`/`claude`/`codex` agents
-/// launched by Paseo.
-fn read_paseo_daemon_pid() -> Option<u64> {
-    let dir = std::env::var_os("PASEO_HOME")
+/// Safety refresh interval for cached `discover()` results when Paseo state mtimes are unchanged.
+const DISCOVER_CACHE_SAFETY_TTL: Duration = Duration::from_secs(60);
+
+fn paseo_home_dir() -> Option<PathBuf> {
+    std::env::var_os("PASEO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -127,7 +127,83 @@ fn read_paseo_daemon_pid() -> Option<u64> {
                 .filter(|v| !v.is_empty())
                 .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
                 .map(|h| PathBuf::from(h).join(".paseo"))
-        })?;
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "Paseo connector stat-based mtime cache skips redundant Node CLI spawns during discover()"
+)]
+fn file_stamp(path: &Path) -> FileStamp {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return FileStamp {
+            exists: false,
+            len: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+        };
+    };
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    FileStamp {
+        exists: true,
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaseoStateFingerprint {
+    root: FileStamp,
+    pid_file: FileStamp,
+    db: FileStamp,
+    db_wal: FileStamp,
+    agents_dir: FileStamp,
+    runtime_dir: FileStamp,
+}
+
+impl PaseoStateFingerprint {
+    fn capture(dir: &Path) -> Self {
+        Self {
+            root: file_stamp(dir),
+            pid_file: file_stamp(&dir.join("paseo.pid")),
+            db: file_stamp(&dir.join("paseo.db")),
+            db_wal: file_stamp(&dir.join("paseo.db-wal")),
+            agents_dir: file_stamp(&dir.join("agents")),
+            runtime_dir: file_stamp(&dir.join("runtime")),
+        }
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "Paseo connector uses monotonic Instant for discover() safety refresh TTL"
+)]
+#[derive(Clone, Debug)]
+struct CachedDiscover {
+    fingerprint: Option<PaseoStateFingerprint>,
+    fetched_at: std::time::Instant,
+    sessions: Vec<DetectedSession>,
+}
+
+/// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid` /
+/// `%USERPROFILE%\.paseo\paseo.pid`) when `paseo ls -g --json` does not include per-agent PIDs,
+/// so `SessionGraph` can verify kernel process ancestry for nested `agy`/`claude`/`codex` agents
+/// launched by Paseo.
+fn read_paseo_daemon_pid() -> Option<u64> {
+    let dir = paseo_home_dir()?;
     let raw = std::fs::read_to_string(dir.join("paseo.pid")).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     val.get("pid").and_then(Value::as_u64)
@@ -240,6 +316,10 @@ pub struct PaseoConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
     door: Arc<dyn Door>,
+    /// Optional Paseo home directory + safety TTL for caching `discover()` output when Paseo's
+    /// on-disk state has not changed. Never consulted by `state()` or `ring()`.
+    discover_cache_cfg: Option<(Option<PathBuf>, Duration)>,
+    discover_cache: Mutex<Option<CachedDiscover>>,
 }
 
 impl core::fmt::Debug for PaseoConnector {
@@ -260,11 +340,30 @@ fn map_err(e: DoorError) -> ConnectorError {
 }
 
 impl PaseoConnector {
+    #[cfg(test)]
     fn with_door(manifest: ConnectorManifest, env: ConnectorEnv, door: Arc<dyn Door>) -> Self {
         Self {
             manifest,
             env,
             door,
+            discover_cache_cfg: None,
+            discover_cache: Mutex::new(None),
+        }
+    }
+
+    fn with_discover_cache(
+        manifest: ConnectorManifest,
+        env: ConnectorEnv,
+        door: Arc<dyn Door>,
+        paseo_dir: Option<PathBuf>,
+        safety_ttl: Duration,
+    ) -> Self {
+        Self {
+            manifest,
+            env,
+            door,
+            discover_cache_cfg: Some((paseo_dir, safety_ttl)),
+            discover_cache: Mutex::new(None),
         }
     }
 
@@ -390,8 +489,31 @@ impl Connector for PaseoConnector {
         })
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Paseo connector uses monotonic Instant for discover() safety refresh TTL"
+    )]
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         self.require_rung()?;
+        let now = std::time::Instant::now();
+        let fingerprint = self
+            .discover_cache_cfg
+            .as_ref()
+            .map(|(dir, _)| dir.as_deref().map(PaseoStateFingerprint::capture));
+        if let Some((_, ttl)) = &self.discover_cache_cfg
+            && let Some(fp) = &fingerprint
+        {
+            let guard = self
+                .discover_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.fingerprint == *fp
+                && now.saturating_duration_since(cached.fetched_at) < *ttl
+            {
+                return Ok(cached.sessions.clone());
+            }
+        }
         let mut out = Vec::new();
         let fallback_daemon_pid = read_paseo_daemon_pid();
         for agent in self.agents().await? {
@@ -438,6 +560,17 @@ impl Connector for PaseoConnector {
                 repo_root: None,
                 harness_version: None,
                 metadata,
+            });
+        }
+        if let Some(fp) = fingerprint {
+            let mut guard = self
+                .discover_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CachedDiscover {
+                fingerprint: fp,
+                fetched_at: now,
+                sessions: out.clone(),
             });
         }
         Ok(out)
@@ -594,10 +727,12 @@ impl ConnectorFactory for Factory {
                 .and_then(Value::as_u64)
                 .unwrap_or(10_000),
         };
-        Ok(Arc::new(PaseoConnector::with_door(
+        Ok(Arc::new(PaseoConnector::with_discover_cache(
             manifest,
             env,
             Arc::new(door),
+            paseo_home_dir(),
+            DISCOVER_CACHE_SAFETY_TTL,
         )))
     }
 }
@@ -843,5 +978,70 @@ mod tests {
                 .all(|o| !o.method.starts_with("send")),
             "unknown state must refuse before calling paseo send"
         );
+    }
+
+    #[tokio::test]
+    async fn discover_caches_when_state_unchanged_but_state_is_always_live() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDoor {
+            ls_calls: AtomicUsize,
+            status: Mutex<&'static str>,
+        }
+
+        #[async_trait]
+        impl Door for CountingDoor {
+            async fn call(&self, _method: &str, _params: Value) -> Result<Value, DoorError> {
+                self.ls_calls.fetch_add(1, Ordering::SeqCst);
+                let status = *self.status.lock().unwrap();
+                Ok(json!([{"id": "ag-1", "name": "demo", "status": status}]))
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_path =
+            std::env::temp_dir().join(format!("agentchat-paseo-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_path);
+        std::fs::create_dir_all(&tmp_path).unwrap();
+        let tmp = TempDirGuard(tmp_path);
+        std::fs::write(tmp.0.join("paseo.db"), b"v1").unwrap();
+        let door = Arc::new(CountingDoor {
+            ls_calls: AtomicUsize::new(0),
+            status: Mutex::new("idle"),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn = PaseoConnector::with_discover_cache(
+            bundled_manifest().unwrap(),
+            env,
+            door.clone(),
+            Some(tmp.0.clone()),
+            Duration::from_secs(60),
+        );
+
+        let first = conn.discover().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 1);
+
+        // Unchanged Paseo directory within safety TTL -> cached, zero extra CLI spawns.
+        let second = conn.discover().await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 1);
+
+        // Connector::state() MUST ALWAYS query live (never use discover cache).
+        *door.status.lock().unwrap() = "busy";
+        let st = conn.state(&NativeSessionId("ag-1".into())).await.unwrap();
+        assert_eq!(st, SessionState::Busy);
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 2);
+
+        // Mutating paseo.db invalidates the discover cache immediately.
+        std::fs::write(tmp.0.join("paseo.db"), b"v2-longer-payload").unwrap();
+        let third = conn.discover().await.unwrap();
+        assert_eq!(third[0].state, SessionState::Busy);
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 3);
     }
 }

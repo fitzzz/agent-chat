@@ -9,6 +9,8 @@
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
 use agentchat_platform_portable::SysinfoInspector;
@@ -16,6 +18,9 @@ use agentchat_platform_portable::inspector::{MAX_ANCESTRY_DEPTH, filter_environ}
 use zeroize::Zeroizing;
 
 use crate::files::current_euid;
+
+/// TTL for sharing one `/proc` process table walk across connectors within a single discovery pass.
+pub const PROC_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Kernel clock ticks per second for `/proc/<pid>/stat` start times (`CONFIG_HZ`-independent
 /// `USER_HZ`, fixed at 100 on every mainstream architecture).
@@ -53,12 +58,20 @@ pub fn parse_btime(content: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "concrete Linux /proc adapter caches process list with short monotonic TTL"
+)]
+type ProcListCache = Mutex<Option<(std::time::Instant, Arc<Vec<ProcessInfo>>)>>;
+
 #[derive(Debug)]
 pub struct ProcInspector {
     root: PathBuf,
     own_uid: Option<u32>,
     boot_ms: u64,
     fallback: SysinfoInspector,
+    cache_ttl: Duration,
+    list_cache: ProcListCache,
 }
 
 impl Default for ProcInspector {
@@ -86,7 +99,54 @@ impl ProcInspector {
             own_uid,
             boot_ms,
             fallback: SysinfoInspector::new(),
+            cache_ttl: PROC_LIST_CACHE_TTL,
+            list_cache: Mutex::new(None),
         }
+    }
+
+    /// Overrides the `/proc` snapshot cache TTL (tests can shrink or disable it).
+    #[must_use]
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    /// Returns a shared `/proc` process snapshot cached for `cache_ttl` (default 2 s) so all
+    /// connectors inside one discovery pass reuse a single `/proc` walk.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "concrete Linux /proc adapter caches process list with short monotonic TTL"
+    )]
+    #[must_use]
+    pub fn list_processes_shared(&self) -> Arc<Vec<ProcessInfo>> {
+        let now = std::time::Instant::now();
+        if !self.cache_ttl.is_zero() {
+            let guard = self.list_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, cached)) = guard.as_ref()
+                && now.saturating_duration_since(*fetched_at) < self.cache_ttl
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let all = Arc::new(self.scan_processes_uncached());
+        if !self.cache_ttl.is_zero() {
+            let mut guard = self.list_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((now, Arc::clone(&all)));
+        }
+        all
+    }
+
+    fn scan_processes_uncached(&self) -> Vec<ProcessInfo> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return self.fallback.list_processes();
+        };
+        let mut all: Vec<ProcessInfo> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| self.read_proc(Pid(pid)))
+            .collect();
+        all.sort_by_key(|p| p.pid);
+        all
     }
 
     fn dir(&self, pid: Pid) -> PathBuf {
@@ -158,16 +218,7 @@ impl ProcessInspector for ProcInspector {
     }
 
     fn list_processes(&self) -> Vec<ProcessInfo> {
-        let Ok(entries) = std::fs::read_dir(&self.root) else {
-            return self.fallback.list_processes();
-        };
-        let mut all: Vec<ProcessInfo> = entries
-            .filter_map(Result::ok)
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|pid| self.read_proc(Pid(pid)))
-            .collect();
-        all.sort_by_key(|p| p.pid);
-        all
+        (*self.list_processes_shared()).clone()
     }
 
     fn env_vars(&self, pid: Pid, allowlist: &[&str]) -> Vec<(String, Zeroizing<String>)> {
@@ -283,5 +334,31 @@ mod tests {
         assert!(!me.cmdline.is_empty());
         assert!(me.started_at_ms > 0);
         assert!(inspector.ancestry(Pid(std::process::id())).len() >= 2);
+    }
+
+    #[test]
+    fn list_processes_shares_cached_snapshot_within_ttl_and_refreshes_after() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("stat"), "btime 1000\n").unwrap();
+        fake_proc(root.path(), 1, "systemd", 0, 1, b"");
+        let inspector = ProcInspector::with_root(root.path().to_path_buf(), current_euid())
+            .with_cache_ttl(Duration::from_millis(80));
+        let first = inspector.list_processes_shared();
+        assert_eq!(first.len(), 1);
+        // Add a new PID while cache is still hot -> shared Arc pointer is reused without re-scan.
+        fake_proc(root.path(), 2, "worker", 1, 50, b"");
+        let second = inspector.list_processes_shared();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "within TTL, list_processes_shared must reuse the cached Arc snapshot"
+        );
+        assert_eq!(second.len(), 1);
+        // Single-PID info() always bypasses list cache so liveness checks stay immediate.
+        assert_eq!(inspector.info(Pid(2)).unwrap().name, "worker");
+        // After TTL expires, list_processes_shared rescans /proc and sees the new process.
+        std::thread::sleep(Duration::from_millis(95));
+        let third = inspector.list_processes_shared();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.len(), 2);
     }
 }

@@ -59,6 +59,10 @@ struct MutableIdentity {
     enrolled_server: Option<String>,
     keys: DeviceKeys,
     keys_unpublished: bool,
+    /// Earliest timestamp (ms) at which a non-active persisted KEM entry in `KEY_IDENTITY`
+    /// becomes eligible for pruning (`not_after + retention_ms`), cached in memory so
+    /// `prune_expired_kems()` avoids unconditional keyring IPC when nothing needs pruning.
+    next_persisted_kem_prune_at: Option<Timestamp>,
 }
 
 /// The daemon's own cryptographic identity (live-updatable for enrollment, sign-out, and runtime
@@ -100,6 +104,18 @@ fn retention_after_expiry_ms() -> u64 {
     KEM_RETENTION_AFTER_EXPIRY_S.saturating_mul(1_000)
 }
 
+fn earliest_persisted_prune_at(kems: &[StoredKem]) -> Option<Timestamp> {
+    // Active KEM is `kems.last()` and is never pruned; only older retained KEMs can expire out.
+    let retained = kems.get(..kems.len().saturating_sub(1))?;
+    retained
+        .iter()
+        .map(|k| {
+            k.not_after
+                .saturating_add_secs(KEM_RETENTION_AFTER_EXPIRY_S)
+        })
+        .min()
+}
+
 impl LocalIdentity {
     /// Fresh in-memory identity (tests and first run).
     #[must_use]
@@ -123,6 +139,7 @@ impl LocalIdentity {
                 enrolled_server: None,
                 keys,
                 keys_unpublished: false,
+                next_persisted_kem_prune_at: None,
             }),
             persist_lock: AsyncMutex::new(()),
             device_secret: Zeroizing::new(secret_bytes),
@@ -338,6 +355,7 @@ impl LocalIdentity {
         stored
             .kems
             .retain(|k| now.as_millis().saturating_sub(k.not_after.as_millis()) <= retention_ms);
+        let next_persisted_kem_prune_at = earliest_persisted_prune_at(&stored.kems);
         let keys = rebuild_keys(&device_secret, &stored.kems, now)?;
         let json = serde_json::to_vec(&stored)
             .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
@@ -353,6 +371,7 @@ impl LocalIdentity {
                 enrolled_server: stored.enrolled_server,
                 keys,
                 keys_unpublished: stored.keys_unpublished,
+                next_persisted_kem_prune_at,
             }),
             persist_lock: AsyncMutex::new(()),
             device_secret: Zeroizing::new(device_secret),
@@ -405,10 +424,12 @@ impl LocalIdentity {
             let json = serde_json::to_vec(&stored)
                 .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
             secrets.put(KEY_IDENTITY, &json).await.map_err(secret_err)?;
+            let next_prune = earliest_persisted_prune_at(&stored.kems);
             let rebuilt = rebuild_keys(&self.device_secret, &stored.kems, now)?;
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             guard.keys = rebuilt;
             guard.keys_unpublished = true;
+            guard.next_persisted_kem_prune_at = next_prune;
         } else {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             guard.keys.rotate_kem(
@@ -419,6 +440,15 @@ impl LocalIdentity {
                 &mut SeedRng::new(new_seed),
             );
             guard.keys_unpublished = true;
+            guard.next_persisted_kem_prune_at = guard
+                .keys
+                .retained_kems()
+                .iter()
+                .map(|k| {
+                    k.not_after
+                        .saturating_add_secs(KEM_RETENTION_AFTER_EXPIRY_S)
+                })
+                .min();
         }
         Ok(true)
     }
@@ -431,16 +461,24 @@ impl LocalIdentity {
         secrets: &dyn SecretStore,
         now: Timestamp,
     ) -> Result<bool, DaemonError> {
-        let _persist = self.persist_lock.lock().await;
         let retention_ms = retention_after_expiry_ms();
-        let needs_in_memory_prune = self
-            .inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys
-            .retained_kems()
-            .iter()
-            .any(|k| now.as_millis().saturating_sub(k.not_after.as_millis()) > retention_ms);
+        let (needs_in_memory_prune, needs_persisted_prune) = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let mem =
+                guard.keys.retained_kems().iter().any(|k| {
+                    now.as_millis().saturating_sub(k.not_after.as_millis()) > retention_ms
+                });
+            let persisted = guard
+                .next_persisted_kem_prune_at
+                .is_some_and(|at| now.as_millis() > at.as_millis());
+            (mem, persisted)
+        };
+        // Fast path: return BEFORE touching `secrets.get(KEY_IDENTITY)` so idle ticks perform
+        // zero OS keyring / D-Bus IPC when no retained KEM has passed its retention deadline.
+        if !needs_in_memory_prune && !needs_persisted_prune {
+            return Ok(false);
+        }
+        let _persist = self.persist_lock.lock().await;
         let secret_err = |e: agentchat_platform_api::PlatformError| {
             DaemonError::Config(format!("secret store: {e}"))
         };
@@ -459,22 +497,19 @@ impl LocalIdentity {
                     .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
                 secrets.put(KEY_IDENTITY, &json).await.map_err(secret_err)?;
             }
+            let next_prune = earliest_persisted_prune_at(&stored.kems);
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.next_persisted_kem_prune_at = next_prune;
             if pruned_store || needs_in_memory_prune {
-                self.inner
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys
-                    .prune_retained(now, retention_ms);
+                guard.keys.prune_retained(now, retention_ms);
                 return Ok(true);
             }
             return Ok(false);
         }
         if needs_in_memory_prune {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys
-                .prune_retained(now, retention_ms);
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.keys.prune_retained(now, retention_ms);
+            guard.next_persisted_kem_prune_at = None;
             return Ok(true);
         }
         Ok(false)
@@ -761,5 +796,105 @@ mod tests {
             LocalIdentity::load_enrolled_device(&secrets).await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn prune_expired_kems_skips_secret_store_get_when_nothing_needs_pruning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use agentchat_platform_api::{PlatformError, SecretStoreStatus};
+        use futures_util::future::BoxFuture;
+
+        #[derive(Default)]
+        struct CountingSecrets {
+            inner: FakeSecretStore,
+            gets: AtomicUsize,
+        }
+
+        impl SecretStore for CountingSecrets {
+            fn status<'a, 'b>(&'a self) -> BoxFuture<'b, SecretStoreStatus>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                self.inner.status()
+            }
+            fn get<'a, 'k, 'b>(
+                &'a self,
+                key: &'k str,
+            ) -> BoxFuture<'b, Result<Option<Zeroizing<Vec<u8>>>, PlatformError>>
+            where
+                'a: 'b,
+                'k: 'b,
+                Self: 'b,
+            {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get(key)
+            }
+            fn put<'a, 'k, 'v, 'b>(
+                &'a self,
+                key: &'k str,
+                value: &'v [u8],
+            ) -> BoxFuture<'b, Result<(), PlatformError>>
+            where
+                'a: 'b,
+                'k: 'b,
+                'v: 'b,
+                Self: 'b,
+            {
+                self.inner.put(key, value)
+            }
+            fn delete<'a, 'k, 'b>(
+                &'a self,
+                key: &'k str,
+            ) -> BoxFuture<'b, Result<(), PlatformError>>
+            where
+                'a: 'b,
+                'k: 'b,
+                Self: 'b,
+            {
+                self.inner.delete(key)
+            }
+        }
+
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let ids = IdGen::new(clock.clone(), Arc::new(SeededEntropy::new(17)));
+        let secrets = CountingSecrets::default();
+        let ident = LocalIdentity::load_or_create(&secrets, &ids, "Fitz")
+            .await
+            .unwrap();
+        secrets.gets.store(0, Ordering::SeqCst);
+
+        // Fresh single KEM: prune_expired_kems must do ZERO SecretStore::get() calls.
+        assert!(!ident.prune_expired_kems(&secrets, ids.now()).await.unwrap());
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            0,
+            "idle prune_expired_kems must not call secrets.get() (no D-Bus keyring IPC)"
+        );
+
+        // Rotate once so there is a retained KEM, still within its retention window.
+        clock.advance_ms((KEM_ROTATION_S - 3_600) * 1_000);
+        assert!(ident.rotate_kem_if_due(&secrets, &ids).await.unwrap());
+        assert_eq!(ident.keys_snapshot().retained_kems().len(), 1);
+        secrets.gets.store(0, Ordering::SeqCst);
+
+        assert!(!ident.prune_expired_kems(&secrets, ids.now()).await.unwrap());
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            0,
+            "unexpired retained KEM must still do zero secrets.get() calls"
+        );
+
+        // Advance past retention window -> now prunes both persisted & in-memory KEM.
+        clock.advance_ms((KEM_RETENTION_AFTER_EXPIRY_S + 7_200) * 1_000);
+        assert!(ident.prune_expired_kems(&secrets, ids.now()).await.unwrap());
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
+        assert_eq!(ident.keys_snapshot().retained_kems().len(), 0);
+
+        // Subsequent calls return to zero secrets.get() calls.
+        secrets.gets.store(0, Ordering::SeqCst);
+        assert!(!ident.prune_expired_kems(&secrets, ids.now()).await.unwrap());
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 0);
     }
 }

@@ -290,11 +290,10 @@ pub async fn ack_setting_request(
     Ok(NoContent)
 }
 
-/// `POST /api/v1/activity`: content-free metadata only (enum kind, counters, short outcome token).
-pub async fn post_activity(
-    Authenticated(me): Authenticated<DeviceUser>,
-    ApiJson(event): ApiJson<ActivityEventDto>,
-) -> laravel::Result<NoContent> {
+/// Maximum number of activity events accepted in one `POST /api/v1/activity/batch` request.
+const MAX_ACTIVITY_BATCH: usize = 50;
+
+async fn record_one_activity(me: &DeviceUser, event: &ActivityEventDto) -> laravel::Result<()> {
     if !activity::is_outcome_token(&event.outcome) {
         return Err(laravel::abort_with(
             422,
@@ -353,7 +352,33 @@ pub async fn post_activity(
         }
         None => None,
     };
-    activity::record(me.user_pk(), me.device_pk(), &event, peer, session).await?;
+    activity::record(me.user_pk(), me.device_pk(), event, peer, session).await?;
+    Ok(())
+}
+
+/// `POST /api/v1/activity`: content-free metadata only (enum kind, counters, short outcome token).
+pub async fn post_activity(
+    Authenticated(me): Authenticated<DeviceUser>,
+    ApiJson(event): ApiJson<ActivityEventDto>,
+) -> laravel::Result<NoContent> {
+    record_one_activity(&me, &event).await?;
+    Ok(NoContent)
+}
+
+/// `POST /api/v1/activity/batch`: additive batched content-free activity metadata endpoint.
+pub async fn post_activity_batch(
+    Authenticated(me): Authenticated<DeviceUser>,
+    ApiJson(events): ApiJson<Vec<ActivityEventDto>>,
+) -> laravel::Result<NoContent> {
+    if events.len() > MAX_ACTIVITY_BATCH {
+        return Err(laravel::abort_with(
+            422,
+            "too many activity events in one batch",
+        ));
+    }
+    for event in &events {
+        record_one_activity(&me, event).await?;
+    }
     Ok(NoContent)
 }
 

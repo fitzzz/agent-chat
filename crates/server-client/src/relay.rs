@@ -74,14 +74,51 @@ impl Default for RelayTuning {
         Self {
             handshake_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(10),
-            ping_interval: Duration::from_secs(25),
+            ping_interval: Duration::from_secs(15),
             reconnect_min: Duration::from_millis(500),
-            reconnect_max: Duration::from_secs(30),
-            long_poll_wait_s: 25,
+            reconnect_max: Duration::from_secs(60),
+            long_poll_wait_s: 15,
             retry_websocket_after: Duration::from_secs(300),
             max_event_bytes: 1_048_576,
         }
     }
+}
+
+/// Minimum lifetime for a relay session to be considered healthy enough to reset reconnect backoff.
+const HEALTHY_SESSION_MIN_UPTIME: Duration = Duration::from_secs(60);
+/// Minimum Pong responses received on a WS session to reset reconnect backoff even before 60 s.
+const HEALTHY_SESSION_MIN_PONGS: u32 = 2;
+/// Minimum spacing between `INFO`-level relay connect/disconnect logs during reconnect storms.
+const RELAY_LOG_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum consecutive transient errors tolerated in-place inside `poll_session` before reconnecting.
+const MAX_TRANSIENT_POLL_ERRORS: u32 = 3;
+
+#[derive(Clone, Debug)]
+struct SessionOutcome {
+    healthy: bool,
+    mode: RelayMode,
+    uptime: Duration,
+    close_code: Option<u16>,
+    reason: &'static str,
+}
+
+/// Full-jitter backoff delay in `[min_delay, cap]` without external RNG dependencies.
+fn jittered_backoff(min_delay: Duration, cap: Duration, attempt: u64) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let lo_ms = u64::try_from(min_delay.as_millis()).unwrap_or(u64::MAX);
+    let hi_ms = u64::try_from(cap.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(lo_ms);
+    let span = hi_ms.saturating_sub(lo_ms);
+    if span == 0 {
+        return Duration::from_millis(lo_ms);
+    }
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(attempt);
+    let offset = hasher.finish() % (span + 1);
+    Duration::from_millis(lo_ms.saturating_add(offset))
 }
 
 /// Delivered-but-unacked cursor bookkeeping driving `resume_after` and per-cursor server ACKs.
@@ -299,6 +336,7 @@ pub(crate) struct RelayState {
     changes_tx: broadcast::Sender<String>,
     liveness_tx: watch::Sender<Reachability>,
     head: AtomicU64,
+    state_rev: Mutex<Option<i64>>,
     reset_gen: AtomicU64,
     mailbox_gen: AtomicU64,
     sessions: Mutex<HashMap<RelayMode, u64>>,
@@ -323,6 +361,7 @@ impl Default for RelayState {
             changes_tx,
             liveness_tx,
             head: AtomicU64::new(0),
+            state_rev: Mutex::new(None),
             reset_gen: AtomicU64::new(0),
             mailbox_gen: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
@@ -383,6 +422,14 @@ impl RelayState {
         self.head.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn state_rev(&self) -> Option<i64> {
+        *lock(&self.state_rev)
+    }
+
+    fn set_state_rev(&self, rev: Option<i64>) {
+        *lock(&self.state_rev) = rev;
+    }
+
     pub(crate) fn resume_after(&self) -> u64 {
         lock(&self.book).resume_after()
     }
@@ -406,6 +453,7 @@ impl RelayState {
             self.mailbox_gen.fetch_add(1, Ordering::SeqCst);
             lock(&self.book).clear();
             self.head.store(0, Ordering::SeqCst);
+            *lock(&self.state_rev) = None;
         } else {
             lock(&self.book).drain_ws_acks_to_carry_over(std::iter::empty());
         }
@@ -634,10 +682,13 @@ impl RelayState {
     }
 }
 
-/// Background loop: WebSocket first, then SSE, then long-poll; reconnects with backoff.
+/// Background loop: WebSocket first, then SSE, then long-poll; reconnects with jittered backoff.
 pub(crate) async fn run(core: Arc<Core>) {
     let tuning = core.tuning.clone();
     let mut backoff = tuning.reconnect_min;
+    let mut attempt: u64 = 0;
+    let mut last_disconnect_log: Option<tokio::time::Instant> = None;
+    let mut suppressed_disconnects: u64 = 0;
     loop {
         if core.credentials().is_none() {
             let notified = core.relay.wake.notified();
@@ -647,32 +698,33 @@ pub(crate) async fn run(core: Arc<Core>) {
                 core.relay.set_mode(RelayMode::Disconnected, false);
                 notified.await;
                 backoff = tuning.reconnect_min;
+                attempt = 0;
                 continue;
             }
         }
         let epoch = core.relay.reset_generation();
         let mailbox_gen = core.relay.mailbox_generation();
-        let established = match ws_session(&core, epoch, mailbox_gen).await {
-            Ok(()) => true,
+        let outcome = match ws_session(&core, epoch, mailbox_gen).await {
+            Ok(outcome) => Some(outcome),
             Err(err) => {
                 tracing::debug!(error = %err, "relay websocket unavailable; trying SSE");
                 if core.relay.reset_generation() != epoch || core.credentials().is_none() {
-                    false
+                    None
                 } else {
                     match sse_session(&core, epoch, mailbox_gen).await {
-                        Ok(()) => true,
+                        Ok(outcome) => Some(outcome),
                         Err(err) => {
                             tracing::debug!(error = %err, "relay SSE unavailable; trying long-poll");
                             if core.relay.reset_generation() != epoch
                                 || core.credentials().is_none()
                             {
-                                false
+                                None
                             } else {
                                 match poll_session(&core, epoch, mailbox_gen).await {
-                                    Ok(()) => true,
+                                    Ok(outcome) => Some(outcome),
                                     Err(err) => {
                                         tracing::debug!(error = %err, "relay long-poll unavailable");
-                                        false
+                                        None
                                     }
                                 }
                             }
@@ -683,15 +735,48 @@ pub(crate) async fn run(core: Arc<Core>) {
         };
         let has_creds = core.credentials().is_some();
         core.relay.set_mode(RelayMode::Disconnected, has_creds);
+        if let Some(ref outcome) = outcome {
+            let now = tokio::time::Instant::now();
+            let should_log = outcome.uptime >= RELAY_LOG_MIN_INTERVAL
+                || last_disconnect_log
+                    .is_none_or(|t| now.saturating_duration_since(t) >= RELAY_LOG_MIN_INTERVAL);
+            if should_log {
+                tracing::info!(
+                    target: "agentchat::relay",
+                    mode = ?outcome.mode,
+                    close_code = ?outcome.close_code,
+                    uptime_s = outcome.uptime.as_secs(),
+                    reason = outcome.reason,
+                    suppressed = suppressed_disconnects,
+                    "relay session disconnected"
+                );
+                last_disconnect_log = Some(now);
+                suppressed_disconnects = 0;
+            } else {
+                suppressed_disconnects = suppressed_disconnects.saturating_add(1);
+                tracing::debug!(
+                    target: "agentchat::relay",
+                    mode = ?outcome.mode,
+                    close_code = ?outcome.close_code,
+                    uptime_s = outcome.uptime.as_secs(),
+                    reason = outcome.reason,
+                    "relay session disconnected"
+                );
+            }
+        }
         if core.relay.reset_generation() != epoch {
             backoff = tuning.reconnect_min;
+            attempt = 0;
             continue;
         }
-        let sleep_for = if established {
+        let healthy = outcome.as_ref().is_some_and(|o| o.healthy);
+        let sleep_for = if healthy {
             backoff = tuning.reconnect_min;
+            attempt = 0;
             tuning.reconnect_min
         } else {
-            let d = backoff;
+            attempt = attempt.wrapping_add(1);
+            let d = jittered_backoff(tuning.reconnect_min, backoff, attempt);
             backoff = (backoff * 2).min(tuning.reconnect_max);
             d
         };
@@ -700,12 +785,14 @@ pub(crate) async fn run(core: Arc<Core>) {
         wake.as_mut().enable();
         if core.relay.reset_generation() != epoch {
             backoff = tuning.reconnect_min;
+            attempt = 0;
             continue;
         }
         tokio::select! {
             () = tokio::time::sleep(sleep_for) => {}
             () = wake => {
                 backoff = tuning.reconnect_min;
+                attempt = 0;
             }
         }
     }
@@ -1058,7 +1145,11 @@ async fn retry_pending_pages(core: &Core, epoch: u64, mailbox_gen: u64, nonblock
 }
 
 /// `Err` = could not establish (caller falls back); `Ok` = established, later ended.
-async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(), String> {
+async fn ws_session(
+    core: &Arc<Core>,
+    epoch: u64,
+    mailbox_gen: u64,
+) -> Result<SessionOutcome, String> {
     let (device, token) = core.credentials().ok_or("not enrolled")?;
     let prover = core.prover().ok_or("no device prover configured")?;
     let (url, origin, tls) = core.ws_connect_parts().map_err(|e| e.to_string())?;
@@ -1104,21 +1195,29 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
         )
         .await?;
         match next_server_frame(&mut ws).await? {
-            ServerFrame::Ready { head } => Ok(head),
+            ServerFrame::Ready { head, state_rev } => Ok((head, state_rev)),
             other => Err(format!("expected ready, got {other:?}")),
         }
     };
-    let head = tokio::time::timeout(tuning.handshake_timeout, handshake)
+    let (head, state_rev) = tokio::time::timeout(tuning.handshake_timeout, handshake)
         .await
         .map_err(|_| "relay handshake timed out".to_string())??;
 
     if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
         close_bounded(&mut ws, tuning.send_timeout).await;
-        return Ok(());
+        return Ok(SessionOutcome {
+            healthy: true,
+            mode: RelayMode::WebSocket,
+            uptime: Duration::ZERO,
+            close_code: None,
+            reason: "reset",
+        });
     }
 
     // Established.
+    let established_at = tokio::time::Instant::now();
     core.relay.head.store(head, Ordering::SeqCst);
+    core.relay.set_state_rev(state_rev);
     let (out_tx, mut out_rx) = mpsc::channel::<ClientFrame>(WS_OUT_CAPACITY);
     let carry_over = core.relay.take_carry_over();
     let mut carry_failed = false;
@@ -1144,20 +1243,37 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
     if carry_failed {
         core.relay.end_ws_session(mailbox_gen, std::iter::empty());
         close_bounded(&mut ws, tuning.send_timeout).await;
-        return Ok(());
+        return Ok(SessionOutcome {
+            healthy: false,
+            mode: RelayMode::WebSocket,
+            uptime: established_at.elapsed(),
+            close_code: None,
+            reason: "carry_over_failed",
+        });
     }
     *lock(&core.relay.ws_out) = Some(out_tx);
     core.relay.set_mode(RelayMode::WebSocket, true);
+    tracing::info!(
+        target: "agentchat::relay",
+        mode = ?RelayMode::WebSocket,
+        head,
+        ?state_rev,
+        "relay session established"
+    );
 
     let mut ping = tokio::time::interval(tuning.ping_interval);
     ping.tick().await;
     let mut awaiting_pong = false;
+    let mut pongs_received: u32 = 0;
     let mut ping_ack_mark: usize = 0;
     let mut retry_backoff = tuning.reconnect_min;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
+    let mut close_code: Option<u16> = None;
+    let reason: &'static str;
     loop {
         if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen
         {
+            reason = "reset";
             break;
         }
         if retry_deadline.is_none() && lock(&core.relay.book).has_retry_pending() {
@@ -1170,13 +1286,17 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
             }
         };
         tokio::select! {
-            () = wait_reset(core, epoch) => break,
+            () = wait_reset(core, epoch) => {
+                reason = "reset";
+                break;
+            }
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<ServerFrame>(text.as_str()) {
                         Ok(frame) => {
                             if matches!(frame, ServerFrame::Pong) {
                                 awaiting_pong = false;
+                                pongs_received = pongs_received.saturating_add(1);
                                 if ping_ack_mark > 0 {
                                     core.relay.confirm_ws_acks(ping_ack_mark);
                                     ping_ack_mark = 0;
@@ -1192,11 +1312,26 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
                         .await
                         .is_err()
                     {
+                        reason = "pong_write_error";
                         break;
                     }
                 }
-                Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Pong(_))) => {
+                    pongs_received = pongs_received.saturating_add(1);
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    close_code = frame.map(|f| u16::from(f.code));
+                    reason = "close_frame";
+                    break;
+                }
+                None => {
+                    reason = "eof";
+                    break;
+                }
+                Some(Err(_)) => {
+                    reason = "read_error";
+                    break;
+                }
                 Some(Ok(_)) => {}
             },
             frame = out_rx.recv() => match frame {
@@ -1212,13 +1347,17 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
                         if let Some(cursor) = ack_cursor {
                             core.relay.record_carry_over(cursor);
                         }
+                        reason = "write_error";
                         break;
                     }
                     if let Some(cursor) = ack_cursor {
                         core.relay.record_ws_ack_written(cursor);
                     }
                 }
-                None => break,
+                None => {
+                    reason = "out_channel_closed";
+                    break;
+                }
             },
             () = core.relay.retry_notify.notified() => {
                 if lock(&core.relay.book).has_retry_pending() && retry_deadline.is_none() {
@@ -1240,6 +1379,7 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
             _ = ping.tick() => {
                 if awaiting_pong {
                     tracing::debug!("relay websocket missed pong; reconnecting");
+                    reason = "missed_pong";
                     break;
                 }
                 // Snapshot only ACKs already written to the socket before this Ping.
@@ -1248,6 +1388,7 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
                     .await
                     .is_err()
                 {
+                    reason = "ping_write_error";
                     break;
                 }
                 ping_ack_mark = mark;
@@ -1263,7 +1404,16 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
     }
     core.relay.end_ws_session(mailbox_gen, unsent_acks);
     close_bounded(&mut ws, tuning.send_timeout).await;
-    Ok(())
+    let uptime = established_at.elapsed();
+    let healthy =
+        uptime >= HEALTHY_SESSION_MIN_UPTIME || pongs_received >= HEALTHY_SESSION_MIN_PONGS;
+    Ok(SessionOutcome {
+        healthy,
+        mode: RelayMode::WebSocket,
+        uptime,
+        close_code,
+        reason,
+    })
 }
 
 fn handle_ws_frame(core: &Core, frame: ServerFrame, epoch: u64, mailbox_gen: u64) {
@@ -1286,7 +1436,10 @@ fn handle_ws_frame(core: &Core, frame: ServerFrame, epoch: u64, mailbox_gen: u64
             let id = id.clone();
             core.relay.resolve_pending(&id, frame);
         }
-        ServerFrame::Ready { head } => core.relay.head.store(head, Ordering::SeqCst),
+        ServerFrame::Ready { head, state_rev } => {
+            core.relay.head.store(head, Ordering::SeqCst);
+            core.relay.set_state_rev(state_rev);
+        }
         ServerFrame::Changed { what } => {
             tracing::debug!(%what, "relay change notice");
             core.relay.emit_change(what);
@@ -1358,7 +1511,11 @@ async fn wait_for_ws_upgrade(core: &Core, started_without_prover: bool) {
     }
 }
 
-async fn sse_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(), String> {
+async fn sse_session(
+    core: &Arc<Core>,
+    epoch: u64,
+    mailbox_gen: u64,
+) -> Result<SessionOutcome, String> {
     let (_device, token) = core.credentials().ok_or("not enrolled")?;
     let started_without_prover = core.prover().is_none();
     let mut url = core
@@ -1387,10 +1544,23 @@ async fn sse_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(
     }
 
     if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
-        return Ok(());
+        return Ok(SessionOutcome {
+            healthy: true,
+            mode: RelayMode::Sse,
+            uptime: Duration::ZERO,
+            close_code: None,
+            reason: "reset",
+        });
     }
 
+    let established_at = tokio::time::Instant::now();
+    core.relay.set_state_rev(None);
     core.relay.set_mode(RelayMode::Sse, true);
+    tracing::info!(
+        target: "agentchat::relay",
+        mode = ?RelayMode::Sse,
+        "relay session established"
+    );
     reack_over_http(core, mailbox_gen).await;
     let body = async {
         let mut parser = SseParser::new(core.tuning.max_event_bytes);
@@ -1457,12 +1627,19 @@ async fn sse_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(
             }
         }
     };
-    tokio::select! {
-        () = wait_reset(core, epoch) => {}
-        () = body => {}
-        () = wait_for_ws_upgrade(core, started_without_prover) => {}
-    }
-    Ok(())
+    let (reason, upgraded) = tokio::select! {
+        () = wait_reset(core, epoch) => ("reset", true),
+        () = body => ("sse_ended", false),
+        () = wait_for_ws_upgrade(core, started_without_prover) => ("ws_upgrade_retry", true),
+    };
+    let uptime = established_at.elapsed();
+    Ok(SessionOutcome {
+        healthy: upgraded || uptime >= HEALTHY_SESSION_MIN_UPTIME,
+        mode: RelayMode::Sse,
+        uptime,
+        close_code: None,
+        reason,
+    })
 }
 
 async fn surface_page(
@@ -1491,7 +1668,11 @@ async fn surface_page(
     seen
 }
 
-async fn poll_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(), String> {
+async fn poll_session(
+    core: &Arc<Core>,
+    epoch: u64,
+    mailbox_gen: u64,
+) -> Result<SessionOutcome, String> {
     let started_without_prover = core.prover().is_none();
     let first_after = core.relay.resume_after();
     // First page (no hold) proves the endpoint works and replays anything unacked.
@@ -1500,9 +1681,22 @@ async fn poll_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<
         .await
         .map_err(|e| e.to_string())?;
     if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
-        return Ok(());
+        return Ok(SessionOutcome {
+            healthy: true,
+            mode: RelayMode::LongPoll,
+            uptime: Duration::ZERO,
+            close_code: None,
+            reason: "reset",
+        });
     }
+    let established_at = tokio::time::Instant::now();
+    core.relay.set_state_rev(None);
     core.relay.set_mode(RelayMode::LongPoll, true);
+    tracing::info!(
+        target: "agentchat::relay",
+        mode = ?RelayMode::LongPoll,
+        "relay session established"
+    );
     reack_over_http(core, mailbox_gen).await;
     let mut has_more = first.has_more;
     let seen = surface_page(core, first, epoch, mailbox_gen).await;
@@ -1511,6 +1705,7 @@ async fn poll_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<
     }
     let body = async {
         let mut retry_backoff = core.tuning.reconnect_min;
+        let mut transient_errors: u32 = 0;
         loop {
             let retry_pending = lock(&core.relay.book).has_retry_pending();
             if retry_pending {
@@ -1531,22 +1726,51 @@ async fn poll_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<
             };
             match core.fetch_page(after, wait).await {
                 Ok(page) => {
+                    transient_errors = 0;
                     has_more = page.has_more;
                     let _ = surface_page(core, page, epoch, mailbox_gen).await;
                 }
                 Err(err) => {
-                    tracing::debug!(error = %err, "long-poll ended");
-                    break;
+                    let is_auth = matches!(
+                        err,
+                        agentchat_ports::DirectoryError::Unauthorized
+                            | agentchat_ports::DirectoryError::Forbidden(_)
+                    );
+                    transient_errors = transient_errors.saturating_add(1);
+                    if is_auth || transient_errors > MAX_TRANSIENT_POLL_ERRORS {
+                        tracing::debug!(error = %err, transient_errors, "long-poll ended");
+                        break;
+                    }
+                    let delay = jittered_backoff(
+                        core.tuning.reconnect_min,
+                        (core.tuning.reconnect_min * (1u32 << (transient_errors - 1)))
+                            .min(Duration::from_secs(5)),
+                        u64::from(transient_errors),
+                    );
+                    tracing::debug!(
+                        error = %err,
+                        transient_errors,
+                        delay_ms = delay.as_millis(),
+                        "transient long-poll error; retrying in place"
+                    );
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
     };
-    tokio::select! {
-        () = wait_reset(core, epoch) => {}
-        () = body => {}
-        () = wait_for_ws_upgrade(core, started_without_prover) => {}
-    }
-    Ok(())
+    let (reason, upgraded) = tokio::select! {
+        () = wait_reset(core, epoch) => ("reset", true),
+        () = body => ("long_poll_ended", false),
+        () = wait_for_ws_upgrade(core, started_without_prover) => ("ws_upgrade_retry", true),
+    };
+    let uptime = established_at.elapsed();
+    Ok(SessionOutcome {
+        healthy: upgraded || uptime >= HEALTHY_SESSION_MIN_UPTIME,
+        mode: RelayMode::LongPoll,
+        uptime,
+        close_code: None,
+        reason,
+    })
 }
 
 impl Core {
@@ -1712,5 +1936,19 @@ mod tests {
             "chat.example.com:443"
         ));
         assert!(host_matches_no_proxy("anything.test", 443, "*"));
+    }
+
+    #[test]
+    fn relay_tuning_defaults_and_jittered_backoff_bounds() {
+        let tuning = RelayTuning::default();
+        assert_eq!(tuning.ping_interval, Duration::from_secs(15));
+        assert_eq!(tuning.long_poll_wait_s, 15);
+        assert_eq!(tuning.reconnect_min, Duration::from_millis(500));
+        assert_eq!(tuning.reconnect_max, Duration::from_secs(60));
+        for attempt in 0..32 {
+            let d = jittered_backoff(Duration::from_millis(500), Duration::from_secs(8), attempt);
+            assert!(d >= Duration::from_millis(500));
+            assert!(d <= Duration::from_secs(8));
+        }
     }
 }

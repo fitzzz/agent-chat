@@ -1239,6 +1239,21 @@ impl Engine {
     ///   fall back to their embedded `(pid, started_at_ms)` anchor; other unanchored sessions
     ///   remain untouched until stopped manually or re-anchored.
     pub async fn reap_dead_sessions(&self) -> usize {
+        self.reap_dead_sessions_inner(None).await
+    }
+
+    /// Reaps dead sessions using an already-fetched endpoint snapshot (zero extra connector refresh).
+    pub(crate) async fn reap_dead_sessions_with_snapshot(
+        &self,
+        snapshot: &[agentchat_ports::EndpointSummary],
+    ) -> usize {
+        self.reap_dead_sessions_inner(Some(snapshot)).await
+    }
+
+    async fn reap_dead_sessions_inner(
+        &self,
+        snapshot: Option<&[agentchat_ports::EndpointSummary]>,
+    ) -> usize {
         let mut active_endpoints: BTreeSet<EndpointId> = BTreeSet::new();
         let mut creating_endpoints: BTreeSet<EndpointId> = BTreeSet::new();
         let (creating_ids, revoked_received, pending_eps, anchor_eps) = {
@@ -1283,13 +1298,17 @@ impl Engine {
 
         let live_host_endpoints: BTreeSet<EndpointId> =
             if candidates.iter().any(is_host_managed_endpoint) {
-                self.inner
-                    .endpoints
-                    .list()
-                    .await
-                    .into_iter()
-                    .map(|e| e.id)
-                    .collect()
+                match snapshot {
+                    Some(eps) => eps.iter().map(|e| e.id.clone()).collect(),
+                    None => self
+                        .inner
+                        .endpoints
+                        .list()
+                        .await
+                        .into_iter()
+                        .map(|e| e.id)
+                        .collect(),
+                }
             } else {
                 BTreeSet::new()
             };

@@ -41,7 +41,8 @@ use crate::http::handlers::api::friends::{
 use crate::http::handlers::api::policy;
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions, notify_stopped};
 use crate::http::support::{
-    directory_entries, install_commands, notify_device, notify_user, notify_users_bulk, server_url,
+    directory_entries, install_commands, notify_device, notify_user, notify_users_bulk,
+    notify_users_except_device, server_url,
 };
 use crate::relay::hub::{Hub, HubEvent, Signal};
 use crate::store::friends::FriendRequestOutcome;
@@ -688,6 +689,7 @@ pub struct FriendRequestForm {
 /// `POST /friends/request`: send a friend request by exact handle (rate-limited).
 pub async fn send_friend_request(
     Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
     form: ValidRequest<FriendRequestForm>,
 ) -> laravel::Result<Redirect> {
     let ip = form.request().ip().to_string();
@@ -707,6 +709,7 @@ pub async fn send_friend_request(
     let status = match friends::send_request(user.id, target.id).await? {
         FriendRequestOutcome::Sent => format!("Friend request sent to @{}.", target.handle),
         FriendRequestOutcome::AcceptedMutual => {
+            notify_users_bulk(&hub, &[user.id, target.id], "directory").await?;
             format!("You and @{} are now friends.", target.handle)
         }
         FriendRequestOutcome::AlreadyFriends => {
@@ -722,6 +725,7 @@ pub async fn send_friend_request(
 /// `POST /friends/{handle}/accept`
 pub async fn accept_friend_request(
     Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
     Params(raw_handle): Params<String>,
 ) -> laravel::Result<Redirect> {
     let handle = normalize_handle_input(&raw_handle);
@@ -731,6 +735,7 @@ pub async fn accept_friend_request(
     if !friends::accept(user.id, other.id).await? {
         return Err(laravel::abort_with(404, "friend request not found"));
     }
+    notify_users_bulk(&hub, &[user.id, other.id], "directory").await?;
     Ok(Redirect::back().with(
         "status",
         format!("Accepted friend request from @{}.", other.handle),
@@ -755,6 +760,7 @@ pub async fn decline_friend_request(
 /// `POST /friends/{handle}/remove`
 pub async fn remove_friend(
     Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
     Params(raw_handle): Params<String>,
 ) -> laravel::Result<Redirect> {
     let handle = normalize_handle_input(&raw_handle);
@@ -764,6 +770,7 @@ pub async fn remove_friend(
     if !friends::remove(user.id, other.id).await? {
         return Err(laravel::abort_with(404, "friend not found"));
     }
+    notify_users_bulk(&hub, &[user.id, other.id], "directory").await?;
     Ok(Redirect::back().with("status", format!("Removed @{} from friends.", other.handle)))
 }
 
@@ -1137,6 +1144,12 @@ pub async fn revoke_device(
         })
         .await;
         notify_stopped(&hub, &stopped).await?;
+    }
+    if newly_revoked {
+        let mut peer_ids = friends::visible_peer_ids(user.id).await?;
+        peer_ids.push(user.id);
+        notify_users_except_device(&hub, &peer_ids, Some(device.id), "devices").await?;
+        notify_users_except_device(&hub, &[user.id], Some(device.id), "directory").await?;
     }
     Ok(Redirect::back().with("status", "Device removed."))
 }

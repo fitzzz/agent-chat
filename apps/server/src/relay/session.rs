@@ -33,7 +33,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded interval for reconciling live WebSocket sessions against the durable `mailbox` table
 /// and authoritative device revocation state even if a pub/sub notification is missed.
-pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(120);
 
 /// Upper bound on sending one frame to a stalled outbound channel before disconnecting.
 pub const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -154,12 +154,44 @@ async fn handshake(
 }
 
 /// Sends every pending row after `cursor` (plus undelivered rows below it); returns the new cursor.
-async fn drain(device: i64, mut cursor: u64, tx: &mpsc::Sender<Outbound>) -> Result<u64, Abort> {
+///
+/// When `tolerate_db_errors` is true (periodic reconcile), transient database errors are logged
+/// and the session stays open instead of aborting with `1011`. Explicit device revocation still
+/// terminates the session immediately with `CLOSE_POLICY`.
+async fn drain_inner(
+    device: i64,
+    mut cursor: u64,
+    tx: &mpsc::Sender<Outbound>,
+    tolerate_db_errors: bool,
+) -> Result<u64, Abort> {
     loop {
-        ensure_active(device).await?;
-        let page = mailbox::page(device, cursor)
-            .await
-            .map_err(|_| abort(1011, "mailbox unavailable"))?;
+        match devices::find(device).await {
+            Ok(Some(row)) if row.revoked_at.is_none() => {}
+            Ok(_) => return Err(abort(CLOSE_POLICY, "device revoked")),
+            Err(err) if tolerate_db_errors => {
+                tracing::warn!(
+                    target: "agentchat::relay",
+                    device,
+                    error = %err,
+                    "transient device lookup error during relay reconcile; keeping session alive"
+                );
+                return Ok(cursor);
+            }
+            Err(_) => return Err(abort(1011, "device lookup unavailable")),
+        }
+        let page = match mailbox::page(device, cursor).await {
+            Ok(page) => page,
+            Err(err) if tolerate_db_errors => {
+                tracing::warn!(
+                    target: "agentchat::relay",
+                    device,
+                    error = %err,
+                    "transient mailbox error during relay reconcile; keeping session alive"
+                );
+                return Ok(cursor);
+            }
+            Err(_) => return Err(abort(1011, "mailbox unavailable")),
+        };
         for item in page.items {
             send(
                 tx,
@@ -177,12 +209,35 @@ async fn drain(device: i64, mut cursor: u64, tx: &mpsc::Sender<Outbound>) -> Res
     }
 }
 
+async fn drain(device: i64, cursor: u64, tx: &mpsc::Sender<Outbound>) -> Result<u64, Abort> {
+    drain_inner(device, cursor, tx, false).await
+}
+
+async fn drain_reconcile(
+    device: i64,
+    cursor: u64,
+    tx: &mpsc::Sender<Outbound>,
+) -> Result<u64, Abort> {
+    drain_inner(device, cursor, tx, true).await
+}
+
 async fn on_frame(
     me: &DeviceUser,
     frame: ClientFrame,
     hub: &Hub,
     tx: &mpsc::Sender<Outbound>,
 ) -> Result<(), Abort> {
+    if matches!(frame, ClientFrame::Ping) {
+        if let Err(err) = devices::touch(me.device_pk()).await {
+            tracing::warn!(
+                target: "agentchat::relay",
+                device = me.device_pk(),
+                error = %err,
+                "transient device touch error on relay ping; keeping session alive"
+            );
+        }
+        return send(tx, ServerFrame::Pong).await;
+    }
     ensure_active(me.device_pk()).await?;
     match frame {
         ClientFrame::Send { envelope } => {
@@ -208,13 +263,29 @@ async fn on_frame(
         ClientFrame::Presence {
             transport_key,
             direct_candidates,
-        } => devices::update_presence(me.device_pk(), transport_key.as_ref(), &direct_candidates)
+        } => {
+            let changed = devices::update_presence(
+                me.device_pk(),
+                transport_key.as_ref(),
+                &direct_candidates,
+            )
             .await
-            .map_err(|_| abort(CLOSE_POLICY, "invalid presence")),
-        ClientFrame::Ping => {
-            let _ = devices::touch(me.device_pk()).await;
-            send(tx, ServerFrame::Pong).await
+            .map_err(|_| abort(CLOSE_POLICY, "invalid presence"))?;
+            if changed
+                && let Err(err) =
+                    crate::http::support::notify_presence_peers(hub, me.user_pk(), me.device_pk())
+                        .await
+            {
+                tracing::warn!(
+                    target: "agentchat::relay",
+                    device = me.device_pk(),
+                    error = %err,
+                    "failed to push presence change notice"
+                );
+            }
+            Ok(())
         }
+        ClientFrame::Ping => unreachable!("handled above"),
         ClientFrame::Hello { .. } | ClientFrame::Prove { .. } => {
             Err(abort(CLOSE_PROTOCOL, "already authenticated"))
         }
@@ -247,7 +318,10 @@ async fn serve(
     let head = mailbox::head(device)
         .await
         .map_err(|_| abort(1011, "mailbox unavailable"))?;
-    send(tx, ServerFrame::Ready { head }).await?;
+    let state_rev = devices::state_rev_for_device(me.user_pk(), device)
+        .await
+        .ok();
+    send(tx, ServerFrame::Ready { head, state_rev }).await?;
     let mut cursor = drain(device, resume_after, tx).await?;
 
     let mut reconcile = tokio::time::interval(reconcile_interval);
@@ -260,15 +334,10 @@ async fn serve(
                 let Some(text) = frame else { return Ok(()) };
                 let frame: ClientFrame = serde_json::from_str(&text)
                     .map_err(|_| abort(CLOSE_PROTOCOL, "malformed frame"))?;
-                let is_ping = matches!(frame, ClientFrame::Ping);
                 on_frame(&me, frame, hub, tx).await?;
-                if is_ping {
-                    // Reconcile pending mail on keepalive ping as well.
-                    cursor = drain(device, cursor, tx).await?;
-                }
             }
             _ = reconcile.tick() => {
-                cursor = drain(device, cursor, tx).await?;
+                cursor = drain_reconcile(device, cursor, tx).await?;
             }
             event = events.recv() => match event {
                 Ok(event) if matches!(event.signal, Signal::Resync) => {

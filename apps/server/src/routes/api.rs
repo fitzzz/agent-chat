@@ -48,6 +48,7 @@ pub fn routes(route: &mut Router) {
             route.get("/settings", policy::settings);
             route.put("/settings/action-policy", policy::set_account_action_policy);
             route.post("/activity", sync::post_activity);
+            route.post("/activity/batch", sync::post_activity_batch);
             route.get("/connectors/feed", sync::connector_feed);
 
             route.post("/mailbox", fallback::post);

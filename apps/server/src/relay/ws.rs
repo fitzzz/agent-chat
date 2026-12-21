@@ -25,6 +25,10 @@ pub const MAX_FRAME_BYTES: usize = MAX_ENVELOPE_BYTES + 16_384;
 /// Maximum time to wait for a stalled TCP WebSocket write before closing the socket.
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// RFC 6455 protocol-level WebSocket `Ping` keepalive interval (keeps connections alive past
+/// 20 s / 60 s reverse-proxy idle timeouts without application-layer DB traffic).
+pub const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Computes the canonical ASCII origin (`scheme://host[:port]`, default ports stripped) for the
 /// upgrade request, honoring trusted reverse-proxy `X-Forwarded-Proto` / `X-Forwarded-Host`
 /// headers (already stripped by Laravel for untrusted peers) and matching
@@ -109,7 +113,17 @@ pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Resp
 pub async fn pump(
     socket: WebSocket,
     in_tx: mpsc::Sender<String>,
+    out_rx: mpsc::Receiver<Outbound>,
+) {
+    pump_with_ping_interval(socket, in_tx, out_rx, WS_PING_INTERVAL).await;
+}
+
+/// Like [`pump`] with an explicit RFC 6455 `Message::Ping` keepalive interval (used by tests).
+pub async fn pump_with_ping_interval(
+    socket: WebSocket,
+    in_tx: mpsc::Sender<String>,
     mut out_rx: mpsc::Receiver<Outbound>,
+    ping_interval: Duration,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (close_tx, mut close_rx) = mpsc::channel::<(u16, &'static str)>(1);
@@ -134,6 +148,9 @@ pub async fn pump(
     };
 
     let writer = async move {
+        let mut keepalive = tokio::time::interval(ping_interval);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
         loop {
             tokio::select! {
                 biased;
@@ -145,6 +162,16 @@ pub async fn pump(
                         })))
                         .await;
                     return;
+                }
+                _ = keepalive.tick() => {
+                    let sent = tokio::time::timeout(
+                        WS_WRITE_TIMEOUT,
+                        ws_sink.send(Message::Ping(laravel::axum::body::Bytes::new())),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        return;
+                    }
                 }
                 outgoing = out_rx.recv() => match outgoing {
                     Some(Outbound::Frame(frame)) => {

@@ -527,6 +527,52 @@ impl Engine {
         }
     }
 
+    /// Owner-side rate-limited `Control::GrantRevoked` reply sent back to a verified pinned former
+    /// grantee when it keeps sending `SessionConnect` for a locally revoked/expired/stopped grant
+    /// (at most 1 reply per `(grant, sender_device)` per 6 hours).
+    async fn maybe_reply_grant_revoked(&self, peer: &DeviceAddr, grant: &GrantId) {
+        const COOLDOWN_MS: u64 = 6 * 3_600 * 1_000;
+        let Ok(Some(pin)) = self.inner.store.get_pinned_device(peer).await else {
+            return;
+        };
+        if pin.revoked || pin.trust < TrustLevel::VerifiedByLink {
+            return;
+        }
+        let now = self.now();
+        let key = (grant.clone(), peer.device.clone());
+        {
+            let mut st = self.state();
+            if let Some(last) = st.grant_revoked_reply_sent.get(&key)
+                && now.as_millis().saturating_sub(last.as_millis()) < COOLDOWN_MS
+            {
+                return;
+            }
+            if st.grant_revoked_reply_sent.len() >= crate::engine::MAX_TRACKED_GRANTS
+                && !st.grant_revoked_reply_sent.contains_key(&key)
+                && let Some(oldest) = st
+                    .grant_revoked_reply_sent
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                st.grant_revoked_reply_sent.remove(&oldest);
+            }
+            st.grant_revoked_reply_sent.insert(key, now);
+        }
+        let body = EnvelopeBody {
+            thread: self.inner.ids.thread(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: None,
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::GrantRevoked {
+                grant: grant.clone(),
+            }),
+        };
+        let _ = self.send_body(peer, grant, body, false).await;
+    }
+
     /// Owner side: verifies an inbound `Control::SessionConnect` and stores the reverse route.
     #[allow(
         clippy::too_many_arguments,
@@ -547,22 +593,31 @@ impl Engine {
         if &header.grant != grant {
             return Err(EngineError::Forbidden("grant mismatch".to_string()));
         }
-        let g = self
-            .inner
-            .store
-            .grant(grant)
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("grant {grant}")))?;
-        if g.revoked
-            || g.expires_at.is_some_and(|e| e <= self.now())
-            || !g.grantee_devices.contains(&header.from)
-        {
+        let Some(g) = self.inner.store.grant(grant).await? else {
+            self.maybe_reply_grant_revoked(&header.from, grant).await;
+            return Err(EngineError::NotFound(format!("grant {grant}")));
+        };
+        let is_recorded_grantee = g.grantee_devices.contains(&header.from);
+        if g.revoked || g.expires_at.is_some_and(|e| e <= self.now()) || !is_recorded_grantee {
+            if is_recorded_grantee {
+                self.maybe_reply_grant_revoked(&header.from, grant).await;
+            }
             return Err(EngineError::Forbidden(
                 "session connect not authorized by this grant".to_string(),
             ));
         }
-        let owner_session = self.session_record(&g.session).await?;
+        let owner_session = match self.session_record(&g.session).await {
+            Ok(s) => s,
+            Err(EngineError::NotFound(msg)) => {
+                self.maybe_reply_grant_revoked(&header.from, grant).await;
+                return Err(EngineError::NotFound(msg));
+            }
+            Err(e) => return Err(e),
+        };
         if owner_session.stopped || owner_session.is_grantee {
+            if owner_session.stopped {
+                self.maybe_reply_grant_revoked(&header.from, grant).await;
+            }
             return Err(EngineError::Forbidden(
                 "session is no longer shared".to_string(),
             ));
@@ -584,23 +639,43 @@ impl Engine {
         if let Some(key) = self.load_grant_key(grant).await {
             let my_bundle = self.inner.identity.keys_snapshot();
             let my_keys_list = my_bundle.all_public_keys();
-            let mut grantee_candidates = vec![pin.keys.clone()];
-            if let Ok(devices) = self.inner.directory.devices(&header.from.participant).await
-                && let Some(dir_dev) = devices
-                    .into_iter()
-                    .find(|d| d.id == header.from.device && !d.revoked)
-                && dir_dev.keys.sign == pin.keys.sign
-                && agentchat_crypto::verify_kem_cert(&dir_dev.keys, self.now()).is_ok()
-                && !grantee_candidates.contains(&dir_dev.keys)
-            {
-                grantee_candidates.push(dir_dev.keys);
-            }
-            let valid = grantee_candidates.iter().any(|gk| {
+            let matches_proof = |gk: &agentchat_protocol::DevicePublicKeys| {
                 my_keys_list.iter().any(|ok| {
                     let expected = share_link_proof(&key, ShareRole::Grantee, gk, ok);
                     proofs_match(&expected, proof)
                 })
-            });
+            };
+            // Fast path: check pinned keys first (zero directory calls when peer KEM unchanged).
+            let mut valid = matches_proof(&pin.keys);
+            if !valid {
+                let now = self.now();
+                let check_dir = |devices: Vec<agentchat_server_contract::DeviceRecord>| {
+                    devices
+                        .into_iter()
+                        .find(|d| d.id == header.from.device && !d.revoked)
+                        .filter(|d| {
+                            d.keys.sign == pin.keys.sign
+                                && agentchat_crypto::verify_kem_cert(&d.keys, now).is_ok()
+                        })
+                        .is_some_and(|d| matches_proof(&d.keys))
+                };
+                if let Ok(cached_devices) = self
+                    .cached_participant_devices(&header.from.participant)
+                    .await
+                {
+                    valid = check_dir(cached_devices);
+                }
+                if !valid {
+                    // Cache miss or peer rotated KEM since cache fill: invalidate and refresh once.
+                    self.invalidate_device_keys_cache(Some(&header.from.participant));
+                    if let Ok(fresh_devices) = self
+                        .cached_participant_devices(&header.from.participant)
+                        .await
+                    {
+                        valid = check_dir(fresh_devices);
+                    }
+                }
+            }
             if !valid {
                 return Err(EngineError::Forbidden(
                     "session connect proof mismatch".to_string(),
@@ -685,6 +760,7 @@ impl Engine {
             lease_removed,
             confined_eps,
             caps_removed,
+            ledger_removed,
         ) = {
             let mut st = self.state();
             let mut closed_tickets = Vec::new();
@@ -761,6 +837,7 @@ impl Engine {
             // `F-12`: Clear `peer_grant_caps` and `in_flight_history_requests` unconditionally
             // on both local revoke and remote `GrantRevoked` / `SessionDisconnect`!
             let caps_removed = st.peer_grant_caps.remove(grant).is_some();
+            let ledger_removed = st.grant_probe_ledger.remove(grant).is_some();
             st.in_flight_history_requests.remove(grant);
             st.boot_announced_wire_caps.remove(grant);
             st.boot_probed_host_room_members.remove(grant);
@@ -773,10 +850,14 @@ impl Engine {
                 lease_removed,
                 confined_eps,
                 caps_removed,
+                ledger_removed,
             )
         };
         if caps_removed {
             self.persist_peer_grant_caps().await;
+        }
+        if ledger_removed {
+            self.persist_grant_probe_ledger().await;
         }
         if removed_outbound {
             self.persist_outbound_tickets().await;

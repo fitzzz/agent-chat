@@ -141,6 +141,27 @@ pub trait Link: Send + Sync {
         None
     }
 
+    /// Publishes local LAN presence over an already-connected duplex transport (e.g. WS
+    /// `ClientFrame::Presence`), returning `Ok(true)` if sent on the wire or `Ok(false)` when
+    /// callers should fall back to `Directory::publish_presence`.
+    async fn publish_presence(
+        &self,
+        _transport_key: Option<&[u8]>,
+        _candidates: &[String],
+    ) -> Result<bool, LinkError> {
+        Ok(false)
+    }
+
+    /// Whether the active relay transport supports server-initiated push notices (WS or SSE).
+    fn is_push_capable(&self) -> bool {
+        false
+    }
+
+    /// Monotonic control-plane state revision advertised by the server in `ServerFrame::Ready`.
+    fn relay_state_rev(&self) -> Option<i64> {
+        None
+    }
+
     /// Explicitly admits a verified/pinned peer's transport public key into the LAN allowlist.
     async fn allow_peer(&self, _peer: &DeviceAddr, _transport_key: &[u8]) -> Result<(), LinkError> {
         Ok(())
@@ -239,6 +260,10 @@ impl Drop for LiveListener {
 #[async_trait]
 pub trait Endpoints: Send + Sync {
     async fn list(&self) -> Vec<EndpointSummary>;
+    /// Returns the most recently cached endpoint summaries without re-running connector discovery.
+    async fn cached_list(&self) -> Vec<EndpointSummary> {
+        self.list().await
+    }
     async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId>;
     async fn ring(
         &self,
@@ -323,6 +348,10 @@ pub trait Directory: Send + Sync {
     }
     async fn update_device_keys(&self, req: &UpdateDeviceKeysRequest)
     -> Result<(), DirectoryError>;
+    /// Fetches the authenticated participant's own directory record (`GET /api/v1/me`).
+    async fn me(&self) -> Result<DirectoryParticipant, DirectoryError> {
+        Err(DirectoryError::NotImplemented("me"))
+    }
     async fn find_participants(
         &self,
         query: &str,
@@ -368,9 +397,22 @@ pub trait Directory: Send + Sync {
         &self,
         participant: &ParticipantId,
     ) -> Result<Vec<PeerPresence>, DirectoryError>;
+    /// Fetches fresh LAN presence hints for all direct-grant peers and own other devices in one
+    /// unfiltered `GET /api/v1/presence` call.
+    async fn fetch_all_presence(&self) -> Result<Vec<PeerPresence>, DirectoryError> {
+        Err(DirectoryError::NotImplemented("fetch_all_presence"))
+    }
     async fn fetch_setting_requests(&self) -> Result<Vec<SettingRequestDto>, DirectoryError>;
     async fn ack_setting_request(&self, id: &str, accepted: bool) -> Result<(), DirectoryError>;
     async fn post_activity_meta(&self, event: &ActivityEventDto) -> Result<(), DirectoryError>;
+    /// Posts a batch of content-free activity metadata events (`POST /api/v1/activity/batch`).
+    async fn post_activity_meta_batch(
+        &self,
+        events: &[ActivityEventDto],
+    ) -> Result<(), DirectoryError> {
+        let _ = events;
+        Err(DirectoryError::NotImplemented("post_activity_meta_batch"))
+    }
     async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError>;
     /// Server-side mirror of this device's active shared sessions (`GET /api/v1/sessions`).
     async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {

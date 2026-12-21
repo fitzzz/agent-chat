@@ -251,6 +251,7 @@ pub async fn stream(
             }
         }
         Ok(())
-    });
+    })
+    .keep_alive(15.seconds());
     Ok(stream)
 }

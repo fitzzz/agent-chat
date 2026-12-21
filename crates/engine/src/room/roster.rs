@@ -47,12 +47,28 @@ impl Engine {
     }
 
     /// Refreshes cached own handle, display name, and device name off the message hot path (`T-25`).
+    ///
+    /// Queries `GET /api/v1/me` first instead of downloading the entire team directory, falling
+    /// back cleanly to `find_participants("")` when talking to an older server or test double.
     pub(crate) async fn refresh_own_identity_cache(&self) {
         let me = self.me();
         let fallback_display = self.display_name();
-        if let Ok(people) = self.inner.directory.find_participants("").await
-            && let Some(mine) = people.into_iter().find(|p| p.id == me.participant)
-        {
+        let mine = match self.inner.directory.me().await {
+            Ok(p) if p.id == me.participant => Some(p),
+            Ok(p) => Some(p),
+            Err(
+                agentchat_ports::DirectoryError::NotImplemented(_)
+                | agentchat_ports::DirectoryError::NotFound(_),
+            ) => self
+                .inner
+                .directory
+                .find_participants("")
+                .await
+                .ok()
+                .and_then(|people| people.into_iter().find(|p| p.id == me.participant)),
+            Err(_) => None,
+        };
+        if let Some(mine) = mine {
             let (handle, display) = split_handle_and_display(
                 Some(mine.handle.as_str()),
                 Some(mine.display_name.as_str()),
@@ -74,6 +90,7 @@ impl Engine {
             if let Some(dn) = dev_name {
                 st.own_device_name_cache = Some(dn);
             }
+            st.last_identity_cache_refresh_at = Some(self.now());
         }
         if self.state().own_device_name_cache.is_none() {
             let dn = self.display_device_name().await;

@@ -905,6 +905,22 @@ impl Directory for ServerClient {
             .await
     }
 
+    async fn me(&self) -> Result<DirectoryParticipant, DirectoryError> {
+        match self
+            .inner
+            .core
+            .send_json::<(), DirectoryParticipant>(Method::GET, &["api", "v1", "me"], None, true)
+            .await
+        {
+            Ok(me) => Ok(me),
+            Err(DirectoryError::NotFound(_)) => Err(DirectoryError::NotImplemented("me")),
+            Err(DirectoryError::Network(msg)) if msg.starts_with("HTTP 405") => {
+                Err(DirectoryError::NotImplemented("me"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn find_participants(
         &self,
         query: &str,
@@ -1018,6 +1034,13 @@ impl Directory for ServerClient {
         core.get_url(url, DEFAULT_REQUEST_TIMEOUT).await
     }
 
+    async fn fetch_all_presence(&self) -> Result<Vec<PeerPresence>, DirectoryError> {
+        self.inner
+            .core
+            .send_json::<(), Vec<PeerPresence>>(Method::GET, &["api", "v1", "presence"], None, true)
+            .await
+    }
+
     async fn fetch_setting_requests(&self) -> Result<Vec<SettingRequestDto>, DirectoryError> {
         self.inner
             .core
@@ -1041,6 +1064,31 @@ impl Directory for ServerClient {
             .core
             .send_empty(Method::POST, &["api", "v1", "activity"], Some(event))
             .await
+    }
+
+    async fn post_activity_meta_batch(
+        &self,
+        events: &[ActivityEventDto],
+    ) -> Result<(), DirectoryError> {
+        match self
+            .inner
+            .core
+            .send_empty(
+                Method::POST,
+                &["api", "v1", "activity", "batch"],
+                Some(events),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(DirectoryError::NotFound(_)) => {
+                Err(DirectoryError::NotImplemented("post_activity_meta_batch"))
+            }
+            Err(DirectoryError::Network(msg)) if msg.starts_with("HTTP 405") => {
+                Err(DirectoryError::NotImplemented("post_activity_meta_batch"))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError> {
@@ -1358,6 +1406,29 @@ impl Link for ServerClient {
 
     async fn is_connected(&self) -> bool {
         !matches!(self.relay_mode(), RelayMode::Disconnected)
+    }
+
+    async fn publish_presence(
+        &self,
+        transport_key: Option<&[u8]>,
+        candidates: &[String],
+    ) -> Result<bool, LinkError> {
+        if self.relay_mode() != RelayMode::WebSocket {
+            return Ok(false);
+        }
+        let sent = self.inner.core.relay.ws_send(ClientFrame::Presence {
+            transport_key: transport_key.map(|k| agentchat_protocol::B64(k.to_vec())),
+            direct_candidates: candidates.to_vec(),
+        });
+        Ok(sent)
+    }
+
+    fn is_push_capable(&self) -> bool {
+        matches!(self.relay_mode(), RelayMode::WebSocket | RelayMode::Sse)
+    }
+
+    fn relay_state_rev(&self) -> Option<i64> {
+        self.inner.core.relay.state_rev()
     }
 
     async fn update_peer_candidates(

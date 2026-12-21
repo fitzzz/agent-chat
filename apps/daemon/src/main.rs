@@ -155,6 +155,9 @@ fn main() -> ExitCode {
         .init();
     let args = Args::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(16)
+        .thread_name("agentchat-rt")
         .enable_all()
         .build()
     {

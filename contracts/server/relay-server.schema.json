@@ -73,6 +73,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "state_rev": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "type": {
           "const": "ready",
           "type": "string"

@@ -567,6 +567,9 @@ pub mod relay {
         },
         Ready {
             head: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(type = "number | null")]
+            state_rev: Option<i64>,
         },
         Deliver {
             cursor: u64,

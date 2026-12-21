@@ -1096,3 +1096,41 @@ async fn codex_no_daemon_hook_persists_kernel_attested_session_mapping_only_for_
     assert_eq!(parsed["started_at_ms"], 4100);
     assert_eq!(parsed["thread_id"], "01a26122-cccc-7000-8000-000000000003");
 }
+
+#[tokio::test]
+async fn cached_list_avoids_refresh_and_unchanged_refresh_emits_no_change_events() {
+    let t = test_env();
+    proc(&t.processes, 300, None, 3_000, "claude", &["claude"], &[]);
+    let (claude, claude_s) = fake(
+        "claude-code",
+        ConnectorRole::Agent,
+        DoorKind::LocalSocket,
+        false,
+    );
+    script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
+    let host = ConnectorHost::new(t.env.clone(), vec![claude], Vec::new());
+    let mut changes = host.changes();
+
+    // First refresh emits the newly discovered endpoint.
+    let first = host.list().await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        changes.next().await.unwrap(),
+        endpoint_id("claude-code", "c1")
+    );
+
+    // cached_list returns the cached snapshot without re-running connector discovery.
+    script(&claude_s).sessions.clear();
+    let cached = host.cached_list().await;
+    assert_eq!(cached, first, "cached_list must not trigger refresh()");
+
+    // Restore identical session and re-refresh -> zero spurious change notifications.
+    script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
+    let second = host.list().await;
+    assert_eq!(second, first);
+    let spurious = tokio::time::timeout(std::time::Duration::from_millis(50), changes.next()).await;
+    assert!(
+        spurious.is_err(),
+        "unchanged normalized endpoint metadata must not emit change events"
+    );
+}

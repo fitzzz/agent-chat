@@ -101,6 +101,28 @@ impl WsClient {
         }
     }
 
+    /// Reads one raw RFC 6455 frame and returns `(opcode, payload)`.
+    #[allow(dead_code, reason = "used by relay_ws ping test")]
+    pub async fn recv_raw(&mut self) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 2];
+        self.stream.read_exact(&mut header).await.unwrap();
+        let opcode = header[0] & 0x0f;
+        let mut len = u64::from(header[1] & 0x7f);
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            self.stream.read_exact(&mut ext).await.unwrap();
+            len = u64::from(u16::from_be_bytes(ext));
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            self.stream.read_exact(&mut ext).await.unwrap();
+            len = u64::from_be_bytes(ext);
+        }
+        assert_eq!(header[1] & 0x80, 0, "servers never mask frames");
+        let mut payload = vec![0u8; usize::try_from(len).unwrap()];
+        self.stream.read_exact(&mut payload).await.unwrap();
+        (opcode, payload)
+    }
+
     pub async fn recv_json(&mut self) -> serde_json::Value {
         match self.recv().await {
             Frame::Text(text) => serde_json::from_str(&text).unwrap(),
