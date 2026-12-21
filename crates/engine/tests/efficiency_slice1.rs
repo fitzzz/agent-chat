@@ -362,6 +362,7 @@ struct SpyLink {
     state_rev: AtomicI64, // -1 means None
     local_presence: Mutex<Option<(Vec<u8>, Vec<String>)>>,
     ws_presence_ok: AtomicBool,
+    liveness_tx: tokio::sync::broadcast::Sender<Reachability>,
 }
 
 impl Link for SpyLink {
@@ -391,6 +392,21 @@ impl Link for SpyLink {
     }
     fn incoming(&self) -> BoxStream<'static, Incoming> {
         Box::pin(futures_util::stream::pending())
+    }
+    fn liveness(&self) -> Option<BoxStream<'static, Reachability>> {
+        let rx = self.liveness_tx.subscribe();
+        Some(Box::pin(futures_util::stream::unfold(
+            rx,
+            |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(r) => return Some((r, rx)),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        )))
     }
     fn ack<'a, 'b>(&'a self, _token: AckToken) -> BoxFuture<'b, Result<(), LinkError>>
     where
@@ -491,12 +507,14 @@ fn build_spy_engine(
         devices_map: Mutex::new(Vec::new()),
         active_grants: Mutex::new(Vec::new()),
     });
+    let (liveness_tx, _) = tokio::sync::broadcast::channel(16);
     let link = Arc::new(SpyLink {
         counts: counts.clone(),
         push_capable: AtomicBool::new(true),
         state_rev: AtomicI64::new(initial_rev),
         local_presence: Mutex::new(Some((vec![0x77; 32], vec!["10.0.0.5:4444".into()]))),
         ws_presence_ok: AtomicBool::new(true),
+        liveness_tx,
     });
     let store = Arc::new(InMemoryStore::default());
     let mut platform = agentchat_testkit::fake_daemon_platform(
@@ -562,6 +580,46 @@ async fn on_reconnect_skips_rest_burst_when_state_rev_matches_and_syncs_when_rev
         0,
         "unchanged local presence must not re-send on matching-rev reconnect"
     );
+
+    // Drive real liveness transitions through `run_background_every`: Online -> Offline ->
+    // advance 120 s (simulating laptop wake from sleep) -> Online with matching state_rev == 42.
+    // REST burst MUST stay skipped while WS presence MUST re-publish once to revive `presence_at`
+    // past the 90 s `PRESENCE_WINDOW_MS` (SV-53).
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let bg = tokio::spawn(
+        engine
+            .clone()
+            .run_background_every(shutdown.clone(), std::time::Duration::from_secs(3600)),
+    );
+    tokio::task::yield_now().await;
+    let _ = link.liveness_tx.send(Reachability::Online);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let _ = link.liveness_tx.send(Reachability::Offline);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    clock.advance_ms(120_000);
+    counts.server_info.store(0, Ordering::SeqCst);
+    counts.list_sessions.store(0, Ordering::SeqCst);
+    counts.setting_requests.store(0, Ordering::SeqCst);
+    counts.publish_presence_ws.store(0, Ordering::SeqCst);
+    counts.publish_presence_http.store(0, Ordering::SeqCst);
+    let _ = link.liveness_tx.send(Reachability::Online);
+    for _ in 0..50 {
+        if counts.publish_presence_ws.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    shutdown.cancel();
+    let _ = bg.await;
+    assert_eq!(counts.server_info.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.list_sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.setting_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counts.publish_presence_ws.load(Ordering::SeqCst),
+        1,
+        "long offline (>=60s) reconnect must re-publish WS presence to revive expired presence_at"
+    );
+    assert_eq!(counts.publish_presence_http.load(Ordering::SeqCst), 0);
 
     // Now server advertises a new state_rev = 99 -> reconnect MUST run full REST sync!
     link.state_rev.store(99, Ordering::SeqCst);

@@ -460,7 +460,7 @@ impl Engine {
     pub async fn handle_reconnect(&self) {
         let now = self.now();
         let current_rev = self.inner.link.relay_state_rev();
-        let (skip_rest_burst, need_identity_refresh) = {
+        let (skip_rest_burst, need_identity_refresh, long_offline) = {
             let st = self.state();
             let rev_matches = current_rev.is_some() && current_rev == st.last_synced_state_rev;
             let brief_reconnect = st.last_disconnected_at.is_some_and(|d| {
@@ -468,10 +468,13 @@ impl Engine {
             }) && st.last_full_sync_at.is_some_and(|s| {
                 now.as_millis().saturating_sub(s.as_millis()) < BRIEF_RECONNECT_SYNC_FRESH_MS
             });
+            let long_offline = st.last_disconnected_at.is_some_and(|d| {
+                now.as_millis().saturating_sub(d.as_millis()) >= BRIEF_RECONNECT_OFFLINE_MAX_MS
+            });
             let id_stale = st.last_identity_cache_refresh_at.is_none_or(|t| {
                 now.as_millis().saturating_sub(t.as_millis()) >= SERVER_INFO_REFRESH_MS
             });
-            (rev_matches || brief_reconnect, id_stale)
+            (rev_matches || brief_reconnect, id_stale, long_offline)
         };
 
         if !skip_rest_burst {
@@ -496,7 +499,10 @@ impl Engine {
                 st.last_synced_state_rev = current_rev;
             }
         } else {
-            self.publish_local_presence_if_changed(false).await;
+            // After a >= 60 s disconnect (e.g. laptop wake from sleep), server `presence_at`
+            // may have expired past `PRESENCE_WINDOW_MS` (90 s) and `devices::touch` will not
+            // resurrect expired presence (SV-53); re-publish once over WS (0 HTTP calls).
+            self.publish_local_presence_if_changed(long_offline).await;
         }
 
         if self.inner.identity.keys_unpublished() {
