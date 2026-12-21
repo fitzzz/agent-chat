@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -327,7 +328,18 @@ pub struct PaseoConnector {
     /// on-disk state has not changed. Never consulted by `state()` or `ring()`.
     discover_cache_cfg: Option<(Option<PathBuf>, Duration)>,
     discover_cache: Mutex<Option<CachedDiscover>>,
+    /// Set once an older Paseo rejects `ls --background`, so later polls use the legacy listing
+    /// instead of failing on every tick.
+    legacy_listing: AtomicBool,
 }
+
+/// Lists every live agent, including **background** agents (and agents in background
+/// workspaces). Paseo's `ls` hides those by default; without them a background agent has no host
+/// row, its `agentchat-mcp` shim falls back to a disposable `ep_mcp_<pid>` endpoint, and the next
+/// Paseo restart closes its shares and group-chat memberships as if the person had left.
+const LS_ARGS: [&str; 4] = ["ls", "-g", "--background", "--json"];
+/// Listing for Paseo builds that predate `ls --background`.
+const LS_ARGS_LEGACY: [&str; 3] = ["ls", "-g", "--json"];
 
 impl core::fmt::Debug for PaseoConnector {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -355,6 +367,7 @@ impl PaseoConnector {
             door,
             discover_cache_cfg: None,
             discover_cache: Mutex::new(None),
+            legacy_listing: AtomicBool::new(false),
         }
     }
 
@@ -371,6 +384,7 @@ impl PaseoConnector {
             door,
             discover_cache_cfg: Some((paseo_dir, safety_ttl)),
             discover_cache: Mutex::new(None),
+            legacy_listing: AtomicBool::new(false),
         }
     }
 
@@ -390,7 +404,22 @@ impl PaseoConnector {
     }
 
     async fn agents(&self) -> Result<Vec<Value>, ConnectorError> {
-        let v = self.run(&["ls", "-g", "--json"]).await.map_err(map_err)?;
+        let legacy = self.legacy_listing.load(Ordering::Relaxed);
+        let listed = if legacy {
+            self.run(&LS_ARGS_LEGACY).await
+        } else {
+            self.run(&LS_ARGS).await
+        };
+        let v = match listed {
+            Err(DoorError::Rejected { message, .. })
+                if !legacy && message.contains("unknown option '--background'") =>
+            {
+                self.legacy_listing.store(true, Ordering::Relaxed);
+                self.run(&LS_ARGS_LEGACY).await
+            }
+            other => other,
+        }
+        .map_err(map_err)?;
         if let Some(arr) = v.as_array() {
             return Ok(arr.clone());
         }
@@ -990,7 +1019,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_state_is_refused_without_sending() {
         let script = r#"{"scenario":"unknown","op":"ring","expect":{}}
-{"door":"cli","method":"ls","params":{"args":["ls","-g","--json"]},"result":[{"id":"ag-unk","title":"t","status":"mystery"}]}"#;
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":[{"id":"ag-unk","title":"t","status":"mystery"}]}"#;
         let replay = Replay::new(crate::harness::replay::ReplayScript::parse(script).unwrap());
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
         let c = PaseoConnector::with_door(
@@ -1018,6 +1047,97 @@ mod tests {
                 .iter()
                 .all(|o| !o.method.starts_with("send")),
             "unknown state must refuse before calling paseo send"
+        );
+    }
+
+    /// Answers `ls` like Paseo would and records every argv it received.
+    struct ListingDoor {
+        supports_background: bool,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Door for ListingDoor {
+        async fn call(&self, _method: &str, params: Value) -> Result<Value, DoorError> {
+            let args: Vec<String> = params["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect();
+            let background = args.iter().any(|a| a == "--background");
+            self.calls.lock().unwrap().push(args);
+            if background && !self.supports_background {
+                return Err(DoorError::Rejected {
+                    code: 1,
+                    message: "error: unknown option '--background'".to_string(),
+                });
+            }
+            let mut agents = vec![json!({"id": "ag-fg", "name": "foreground", "status": "idle"})];
+            if background {
+                agents.push(json!({"id": "ag-bg", "name": "company-brain", "status": "idle"}));
+            }
+            Ok(Value::Array(agents))
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_includes_background_agents_so_their_shim_binds_the_host_row() {
+        let door = Arc::new(ListingDoor {
+            supports_background: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn = PaseoConnector::with_door(bundled_manifest().unwrap(), env, door.clone());
+
+        let ids: Vec<String> = conn
+            .discover()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.native_id.0)
+            .collect();
+        assert_eq!(ids, ["ag-fg", "ag-bg"]);
+        assert_eq!(
+            conn.state(&NativeSessionId("ag-bg".into())).await.unwrap(),
+            SessionState::Idle,
+            "a background agent is a live, ringable session"
+        );
+        assert!(
+            door.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|args| args == &LS_ARGS.map(String::from)),
+        );
+    }
+
+    #[tokio::test]
+    async fn older_paseo_without_background_listing_falls_back_once_and_stays_legacy() {
+        let door = Arc::new(ListingDoor {
+            supports_background: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn = PaseoConnector::with_door(bundled_manifest().unwrap(), env, door.clone());
+
+        let first = conn.discover().await.unwrap();
+        assert_eq!(
+            first.len(),
+            1,
+            "legacy listing still discovers foreground agents"
+        );
+        let second = conn.discover().await.unwrap();
+        assert_eq!(second.len(), 1);
+        let calls = door.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [
+                LS_ARGS.map(String::from).to_vec(),
+                LS_ARGS_LEGACY.map(String::from).to_vec(),
+                LS_ARGS_LEGACY.map(String::from).to_vec(),
+            ],
+            "the rejected flag is tried once, then never again"
         );
     }
 

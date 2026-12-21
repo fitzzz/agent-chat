@@ -1,4 +1,4 @@
 {"scenario":"busy_queue_no_interrupt","op":"ring","session":"agent-9","expect":{"outcome":"delivered"}}
-{"door":"cli","method":"ls","params":{"args":["ls","-g","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"running","provider":"claude","cwd":"/work/billing"}]}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"running","provider":"claude","cwd":"/work/billing"}]}}
 # Explicit steer joins the running turn immediately without interrupting (external CLI callers default to interrupt).
 {"door":"cli","method":"send","params":{"args":["send","--behavior","steer","--no-wait","--json","agent-9","${DOORBELL}"]},"result":{"steered":true}}

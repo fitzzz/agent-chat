@@ -1,3 +1,3 @@
 {"scenario":"uncertain_mid_call_timeout","op":"ring","session":"agent-9","expect":{"outcome":"uncertain"}}
-{"door":"cli","method":"ls","params":{"args":["ls","-g","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"idle","provider":"claude","cwd":"/work/billing"}]}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"idle","provider":"claude","cwd":"/work/billing"}]}}
 {"door":"cli","method":"send","params":{"args":["send","--behavior","steer","--no-wait","--json","agent-9","${DOORBELL}"]},"hang":true}

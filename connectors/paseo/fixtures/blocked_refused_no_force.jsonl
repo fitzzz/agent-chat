@@ -1,2 +1,2 @@
 {"scenario":"blocked_refused_no_force","op":"ring","session":"agent-9","expect":{"outcome":"refused","state":"blocked"}}
-{"door":"cli","method":"ls","params":{"args":["ls","-g","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"waiting_permission","provider":"claude","cwd":"/work/billing"}]}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"waiting_permission","provider":"claude","cwd":"/work/billing"}]}}
