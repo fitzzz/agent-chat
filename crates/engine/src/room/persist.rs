@@ -1813,6 +1813,7 @@ mod tests {
                 local_endpoint: None,
                 join_order: 1,
                 share: None,
+                disconnected_since: None,
             },
         );
         eng.state().host_rooms.insert(room_sid.clone(), hr);
@@ -2066,6 +2067,7 @@ mod tests {
                 local_endpoint: None,
                 join_order: 1,
                 share: None,
+                disconnected_since: None,
             },
         );
         eng.state().host_rooms.insert(live_sid.clone(), hr);
@@ -2263,6 +2265,7 @@ mod tests {
                         host: true,
                         legacy: false,
                         session: Some(host_sid.clone()),
+                        disconnected: false,
                     }],
                     self_session: None,
                     self_session_title: None,

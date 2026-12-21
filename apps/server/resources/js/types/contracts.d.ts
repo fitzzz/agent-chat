@@ -69,7 +69,13 @@ export type RoomMember = { participant: ParticipantId, device: DeviceId, handle:
 /**
  * Globally unique session ID for this member (host's session or guest's paired session).
  */
-session?: SharedSessionId | null, };
+session?: SharedSessionId | null, 
+/**
+ * The member's local agent session stopped unexpectedly (crash, harness or host restart):
+ * they stay in the group, are shown as disconnected (never as connected), and catch up on
+ * missed messages when their session returns (ICR ROOM-PRESENCE-001).
+ */
+disconnected?: boolean, };
 
 export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, 
 /**
@@ -130,7 +136,7 @@ epoch?: bigint, } | { "control": "room_history_replay", grant: GrantId, session:
 /**
  * Additive room incarnation epoch binding (0 for legacy peers).
  */
-epoch?: bigint, } | { "control": "peer_caps", grant: GrantId, caps?: Array<string>, };
+epoch?: bigint, } | { "control": "room_presence", grant: GrantId, session: SharedSessionId, connected: boolean, } | { "control": "peer_caps", grant: GrantId, caps?: Array<string>, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 

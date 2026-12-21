@@ -1536,7 +1536,8 @@ pub fn evaluate_inbound(
                     grant == &header.grant && members.len() <= usize::from(limits.room_max_members)
                 }
                 BodyKind::Control(Control::RoomHistoryRequest { grant, .. })
-                | BodyKind::Control(Control::PeerCaps { grant, .. }) => grant == &header.grant,
+                | BodyKind::Control(Control::PeerCaps { grant, .. })
+                | BodyKind::Control(Control::RoomPresence { grant, .. }) => grant == &header.grant,
                 BodyKind::Control(Control::RoomHistoryReplay {
                     grant,
                     from_seq,

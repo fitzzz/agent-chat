@@ -387,7 +387,14 @@ fn render_who_value(
                 if let Some(st) = sanitize_cli_opt_label(member.session_title.as_deref()) {
                     parts.push(st);
                 }
-                let mut status = if member.online { "ONLINE" } else { "OFFLINE" }.to_string();
+                let mut status = if member.disconnected {
+                    "DISCONNECTED (session stopped, catches up on return)"
+                } else if member.online {
+                    "ONLINE"
+                } else {
+                    "OFFLINE"
+                }
+                .to_string();
                 if member.legacy {
                     status.push_str(" (needs update)");
                 }

@@ -418,6 +418,14 @@ impl Engine {
                     st.endpoint_connect_cancel_gen.get(ep).copied().unwrap_or(0) != ep_connect_gen
                 })
         };
+        // Reconnecting with the link of a group chat this person never left (their previous
+        // session stopped unexpectedly): rebind that membership instead of joining again
+        // (ICR ROOM-PRESENCE-001).
+        if let (Ok(link), Some(ep)) = (ShareLink::parse_url(url), caller.endpoint.as_ref())
+            && let Some(resumed) = self.resume_parked_share(&link.share, ep).await?
+        {
+            return Ok(resumed);
+        }
         // Transparent zero-server local pairing when `url` is an active share on THIS daemon.
         if let Ok(link) = ShareLink::parse_url(url)
             && let Some(local_result) = self.connect_local(caller, &link).await?
@@ -750,6 +758,7 @@ impl Engine {
     /// Cleans up open tickets, holds, leases, and active confined turns belonging to a closed or
     /// disconnected grant without prematurely bumping progress waiters.
     pub(crate) async fn cleanup_closed_grant(&self, grant: &GrantId, peer: Option<&DeviceAddr>) {
+        self.forget_parked_membership(grant).await;
         self.cancel_jobs_for_grant(grant, peer);
         let (
             closed_tickets,

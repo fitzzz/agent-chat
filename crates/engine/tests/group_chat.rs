@@ -3375,3 +3375,194 @@ async fn fitz_1a_group_room_workspace_actions_tripwires_dlp_catchup_and_clamps()
         "block"
     );
 }
+
+// =================================================================================================
+// ICR ROOM-PRESENCE-001: an unexpected session stop keeps the member in the group as
+// disconnected (never "left"), and the member catches up when the session comes back.
+// =================================================================================================
+
+fn group_member<'a>(
+    node_groups: &'a [agentchat_ipc_contract::GroupChatSummary],
+    handle: &str,
+) -> &'a agentchat_ipc_contract::GroupMemberSummary {
+    node_groups
+        .first()
+        .and_then(|g| g.members.iter().find(|m| m.handle == handle))
+        .unwrap_or_else(|| panic!("@{handle} must still be a member: {node_groups:?}"))
+}
+
+async fn eventually_member_disconnected(node: &Node, handle: &str, expected: bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+    loop {
+        let res = node
+            .engine
+            .find_peer_for(&room_mcp(node), "")
+            .await
+            .unwrap();
+        if res
+            .group_chats
+            .first()
+            .and_then(|g| g.members.iter().find(|m| m.handle == handle))
+            .is_some_and(|m| m.disconnected == expected && m.online == !expected)
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn notice_with(items: &[InboxItem], needles: &[&str]) -> bool {
+    items.iter().any(|i| {
+        i.item_kind == Some(InboxItemKind::DaemonNotice)
+            && needles.iter().all(|n| i.framed_text.contains(n))
+    })
+}
+
+#[tokio::test]
+async fn unexpected_session_stop_keeps_member_disconnected_and_same_session_catches_up() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Ops Team Bot Room").await;
+    let _ = drain_notices(&fitz, 100).await;
+    let _ = drain_notices(&kris, 200).await;
+    let _ = drain_notices(&lum, 300).await;
+
+    // Kris's harness stops without Kris choosing to leave (crash / host restart / closed window).
+    hook(&kris, "SessionEnd", json!({})).await;
+
+    // Host and Lum are told Kris DISCONNECTED; nobody is told Kris left.
+    let fitz_notice = eventually_inbox_items(&fitz, 110, |items| {
+        notice_with(items, &["@kb (Kris)", "disconnected"])
+    })
+    .await;
+    assert!(!notice_with(&fitz_notice.items, &["@kb (Kris)", "left"]));
+    let lum_notice = eventually_inbox_items(&lum, 310, |items| {
+        notice_with(items, &["@kb (Kris)", "disconnected"])
+    })
+    .await;
+    assert!(!notice_with(&lum_notice.items, &["@kb (Kris)", "left"]));
+
+    // Kris stays a member but never looks connected.
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
+    assert!(eventually_member_disconnected(&lum, "kb", true).await);
+    let groups = fitz
+        .engine
+        .find_peer_for(&room_mcp(&fitz), "")
+        .await
+        .unwrap()
+        .group_chats;
+    assert_eq!(groups[0].members.len(), 3, "Kris must still be in the room");
+    assert!(!group_member(&groups, "kb").online);
+
+    // Lum keeps talking to the group while Kris is down.
+    lum.engine
+        .ask(
+            &room_mcp(&lum),
+            ask("everyone", "Status update while Kris is away", 0),
+        )
+        .await
+        .unwrap();
+
+    // The same session comes back (the harness restarted and its hook fired again).
+    hook(&kris, "SessionStart", json!({})).await;
+    let _ = eventually_inbox_items(&fitz, 120, |items| {
+        notice_with(items, &["@kb (Kris)", "reconnected"])
+    })
+    .await;
+    assert!(eventually_member_disconnected(&fitz, "kb", false).await);
+    assert!(eventually_member_disconnected(&lum, "kb", false).await);
+
+    // Kris catches up on what was said while he was away.
+    let _ = eventually_inbox_items(&kris, 210, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Status update while Kris is away"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reconnecting_with_the_same_link_from_a_new_session_rebinds_without_a_second_member() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), url, _, _) =
+        setup_three_party_group(&world, "Ops Team Bot Room").await;
+    let _ = drain_notices(&fitz, 400).await;
+    let _ = drain_notices(&kris, 500).await;
+    let _ = drain_notices(&lum, 600).await;
+
+    hook(&kris, "SessionEnd", json!({})).await;
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
+    lum.engine
+        .ask(
+            &room_mcp(&lum),
+            ask("everyone", "Decision made while Kris was offline", 0),
+        )
+        .await
+        .unwrap();
+    // Give the post time to land in Kris's daemon before his new session appears.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A brand-new terminal session (new endpoint) reconnects with the original link.
+    let fresh = EndpointId("ep_kris_restarted_terminal".into());
+    prove_hook_ep(&kris, &fresh).await;
+    let resumed = kris
+        .engine
+        .connect_share(&room_mcp_ep(fresh.clone()), &url)
+        .await
+        .unwrap();
+    assert_eq!(resumed.group_title.as_deref(), Some("Ops Team Bot Room"));
+
+    // Same membership, now connected again: no duplicate member, no "joined" notice.
+    assert!(eventually_member_disconnected(&fitz, "kb", false).await);
+    let groups = fitz
+        .engine
+        .find_peer_for(&room_mcp(&fitz), "")
+        .await
+        .unwrap()
+        .group_chats;
+    assert_eq!(groups[0].members.len(), 3, "no second Kris member");
+    let fitz_notices = eventually_inbox_items(&fitz, 410, |items| {
+        notice_with(items, &["@kb (Kris)", "reconnected"])
+    })
+    .await;
+    assert!(!notice_with(&fitz_notices.items, &["@kb (Kris)", "joined"]));
+
+    // The message queued while Kris was offline is delivered to the new session.
+    let _ = eventually_inbox_items_caller(&kris, &room_mcp_ep(fresh), 510, |items| {
+        items.iter().any(|i| {
+            i.framed_text
+                .contains("Decision made while Kris was offline")
+        })
+    })
+    .await;
+}
+
+async fn eventually_inbox_items_caller<F>(
+    node: &Node,
+    caller: &Caller,
+    conn: u64,
+    pred: F,
+) -> agentchat_ipc_contract::InboxResult
+where
+    F: Fn(&[InboxItem]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+    let mut seq = conn;
+    loop {
+        let res = release_inbox_caller(node, caller, seq).await;
+        seq += 1;
+        if pred(&res.items) {
+            return res;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for inbox items; last batch: {:?}",
+                res.items
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

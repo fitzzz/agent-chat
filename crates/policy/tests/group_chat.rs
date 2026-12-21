@@ -35,6 +35,7 @@ fn sample_member(seed: u8, host: bool) -> RoomMember {
         host,
         legacy: false,
         session: None,
+        disconnected: false,
     }
 }
 

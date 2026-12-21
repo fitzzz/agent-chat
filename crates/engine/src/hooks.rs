@@ -191,6 +191,10 @@ impl Engine {
             }
             return Ok(json!({ "decision": "allow" }));
         }
+        if let Some(endpoint) = caller.endpoint.as_ref() {
+            // A hook from this endpoint proves its session is live again.
+            self.resume_parked_endpoint(endpoint).await;
+        }
         if let Some(endpoint) = caller.endpoint.as_ref()
             && let Some(resp) = self
                 .confined_hook_event(

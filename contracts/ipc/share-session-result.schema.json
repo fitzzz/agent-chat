@@ -27,6 +27,10 @@
             "null"
           ]
         },
+        "disconnected": {
+          "description": "Still in the group, but their agent session stopped unexpectedly (crash or restart);\n`online` is `false` while set, and they catch up when the session returns\n(ICR ROOM-PRESENCE-001).",
+          "type": "boolean"
+        },
         "display_name": {
           "type": "string"
         },

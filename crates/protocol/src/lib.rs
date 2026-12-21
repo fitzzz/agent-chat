@@ -28,6 +28,10 @@ pub const CAP_TTL_7D_V1: &str = "ttl_7d_v1";
 /// Negotiated peer-daemon capability: supports `Control::RoomHistoryRequest` and
 /// `Control::RoomHistoryReplay` (ICR ROOM-HISTORY-001). Never emitted without negotiation.
 pub const CAP_ROOM_HISTORY_V1: &str = "room_history_v1";
+/// Negotiated peer-daemon capability: understands `Control::RoomPresence` and
+/// `RoomMember.disconnected` (ICR ROOM-PRESENCE-001), so a member whose local agent session
+/// stopped unexpectedly stays in the group as disconnected instead of leaving it.
+pub const CAP_ROOM_PRESENCE_V1: &str = "room_presence_v1";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdError {
@@ -460,6 +464,11 @@ pub struct RoomMember {
     /// Globally unique session ID for this member (host's session or guest's paired session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SharedSessionId>,
+    /// The member's local agent session stopped unexpectedly (crash, harness or host restart):
+    /// they stay in the group, are shown as disconnected (never as connected), and catch up on
+    /// missed messages when their session returns (ICR ROOM-PRESENCE-001).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disconnected: bool,
 }
 
 /// One chronological room message recorded by the host hub for encrypted catch-up replay
@@ -717,6 +726,15 @@ pub enum Control {
         /// Additive room incarnation epoch binding (0 for legacy peers).
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         epoch: u64,
+    },
+    /// Guest -> host hub: the guest's local agent session for this membership stopped
+    /// unexpectedly (`connected == false`) or came back (`connected == true`), without leaving
+    /// the group (ICR ROOM-PRESENCE-001). Sent ONLY when the host advertised
+    /// `"room_presence_v1"`.
+    RoomPresence {
+        grant: GrantId,
+        session: SharedSessionId,
+        connected: bool,
     },
     /// Owner -> upgraded peer: announces owner wire capabilities on 1:1 / 2-party shares
     /// where `Control::RoomState` is not emitted (ICR ROOM-HISTORY-001). Strictly capability-gated:
@@ -1117,6 +1135,7 @@ mod tests {
                 host: true,
                 legacy: false,
                 session: Some(session.clone()),
+                disconnected: false,
             }],
             epoch: 42,
             latest_history_seq: 7,
@@ -1124,7 +1143,26 @@ mod tests {
         };
         let v = serde_json::to_value(&room_state).unwrap();
         assert_eq!(v["control"], "room_state");
-        assert_eq!(serde_json::from_value::<Control>(v).unwrap(), room_state);
+        assert_eq!(
+            serde_json::from_value::<Control>(v.clone()).unwrap(),
+            room_state
+        );
+        // ICR ROOM-PRESENCE-001: a connected member serializes exactly as before (older daemons
+        // see no new key), and an older roster without the key parses as connected.
+        assert!(v["members"][0].get("disconnected").is_none());
+        let mut old_member = v["members"][0].clone();
+        old_member.as_object_mut().unwrap().remove("disconnected");
+        let parsed: RoomMember = serde_json::from_value(old_member).unwrap();
+        assert!(!parsed.disconnected);
+        let presence = Control::RoomPresence {
+            grant: GrantId::from_timestamp_and_random(1, [6; 10]),
+            session: session.clone(),
+            connected: false,
+        };
+        let v = serde_json::to_value(&presence).unwrap();
+        assert_eq!(v["control"], "room_presence");
+        assert_eq!(v["connected"], false);
+        assert_eq!(serde_json::from_value::<Control>(v).unwrap(), presence);
         // v0.128.0 RoomState without `epoch`, `latest_history_seq`, `caps`, or member `session` deserializes cleanly.
         let v128_room_state: Control = serde_json::from_value(serde_json::json!({
             "control": "room_state",

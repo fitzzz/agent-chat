@@ -88,6 +88,11 @@ pub struct HostRoomMember {
     /// The `ShareId` through which this member joined the host session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareId>,
+    /// Set while the member's local agent session is down after an unexpected stop (their
+    /// daemon sent `Control::RoomPresence { connected: false }`); they stay in the room and keep
+    /// receiving fan-out so they can catch up (ICR ROOM-PRESENCE-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_since: Option<Timestamp>,
 }
 
 impl HostRoomMember {
@@ -132,6 +137,7 @@ impl HostRoomMember {
             host: false,
             legacy: self.legacy,
             session: Some(self.session.clone()),
+            disconnected: self.disconnected_since.is_some(),
         }
     }
 }

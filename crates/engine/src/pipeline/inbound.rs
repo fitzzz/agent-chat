@@ -979,6 +979,26 @@ impl Engine {
                     }
                 }
             }
+            Control::RoomPresence {
+                grant,
+                session,
+                connected,
+            } if sender_pinned => {
+                match self
+                    .handle_room_presence(header, &grant, &session, connected)
+                    .await
+                {
+                    Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
+                    Err(e) => {
+                        tracing::warn!(target: "agentchat::room", %e, "room presence rejected");
+                        InboundOutcome::Dropped("room presence rejected")
+                    }
+                }
+            }
             Control::RoomHistoryReplay {
                 grant,
                 session,

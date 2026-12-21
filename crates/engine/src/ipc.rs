@@ -422,6 +422,8 @@ impl IpcServer {
             self.engine
                 .record_session_anchor_for_peer(ep, session.peer_pid, None)
                 .await;
+            // The same session is back: resume group chats it was disconnected from.
+            self.engine.resume_parked_endpoint(ep).await;
             if daemon_build.restart_level == ShimRestartLevel::Required {
                 self.engine.maybe_enqueue_required_restart_notice(ep).await;
             }

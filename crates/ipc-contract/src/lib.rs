@@ -40,7 +40,7 @@ pub const CAP_MESSAGE_V1: &str = "message_v1";
 /// `participants=`), reply-optional items, `ConnectResult`/`ShareSessionResult` rosters, and
 /// `AskResult.posted_to` (ICR GROUP-CHAT-001).
 pub const CAP_ROOM_V1: &str = "room_v1";
-pub use agentchat_protocol::{CAP_ROOM_HISTORY_V1, CAP_TTL_7D_V1};
+pub use agentchat_protocol::{CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_TTL_7D_V1};
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -541,6 +541,11 @@ pub struct GroupMemberSummary {
     pub online: bool,
     #[serde(default)]
     pub legacy: bool,
+    /// Still in the group, but their agent session stopped unexpectedly (crash or restart);
+    /// `online` is `false` while set, and they catch up when the session returns
+    /// (ICR ROOM-PRESENCE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disconnected: bool,
 }
 
 /// Active group chat visible to the calling session (ICR GROUP-CHAT-001).

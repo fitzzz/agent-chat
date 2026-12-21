@@ -432,6 +432,31 @@
           "type": "object"
         },
         {
+          "description": "Guest -> host hub: the guest's local agent session for this membership stopped\nunexpectedly (`connected == false`) or came back (`connected == true`), without leaving\nthe group (ICR ROOM-PRESENCE-001). Sent ONLY when the host advertised\n`\"room_presence_v1\"`.",
+          "properties": {
+            "connected": {
+              "type": "boolean"
+            },
+            "control": {
+              "const": "room_presence",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "connected"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Owner -> upgraded peer: announces owner wire capabilities on 1:1 / 2-party shares\nwhere `Control::RoomState` is not emitted (ICR ROOM-HISTORY-001). Strictly capability-gated:\nNEVER emitted unless the peer advertised `\"ttl_7d_v1\"`.",
           "properties": {
             "caps": {
@@ -743,6 +768,10 @@
         "device_name": {
           "default": "",
           "type": "string"
+        },
+        "disconnected": {
+          "description": "The member's local agent session stopped unexpectedly (crash, harness or host restart):\nthey stay in the group, are shown as disconnected (never as connected), and catch up on\nmissed messages when their session returns (ICR ROOM-PRESENCE-001).",
+          "type": "boolean"
         },
         "display_name": {
           "type": "string"

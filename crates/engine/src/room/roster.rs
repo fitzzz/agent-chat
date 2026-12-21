@@ -163,6 +163,7 @@ impl Engine {
             host: true,
             legacy: false,
             session: Some(room.session.clone()),
+            disconnected: false,
         });
         let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
         ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
@@ -212,15 +213,16 @@ impl Engine {
                 let is_self = m.session.as_ref() == Some(&room.session)
                     || (m.host && m.participant == me.participant && m.device == me.device);
                 let is_local = m.participant == me.participant && m.device == me.device;
-                let online = if is_self || is_local {
-                    true
-                } else {
-                    online_lookup
-                        .get(&(m.participant.clone(), m.device.clone()))
-                        .copied()
-                        .unwrap_or(false)
-                };
+                let disconnected = m.disconnected && !is_self;
+                let online = !disconnected
+                    && (is_self
+                        || is_local
+                        || online_lookup
+                            .get(&(m.participant.clone(), m.device.clone()))
+                            .copied()
+                            .unwrap_or(false));
                 GroupMemberSummary {
+                    disconnected,
                     is_self,
                     participant: m.participant,
                     handle: m.handle,
@@ -256,7 +258,10 @@ impl Engine {
                     },
                 );
                 let is_local = m.participant == me.participant && m.device == me.device;
-                let online = if is_self || is_local {
+                let disconnected = m.disconnected && !is_self;
+                let online = if disconnected {
+                    false
+                } else if is_self || is_local {
                     true
                 } else if let Some(lookup) = online_map {
                     lookup
@@ -267,6 +272,7 @@ impl Engine {
                     true
                 };
                 GroupMemberSummary {
+                    disconnected,
                     participant: m.participant.clone(),
                     handle: m.handle.clone(),
                     display_name: m.display_name.clone(),
@@ -696,9 +702,12 @@ impl Engine {
                 local_endpoint: reg.local_endpoint,
                 join_order,
                 share: Some(reg.share.clone()),
+                // A (re)connect proves the member's session is live again.
+                disconnected_since: None,
             };
             let metadata_changed = prev_member.as_ref().is_some_and(|old| {
-                old.legacy != member.legacy
+                old.disconnected_since.is_some()
+                    || old.legacy != member.legacy
                     || old.session_title != member.session_title
                     || old.device_name != member.device_name
                     || old.display_name != member.display_name
@@ -1140,6 +1149,7 @@ impl Engine {
                 host: m.host,
                 legacy: m.legacy,
                 session: m.session,
+                disconnected: m.disconnected,
             })
             .collect();
 
@@ -1712,6 +1722,37 @@ fn diff_roster_notice(
                 return Some(format!(
                     "[agent-chat] {} left \"{safe_title}\".",
                     removed.join(", ")
+                ));
+            }
+            // Same members, but someone's session stopped unexpectedly or came back
+            // (ICR ROOM-PRESENCE-001).
+            let was_disconnected: BTreeMap<_, bool> = old
+                .iter()
+                .map(|m| (member_identity_key(m), m.disconnected))
+                .collect();
+            let flipped = |now_disconnected: bool| -> Vec<String> {
+                next.iter()
+                    .filter(|m| {
+                        m.disconnected == now_disconnected
+                            && was_disconnected.get(&member_identity_key(m))
+                                == Some(&!now_disconnected)
+                            && !is_self_member(m, me, self_session, local_session_title)
+                    })
+                    .map(|m| format_member_label(&m.handle, &m.display_name))
+                    .collect()
+            };
+            let went_down = flipped(true);
+            if !went_down.is_empty() {
+                return Some(super::presence::disconnected_notice(
+                    &went_down.join(", "),
+                    &safe_title,
+                ));
+            }
+            let came_back = flipped(false);
+            if !came_back.is_empty() {
+                return Some(super::presence::reconnected_notice(
+                    &came_back.join(", "),
+                    &safe_title,
                 ));
             }
             None

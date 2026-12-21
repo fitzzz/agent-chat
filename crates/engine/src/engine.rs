@@ -817,6 +817,8 @@ pub struct State {
     /// `RoomState.caps` / `ShareAccept.caps` / `PeerCaps.caps`), persisted encrypted in
     /// `agentchat/peer-grant-caps`.
     pub peer_grant_caps: BTreeMap<GrantId, BTreeSet<String>>,
+    /// Remote group-chat memberships kept while their local session is down (ICR ROOM-PRESENCE-001).
+    pub parked_memberships: BTreeMap<GrantId, crate::room::presence::ParkedMembership>,
     /// Host-side bounded encrypted room history ring buffers keyed by host `SharedSessionId`,
     /// persisted encrypted in `agentchat/room-history` (`ICR ROOM-HISTORY-001`).
     pub room_history: BTreeMap<SharedSessionId, VecDeque<agentchat_protocol::RoomHistoryEntry>>,

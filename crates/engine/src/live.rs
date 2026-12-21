@@ -1120,6 +1120,10 @@ impl Engine {
 
     /// Symmetrically closes all local shares, paired grantee sessions, received shares, pending
     /// pairs, and confinement state for an endpoint whose harness exited or fired `SessionEnd`.
+    ///
+    /// Remote group-chat memberships are the exception: the session stopped without the person
+    /// choosing to leave, so they are parked instead (ICR ROOM-PRESENCE-001). The person stays in
+    /// those groups as disconnected and catches up when the session returns.
     pub(crate) async fn auto_close_dead_endpoint(
         &self,
         endpoint: &EndpointId,
@@ -1146,8 +1150,12 @@ impl Engine {
         if removed_lease {
             self.persist_leases().await;
         }
+        let parked = self.park_group_memberships(endpoint).await;
         let caller = Caller::human(ClientKind::Shell);
-        let (closed, notified) = match self.close_all_for_endpoint(&caller, endpoint).await {
+        let (closed, notified) = match self
+            .close_all_for_endpoint_keeping(&caller, endpoint, &parked)
+            .await
+        {
             Ok(res) => res,
             Err(err) => {
                 tracing::warn!(
