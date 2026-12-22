@@ -537,11 +537,36 @@ async fn ladder_steps_down_but_never_double_rings_uncertain() {
         DeliveryOutcome::Queued
     );
     assert_eq!(
-        host.ring(&ep, bell, RingMode::IdleOnly).await.unwrap(),
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
         DeliveryOutcome::Refused {
             state: SessionState::Busy
         }
     );
+
+    // A native door that would accept is never tried while the enclosing terminal is mid-turn.
+    script(&herdr_s)
+        .states
+        .insert("t7".to_string(), SessionState::Busy);
+    script(&claude_s).ring_outcomes.insert(
+        "c1".to_string(),
+        Ok(DeliveryOutcome::Delivered { native_turn: None }),
+    );
+    let native_rings = script(&claude_s).rings.len();
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: SessionState::Busy
+        }
+    );
+    assert_eq!(script(&claude_s).rings.len(), native_rings);
+    assert!(matches!(
+        host.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
 }
 
 #[tokio::test]

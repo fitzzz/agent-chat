@@ -14,7 +14,9 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// addressing rules to `INSTRUCTIONS_*`.
 /// Epoch 4 (`p-17-agy-alwaysload-mcp-tools` -> Option A): removes `antigravity/alwaysLoad` from
 /// `ask`, `close_session`, `inbox`, and `reply`, keeping only `listen` always-loaded in Antigravity.
-pub const SHIM_EPOCH: u32 = 4;
+/// Epoch 5 (ICR HUMAN-TURN-DEFER-001): `inbox` accepts `now` and the shim advertises
+/// `inbox_defer_v1` (renders `deferred_count` during an active human turn).
+pub const SHIM_EPOCH: u32 = 5;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;

@@ -1,0 +1,40 @@
+{
+  "$defs": {
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "include_notes": {
+      "default": false,
+      "type": "boolean"
+    },
+    "limit": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "now": {
+      "default": false,
+      "description": "Read queued teammate requests during your user's current turn instead of waiting for their\nown turn. Set it only when your user explicitly asked to read messages now.",
+      "type": "boolean"
+    },
+    "ticket": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "title": "InboxParams",
+  "type": "object"
+}

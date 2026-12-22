@@ -165,6 +165,10 @@ enum Command {
     Inbox {
         #[arg(long)]
         limit: Option<u32>,
+        /// Inside an agent session: read messages held until your current turn ends. The rest of
+        /// the turn then runs under Agent Chat's peer-turn limits.
+        #[arg(long, conflicts_with = "has_unread")]
+        now: bool,
         /// Only report whether messages are waiting: exit code 0 if so, 1 if not, 2 on failure.
         #[arg(long, conflicts_with = "limit")]
         has_unread: bool,
@@ -481,7 +485,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Inbox {
             has_unread: true, ..
         } => commands::inbox_has_unread(&target()?).await,
-        Command::Inbox { limit, .. } => commands::inbox(&target()?, limit).await,
+        Command::Inbox { limit, now, .. } => commands::inbox(&target()?, limit, now).await,
         Command::Review { hold, token_file } => {
             commands::review(
                 &target()?,

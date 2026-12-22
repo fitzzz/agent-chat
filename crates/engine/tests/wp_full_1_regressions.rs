@@ -916,7 +916,7 @@ async fn t08_local_pair_terminal_status_and_pending_terminal_bridge_recovery() {
 // =================================================================================================
 
 #[tokio::test]
-async fn t19_non_tty_cli_respects_active_lease_scope_while_tty_peeks() {
+async fn t19_cli_in_a_leased_session_respects_lease_scope_while_unbound_tty_peeks() {
     let world = World::new();
     let (alice, _ra) = live_node_with_handle(&world, "alice", "Alice").await;
     let (bob, _rb) = live_node_with_handle(&world, "bob", "Bob").await;
@@ -991,10 +991,28 @@ async fn t19_non_tty_cli_respects_active_lease_scope_while_tty_peeks() {
         non_tty_res.items
     );
 
-    let tty_cli = Caller {
+    // `tty` is the client's own claim: a PTY inside the leased session gains nothing
+    // (ICR HUMAN-TURN-DEFER-001).
+    let bound_tty_cli = Caller {
         kind: ClientKind::Cli,
         tty: true,
         endpoint: Some(alice.endpoint.clone()),
+        capabilities: BTreeSet::new(),
+    };
+    let (bound_res, _) = alice
+        .engine
+        .inbox_leased(&bound_tty_cli, ConnId(503), &InboxParams::default())
+        .await;
+    assert!(
+        bound_res.items.is_empty(),
+        "a PTY inside the leased session must stay lease-scoped: {:?}",
+        bound_res.items
+    );
+
+    let tty_cli = Caller {
+        kind: ClientKind::Cli,
+        tty: true,
+        endpoint: None,
         capabilities: BTreeSet::new(),
     };
     let (tty_res, _) = alice

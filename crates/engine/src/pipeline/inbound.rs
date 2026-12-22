@@ -2469,7 +2469,7 @@ impl Engine {
                         !(turn.phase == agentchat_policy::confine::ConfinePhase::Cooling
                             && turn_route == incoming_route)
                     }
-                };
+                } || self.is_human_turn_active(&session.endpoint);
                 if !busy {
                     self.ring_live_with_title(
                         &session.endpoint,

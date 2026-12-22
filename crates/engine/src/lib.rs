@@ -23,6 +23,7 @@ pub mod doctor;
 pub mod engine;
 pub mod holds;
 pub mod hooks;
+pub mod human_turn;
 pub mod identity;
 pub mod ipc;
 pub mod lifecycle;

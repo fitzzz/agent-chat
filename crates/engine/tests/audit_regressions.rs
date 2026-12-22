@@ -413,6 +413,7 @@ async fn es08_batched_inbox_fits_within_ipc_frame_limit() {
                     limit: Some(100),
                     include_notes: false,
                     ticket: None,
+                    now: false,
                 },
             )
             .await;

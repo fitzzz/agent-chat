@@ -1385,6 +1385,13 @@ async fn ring_from_step2(
             };
         };
         match inst.state(&guard.native_id).await {
+            // An `IdleOnly` wake must not fall through to a native door that cannot see that the
+            // enclosing terminal is mid-turn.
+            Ok(SessionState::Busy) if mode == RingMode::IdleOnly => {
+                return DeliveryOutcome::Refused {
+                    state: SessionState::Busy,
+                };
+            }
             Ok(SessionState::Idle | SessionState::Busy) => {}
             Ok(
                 state @ (SessionState::Blocked

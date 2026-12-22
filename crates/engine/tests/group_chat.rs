@@ -3381,6 +3381,56 @@ async fn fitz_1a_group_room_workspace_actions_tripwires_dlp_catchup_and_clamps()
 // disconnected (never "left"), and the member catches up when the session comes back.
 // =================================================================================================
 
+/// ICR HUMAN-TURN-DEFER-001: a group post nobody has to answer waits for the user's turn like any
+/// other request, and still gets its own turn on a harness that cannot be woken.
+#[tokio::test]
+async fn reply_optional_group_post_opens_after_the_human_turn_without_a_wake_path() {
+    let world = World::new();
+    let ((fitz, _rf), (kris, _rk), (lum, _rl), _url, _kc, _lc) =
+        setup_three_party_group(&world, "Deferral Room").await;
+    for node in [&fitz, &kris, &lum] {
+        prove_hook(node).await;
+    }
+    drain_notices(&kris, 9_000).await;
+    *kris.endpoints.wake_path_override.lock().unwrap() =
+        Some(agentchat_ipc_contract::WakePath::NextTurn);
+    hook(&kris, "Stop", json!({})).await;
+    hook(
+        &kris,
+        "UserPromptSubmit",
+        json!({ "prompt": "Fix the build" }),
+    )
+    .await;
+
+    fitz.engine
+        .ask(&room_mcp(&fitz), ask("everyone", "Deploying at noon", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || !kris
+            .engine
+            .queued_live_tickets(&kris.endpoint)
+            .is_empty())
+        .await
+    );
+    let ticket = kris.engine.queued_live_tickets(&kris.endpoint)[0].clone();
+    assert!(
+        !kris
+            .endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, b)| b.ticket == ticket)
+    );
+    let stop = hook(&kris, "Stop", json!({})).await;
+    assert_eq!(stop["decision"], "block");
+    assert_eq!(stop["ticket"], json!(ticket));
+    let items = release_inbox(&kris, 9_100).await.items;
+    assert!(items.iter().any(|i| i.ticket == ticket));
+    assert!(kris.engine.confined_turn(&kris.endpoint).is_some());
+}
+
 fn group_member<'a>(
     node_groups: &'a [agentchat_ipc_contract::GroupChatSummary],
     handle: &str,

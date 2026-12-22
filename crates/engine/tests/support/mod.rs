@@ -623,6 +623,9 @@ pub struct RecordingEndpoints {
     pub context: Mutex<SessionContext>,
     pub pid_bindings: Mutex<BTreeMap<Pid, EndpointId>>,
     pub ring_outcome: Mutex<DeliveryOutcome>,
+    pub ring_modes: Mutex<Vec<RingMode>>,
+    /// While set, a ring stays in flight until this is notified.
+    pub ring_gate: Mutex<Option<Arc<Notify>>>,
     pub context_reads: AtomicUsize,
     pub listeners: ListenerMap,
     pub next_listener: AtomicU64,
@@ -646,6 +649,8 @@ impl RecordingEndpoints {
             context: Mutex::new(SessionContext::default()),
             pid_bindings: Mutex::new(BTreeMap::new()),
             ring_outcome: Mutex::new(DeliveryOutcome::Delivered { native_turn: None }),
+            ring_modes: Mutex::new(Vec::new()),
+            ring_gate: Mutex::new(None),
             context_reads: AtomicUsize::new(0),
             listeners: Arc::new(Mutex::new(BTreeMap::new())),
             next_listener: AtomicU64::new(1),
@@ -702,7 +707,7 @@ impl Endpoints for RecordingEndpoints {
         &'a self,
         endpoint: &'e EndpointId,
         doorbell: Cleared<Doorbell>,
-        _mode: RingMode,
+        mode: RingMode,
     ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
     where
         'a: 'b,
@@ -710,10 +715,15 @@ impl Endpoints for RecordingEndpoints {
         Self: 'b,
     {
         Box::pin(async move {
+            self.ring_modes.lock().unwrap().push(mode);
             self.rings
                 .lock()
                 .unwrap()
                 .push((endpoint.clone(), doorbell.get().clone()));
+            let gate = self.ring_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             let listener_tx = self
                 .listeners
                 .lock()

@@ -168,6 +168,13 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "deferred_count": {
+      "default": 0,
+      "description": "Unsolicited peer requests held until the active human turn ends (ICR\nHUMAN-TURN-DEFER-001). A count only: it carries no peer-authored text (Law L6).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
     "guidance": {
       "type": [
         "string",

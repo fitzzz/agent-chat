@@ -27,9 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentchat_connector_api::ProcessRef;
+use agentchat_connector_api::{ProcessRef, RingMode};
 use agentchat_ipc_contract::{ClientKind, WakePath};
 use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector, RuntimeProfile};
+use agentchat_policy::confine::reasons::human_turn_reason;
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict,
     HarnessKind, ReadScope, evaluate_tool_with_scope, extract_hook_tool, is_read_tool, tool_paths,
@@ -55,9 +56,13 @@ use tokio::sync::oneshot;
 
 use crate::engine::{
     Caller, ChangeOrigin, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    MAX_TRACKED_THREADS, PendingTerminalClose, Ticket, sanitize_label,
+    MAX_TRACKED_THREADS, PendingTerminalClose, RingLedgerOutcome, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
+use crate::human_turn::{
+    PromptClass, classify_prompt, extract_last_user_input, hash_user_input, is_first_invocation,
+    is_stop_continuation, is_stop_event,
+};
 use crate::origin::{OriginEvidence, PeerRouteKey};
 use crate::room::route_key_for_live_item;
 
@@ -84,7 +89,7 @@ const PENDING_TERMINAL_CLOSES_AAD: &[u8] = b"agentchat/v1/pending-terminal-close
 const MAX_UNACKED_REQUEUES: u8 = 3;
 /// Bounded busy-operation shadow window (15 minutes) extended when an allowed delegated workspace
 /// tool runs via `PreToolUse -> Allow` (`AC134-09`, `F1`).
-const BUSY_TOOL_GRACE_S: u64 = 900;
+pub(crate) const BUSY_TOOL_GRACE_S: u64 = 900;
 /// Minimum deadline movement worth persisting when tool activity renews a host-delegated turn.
 const DELEGATED_RENEW_STEP_S: u64 = 30;
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
@@ -161,6 +166,13 @@ pub struct ConfinedTurn {
     /// `invocationNum` to `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_input_hash: Option<[u8; 32]>,
+    /// The user opened this peer content inside their own turn (ICR HUMAN-TURN-DEFER-001), so
+    /// denials explain when the fences lift.
+    #[serde(default)]
+    pub started_in_human_turn: bool,
+    /// Identity of this turn within one daemon run, so a late rollback never touches a newer one.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -223,53 +235,6 @@ pub(crate) fn compute_action_digest(tool_name: &str, tool_input: &Value) -> [u8;
     agentchat_crypto::audit_chain_next(&[0u8; 32], &material)
 }
 
-fn extract_last_user_input(payload: &Value) -> Option<String> {
-    let raw = payload
-        .get("lastUserInput")
-        .or_else(|| payload.get("last_user_input"))?;
-    let text = match raw {
-        Value::String(s) => s.trim(),
-        Value::Object(map) => map
-            .get("text")
-            .or_else(|| map.get("content"))
-            .and_then(Value::as_str)?
-            .trim(),
-        _ => return None,
-    };
-    (!text.is_empty()).then(|| text.to_string())
-}
-
-fn hash_user_input(text: &str) -> [u8; 32] {
-    let mut material = Vec::with_capacity(32 + text.len());
-    material.extend_from_slice(b"agentchat/v1/user-input\0");
-    material.extend_from_slice(text.as_bytes());
-    agentchat_crypto::audit_chain_next(&[0u8; 32], &material)
-}
-
-fn strip_user_request_wrapper(text: &str) -> &str {
-    let trimmed = text.trim();
-    trimmed
-        .strip_prefix("<USER_REQUEST>")
-        .map(str::trim_start)
-        .unwrap_or(trimmed)
-}
-
-fn is_agentchat_wake_input(text: &str) -> bool {
-    let inner = strip_user_request_wrapper(text);
-    inner
-        .get(..12)
-        .is_some_and(|p| p.eq_ignore_ascii_case("[agent-chat]"))
-}
-
-fn is_automation_relay_input(text: &str) -> bool {
-    let inner = strip_user_request_wrapper(text);
-    let lower = inner.to_ascii_lowercase();
-    lower.starts_with("<hc ")
-        || lower.starts_with("<oracle-chat")
-        || lower.starts_with("<fleet:")
-        || lower.starts_with("<swarm:")
-}
-
 /// On-disk confine marker (`0600`), read by `agentchat hook` only when the daemon is down.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfineMarker {
@@ -285,6 +250,8 @@ pub struct ConfineMarker {
     pub cwd: Option<String>,
     pub ticket: TaskId,
     pub expires_at: Timestamp,
+    #[serde(default)]
+    pub started_in_human_turn: bool,
 }
 
 /// Inbox visibility while live turns are active (FIFO queue + hop containment).
@@ -1156,6 +1123,7 @@ impl Engine {
             let h = st.hooks.remove(endpoint).is_some();
             let a = st.session_anchors.remove(endpoint).is_some();
             let l = st.leases.remove(endpoint).is_some();
+            st.forget_turn_origin(endpoint);
             (h, a, l)
         };
         if self.confined_turn(endpoint).is_some() {
@@ -1190,6 +1158,7 @@ impl Engine {
             let a = st.session_anchors.remove(endpoint).is_some();
             let l = st.leases.remove(endpoint).is_some();
             st.host_endpoint_missing_since.remove(endpoint);
+            st.forget_turn_origin(endpoint);
             (h, a, l)
         };
         if self.confined_turn(endpoint).is_some() {
@@ -2124,6 +2093,7 @@ impl Engine {
                 .map(|p| p.to_string_lossy().into_owned()),
             ticket: turn.ticket.clone(),
             expires_at: turn.marker_expires_at,
+            started_in_human_turn: turn.started_in_human_turn,
         };
         let bytes = serde_json::to_vec(&marker)
             .map_err(|e| EngineError::Internal(format!("encode confine marker: {e}")))?;
@@ -2404,7 +2374,11 @@ impl Engine {
                         }
                     }
                 }
-                self.state().turns.insert(ep, turn.clone());
+                {
+                    let mut st = self.state();
+                    st.confined_turn_generation = st.confined_turn_generation.max(turn.generation);
+                    st.turns.insert(ep, turn.clone());
+                }
                 restored.push(turn);
             }
         }
@@ -2534,14 +2508,40 @@ pub struct ConfineRollback {
     pub prior_turn: Option<ConfinedTurn>,
     pub added_tickets: Vec<TaskId>,
     pub appended_only: bool,
+    /// [`ConfinedTurn::generation`] this release created or extended; `None` when it only re-armed
+    /// a tainted lease. A rollback leaves any other turn alone.
+    pub turn_generation: Option<u64>,
+    /// Owner-approved ticket whose `TaintedTurnLease` this release re-armed.
+    pub rearmed_lease: Option<TaskId>,
 }
 
 impl Engine {
     /// Rolls back confinement state created by `begin_confined_turns` when IPC write failed
     /// before delivering content to the client (`T-18` / `NEON-005`).
     pub async fn rollback_confined_turns(&self, rollback: ConfineRollback) {
+        if let Some(ticket) = &rollback.rearmed_lease {
+            let removed = {
+                let mut st = self.state();
+                let ours = st
+                    .leases
+                    .get(&rollback.endpoint)
+                    .is_some_and(|l| l.ticket == *ticket);
+                if ours {
+                    st.leases.remove(&rollback.endpoint);
+                }
+                ours
+            };
+            if removed {
+                self.persist_leases().await;
+            }
+        }
         let restored = {
             let mut st = self.state();
+            let current = st.turns.get(&rollback.endpoint).map(|t| t.generation);
+            if rollback.turn_generation.is_none() || current != rollback.turn_generation {
+                // A newer turn (or none) runs by now; its state and marker are not ours.
+                return;
+            }
             if rollback.appended_only {
                 if let Some(turn) = st.turns.get_mut(&rollback.endpoint) {
                     for tk in &rollback.added_tickets {
@@ -2602,6 +2602,7 @@ impl Engine {
         &self,
         endpoint: &EndpointId,
         released: Vec<(TaskId, ConfineCapability)>,
+        started_in_human_turn: bool,
     ) -> Result<Option<ConfineRollback>, EngineError> {
         if released.is_empty() {
             return Ok(None);
@@ -2660,6 +2661,7 @@ impl Engine {
                         .max(self.now().saturating_add_secs(self.delegated_cooling_s()));
                 }
                 let rewrite_marker = downgraded_cap || existing.host_delegated;
+                let turn_generation = Some(existing.generation);
                 let updated_turn = existing.clone();
                 st.live_turn_reservations.remove(endpoint);
                 Some((
@@ -2668,6 +2670,8 @@ impl Engine {
                         prior_turn: Some(prior_turn),
                         added_tickets,
                         appended_only: true,
+                        turn_generation,
+                        rearmed_lease: None,
                     },
                     updated_turn,
                     downgraded_cap,
@@ -2761,7 +2765,26 @@ impl Engine {
         let released_tickets: BTreeSet<TaskId> =
             resolved.iter().map(|(t, _)| t.task.clone()).collect();
         let added_tickets: Vec<TaskId> = released_tickets.iter().cloned().collect();
-        let user_input_hash = self.state().last_user_input_hashes.get(endpoint).copied();
+        // Resolved before the turn starts, so nothing slow sits between confining the endpoint and
+        // writing the content to the socket.
+        let display = if let Some(author) = &primary_ticket.room.room_author_label {
+            author.clone()
+        } else {
+            let (peer_display, _) = self.peer_display(&primary_ticket.peer).await;
+            let device = self.peer_device_label(&primary_ticket.peer).await;
+            match device {
+                Some(d) => format!("{peer_display} ({d})"),
+                None => peer_display,
+            }
+        };
+        let (user_input_hash, generation) = {
+            let mut st = self.state();
+            st.confined_turn_generation = st.confined_turn_generation.saturating_add(1);
+            (
+                st.last_user_input_hashes.get(endpoint).copied(),
+                st.confined_turn_generation,
+            )
+        };
         let turn = ConfinedTurn {
             endpoint: endpoint.clone(),
             ticket: primary_ticket.task.clone(),
@@ -2789,12 +2812,15 @@ impl Engine {
             host_delegated,
             released_tickets,
             user_input_hash,
+            started_in_human_turn,
+            generation,
         };
         // Write the private fail-closed marker FIRST (ES-30).
         self.write_marker(&turn).await?;
         let prev_turn = {
             let mut st = self.state();
             st.live_turn_reservations.remove(endpoint);
+            st.post_human_wakes.remove(endpoint);
             st.turns.insert(endpoint.clone(), turn.clone())
         };
         if let Err(err) = self.persist_confined_turns_strict().await {
@@ -2826,16 +2852,6 @@ impl Engine {
                 self.set_ticket_state(&t.task, TaskState::Working, None);
             }
         }
-        let display = if let Some(author) = &primary_ticket.room.room_author_label {
-            author.clone()
-        } else {
-            let (peer_display, _) = self.peer_display(&primary_ticket.peer).await;
-            let device = self.peer_device_label(&primary_ticket.peer).await;
-            match device {
-                Some(d) => format!("{peer_display} ({d})"),
-                None => peer_display,
-            }
-        };
         if let Some(session) = primary_ticket.session.clone() {
             self.inner
                 .views
@@ -2852,6 +2868,8 @@ impl Engine {
             prior_turn: prev_turn,
             added_tickets,
             appended_only: false,
+            turn_generation: Some(generation),
+            rearmed_lease: None,
         }))
     }
 
@@ -2964,6 +2982,8 @@ impl Engine {
             host_delegated: true,
             released_tickets: BTreeSet::from([ticket.task.clone()]),
             user_input_hash: None,
+            started_in_human_turn: false,
+            generation: 0,
         })
     }
 
@@ -3036,6 +3056,13 @@ impl Engine {
         self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
         self.state().last_wake_ring_at.remove(endpoint);
         self.bump();
+        let wake_owed = self.state().post_human_wakes.contains_key(endpoint);
+        if wake_owed
+            || (reason == ReleaseReason::HumanTookOver && self.is_human_turn_active(endpoint))
+        {
+            // Queued requests open after the user's turn, not inside it.
+            return;
+        }
         self.ring_next_live(endpoint).await;
     }
 
@@ -3482,10 +3509,24 @@ impl Engine {
     /// any `awaiting_hook_proof` entry (when the guard does not admit live delivery) or entry lacking a `live_deliveries`
     /// record so no single entry can head-of-line block subsequent live asks (`F-06`, `F-16`).
     pub(crate) async fn ring_next_live(&self, endpoint: &EndpointId) {
+        self.ring_next_live_with_mode(endpoint, RingMode::IdleOrQueue)
+            .await;
+    }
+
+    /// [`Engine::ring_next_live`] with an explicit [`RingMode`]. `None` when nothing was rung.
+    pub(crate) async fn ring_next_live_with_mode(
+        &self,
+        endpoint: &EndpointId,
+        mode: RingMode,
+    ) -> Option<RingLedgerOutcome> {
+        let now = self.now();
         {
             let st = self.state();
-            if st.turns.contains_key(endpoint) || st.leases.contains_key(endpoint) {
-                return;
+            if st.turns.contains_key(endpoint)
+                || st.leases.contains_key(endpoint)
+                || st.human_turn_active(endpoint, now)
+            {
+                return None;
             }
         }
         let guard_admits_live = self.guard_status(endpoint).admits_live();
@@ -3511,16 +3552,15 @@ impl Engine {
                 ))
             })
         };
-        let Some((delivery, from_override, title_override)) = next else {
-            return;
-        };
-        self.ring_live_with_title(
+        let (delivery, from_override, title_override) = next?;
+        self.ring_live_with_mode(
             endpoint,
             &delivery,
             from_override.as_deref(),
             title_override.as_deref(),
+            mode,
         )
-        .await;
+        .await
     }
 
     /// Rings the live session with a zero-free-text `LiveQuestion` doorbell.
@@ -3531,6 +3571,24 @@ impl Engine {
         from_override: Option<&str>,
         title_override: Option<&str>,
     ) {
+        self.ring_live_with_mode(
+            endpoint,
+            delivery,
+            from_override,
+            title_override,
+            RingMode::IdleOrQueue,
+        )
+        .await;
+    }
+
+    async fn ring_live_with_mode(
+        &self,
+        endpoint: &EndpointId,
+        delivery: &Cleared<InboundDelivery>,
+        from_override: Option<&str>,
+        title_override: Option<&str>,
+        mode: RingMode,
+    ) -> Option<RingLedgerOutcome> {
         let d = delivery.get();
         let from_display = match from_override {
             Some(label) => label.to_string(),
@@ -3553,20 +3611,20 @@ impl Engine {
             },
         };
         let title = self.decorate_wake_title(endpoint, &title);
-        let Some(bell) = build_doorbell(delivery, &from_display, &title) else {
-            return;
-        };
+        let bell = build_doorbell(delivery, &from_display, &title)?;
         let ticket = d.body.task.clone();
         match self
-            .ring_with_ledger_detailed(&ticket, endpoint, bell)
+            .ring_with_ledger_mode(&ticket, endpoint, bell, mode)
             .await
         {
             Ok(ring_res) => {
                 self.stamp_next_turn_floor_if_needed(endpoint, &ticket, &ring_res)
                     .await;
+                Some(ring_res)
             }
             Err(err) => {
                 tracing::warn!(target: "agentchat::live", %err, "live doorbell failed");
+                None
             }
         }
     }
@@ -3706,6 +3764,8 @@ impl Engine {
         if self.has_no_real_hooks(endpoint) {
             return Some(allow());
         }
+        // Before the heartbeat below, which may replay queued requests on a first proof.
+        let not_a_takeover = self.observe_turn_origin(endpoint, harness, event, payload);
         self.record_hook_heartbeat_for_peer_inner(
             endpoint,
             harness,
@@ -3714,27 +3774,23 @@ impl Engine {
         )
         .await;
         let is_pre_tool = matches!(event, "pretooluse" | "pre_tool_use");
-        let is_stop = matches!(event, "stop" | "turn_stop" | "turnstop");
+        let is_stop = is_stop_event(event);
         let is_prompt = matches!(event, "userpromptsubmit" | "user_prompt_submit");
         let is_pre_invocation = matches!(event, "preinvocation" | "pre_invocation");
         let current_input = extract_last_user_input(payload);
         let current_input_hash = current_input.as_deref().map(hash_user_input);
-        if let Some(hash) = current_input_hash {
-            self.state()
-                .last_user_input_hashes
-                .insert(endpoint.clone(), hash);
-        }
         let turn = self.confined_turn(endpoint)?;
         if is_prompt {
+            if not_a_takeover {
+                // Our own doorbell, a harness notification, or (while a request is still open) a
+                // local relay: peer content is in context, so the confinement stays.
+                return None;
+            }
             self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                 .await;
             return None;
         }
-        let first_invocation = payload
-            .get("invocationNum")
-            .or_else(|| payload.get("invocation_num"))
-            .and_then(Value::as_u64)
-            .is_none_or(|n| n == 0);
+        let first_invocation = is_first_invocation(payload);
         // Antigravity (`agy`) has no `UserPromptSubmit` hook; when a user queues a new message
         // while a turn is finishing, `agy` dequeues it directly into the same loop without firing
         // `Stop` or resetting `invocationNum` to `0`, updating `lastUserInput` instead. Detect
@@ -3746,10 +3802,12 @@ impl Engine {
         {
             match turn.user_input_hash {
                 Some(prev_hash) if prev_hash != cur_hash => {
-                    if !is_agentchat_wake_input(input_text)
-                        && (turn.phase == ConfinePhase::Cooling
-                            || !is_automation_relay_input(input_text))
-                    {
+                    let takes_over = match classify_prompt(input_text) {
+                        PromptClass::Human => true,
+                        PromptClass::AutomationRelay => turn.phase == ConfinePhase::Cooling,
+                        PromptClass::AgentChatWake | PromptClass::MachineNotification => false,
+                    };
+                    if takes_over {
                         self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                             .await;
                         return None;
@@ -3790,14 +3848,10 @@ impl Engine {
             return None;
         }
         if is_stop {
-            let already_continuing = [
-                "stop_hook_active",
-                "continuationActive",
-                "continuation_active",
-            ]
-            .iter()
-            .any(|k| payload.get(*k).and_then(Value::as_bool) == Some(true));
-            if turn.phase == ConfinePhase::Answering && !turn.stop_nudged && !already_continuing {
+            if turn.phase == ConfinePhase::Answering
+                && !turn.stop_nudged
+                && !is_stop_continuation(payload)
+            {
                 if let Some(t) = self.state().turns.get_mut(endpoint) {
                     t.stop_nudged = true;
                 }
@@ -3808,6 +3862,7 @@ impl Engine {
                     "ticket": turn.ticket,
                 }));
             }
+            self.hand_over_fenced_human_turn(endpoint);
             self.release_confined_turn(endpoint, ReleaseReason::TurnEnded)
                 .await;
             return Some(allow());
@@ -3934,6 +3989,13 @@ impl Engine {
             same_peer_target,
             path_allowed,
         );
+        let deny = |reason: &'static str| {
+            block(if turn.started_in_human_turn {
+                human_turn_reason(reason)
+            } else {
+                reason
+            })
+        };
         let preview = match verdict {
             ConfineVerdict::Allow => {
                 // `AC134-09` / `F1`: An allowed non-read workspace/harness tool (e.g., a long
@@ -3973,7 +4035,7 @@ impl Engine {
                 }
                 return allow();
             }
-            ConfineVerdict::HardDeny(reason) => return block(reason),
+            ConfineVerdict::HardDeny(reason) => return deny(reason),
             ConfineVerdict::NeedsOwnerApproval(preview) => preview,
         };
         // Action-bound one-shot allowance from an earlier (parked) "Allow once" (ES-32):
@@ -4024,7 +4086,7 @@ impl Engine {
                     path_allowed,
                 ) {
                     ConfineVerdict::Allow => allow(),
-                    ConfineVerdict::HardDeny(reason) => block(reason),
+                    ConfineVerdict::HardDeny(reason) => deny(reason),
                     ConfineVerdict::NeedsOwnerApproval(_) => block(ACTION_WAIT_REASON),
                 };
             }
@@ -5465,7 +5527,11 @@ mod tests {
             },
         );
         engine
-            .begin_confined_turns(&ep, vec![(tk.clone(), ConfineCapability::WorkspaceActions)])
+            .begin_confined_turns(
+                &ep,
+                vec![(tk.clone(), ConfineCapability::WorkspaceActions)],
+                false,
+            )
             .await
             .unwrap();
         engine.cool_confined_turn(&ep, &tk).await;
@@ -5611,7 +5677,11 @@ mod tests {
             },
         );
         engine
-            .begin_confined_turns(&ep, vec![(tk.clone(), ConfineCapability::WorkspaceActions)])
+            .begin_confined_turns(
+                &ep,
+                vec![(tk.clone(), ConfineCapability::WorkspaceActions)],
+                false,
+            )
             .await
             .unwrap();
 

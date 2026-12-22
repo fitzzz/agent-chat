@@ -211,6 +211,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(agentchat_ipc_contract::AskResult))?,
         ),
         (
+            "contracts/ipc/inbox.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::InboxParams))?,
+        ),
+        (
             "contracts/ipc/inbox-result.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::InboxResult))?,
         ),

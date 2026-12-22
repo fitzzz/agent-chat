@@ -1137,7 +1137,7 @@ impl Engine {
                     !(turn.phase == agentchat_policy::confine::ConfinePhase::Cooling
                         && turn_route == incoming_route)
                 }
-            };
+            } || self.is_human_turn_active(&local_endpoint);
             if !busy {
                 let catchup_base = SafeLabel::new(&format!("{safe_room_title} ({count} missed)"))
                     .as_str()

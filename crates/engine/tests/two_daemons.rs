@@ -1639,6 +1639,7 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
             limit: None,
             include_notes: true,
             ticket: None,
+            now: false,
         },
     );
     assert_eq!(with_notes.items.len(), 1);
@@ -3712,6 +3713,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
             limit: None,
             include_notes: false,
             ticket: None,
+            now: false,
         },
     );
     assert_eq!(inbox.items.len(), 1);
@@ -4630,6 +4632,7 @@ async fn load_inbox_rescues_pre_upgrade_inform_notes_while_mode2_digests_stay_qu
             limit: None,
             include_notes: true,
             ticket: None,
+            now: false,
         },
     );
     assert!(

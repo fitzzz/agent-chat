@@ -30,6 +30,8 @@ Baseline specification: [PLAN.md](PLAN.md) §4.10 and §7. This document records
 
 Every hook event is also the endpoint's proof-of-hook heartbeat. `agentchat hook` uses a 28 s IPC read timeout (25 s Wait-or-Park). When `agentchatd` is unreachable it allows everything except mutating tools inside a workspace covered by a live `0600` confine marker (`<runtime>/confine/*.json`, found next to the recorded daemon socket), which it denies with "Agent Chat daemon unreachable while a peer turn is active".
 
+Prompt hooks also tell the daemon whether the user or Agent Chat started the turn, so teammate requests wait for the user's turn to end (ICR [HUMAN-TURN-DEFER-001](icr/HUMAN-TURN-DEFER-001.md), [engine.md](engine.md)). Claude Code and Codex send the text as `prompt`; Antigravity repeats it as `lastUserInput` on every hook and keeps the previous text when `listen` wakes it. Connector defaults are unchanged (`RingMode::IdleOrQueue`, steer). Only the wake after a human turn uses `RingMode::IdleOnly`, and `ConnectorHost` then refuses while the enclosing host terminal is `Busy` instead of trying the native door behind it.
+
 ## `agentchat-connector-host`
 
 | Module | Responsibility |

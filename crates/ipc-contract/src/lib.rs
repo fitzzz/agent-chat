@@ -40,6 +40,10 @@ pub const CAP_MESSAGE_V1: &str = "message_v1";
 /// `participants=`), reply-optional items, `ConnectResult`/`ShareSessionResult` rosters, and
 /// `AskResult.posted_to` (ICR GROUP-CHAT-001).
 pub const CAP_ROOM_V1: &str = "room_v1";
+/// Client understands human-turn deferral (ICR HUMAN-TURN-DEFER-001): it can send
+/// `InboxParams.now` and renders `InboxResult.deferred_count`. The daemon never defers an explicit
+/// `inbox` read for a client that lacks this, so older shims are never locked out.
+pub const CAP_INBOX_DEFER_V1: &str = "inbox_defer_v1";
 pub use agentchat_protocol::{CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_TTL_7D_V1};
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
@@ -714,6 +718,10 @@ pub struct InboxParams {
     pub include_notes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<TaskId>,
+    /// Read queued teammate requests during your user's current turn instead of waiting for their
+    /// own turn. Set it only when your user explicitly asked to read messages now.
+    #[serde(default)]
+    pub now: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -764,6 +772,10 @@ pub struct InboxResult {
     pub preamble_own: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preamble_peer: Option<String>,
+    /// Unsolicited peer requests held until the active human turn ends (ICR
+    /// HUMAN-TURN-DEFER-001). A count only: it carries no peer-authored text (Law L6).
+    #[serde(default)]
+    pub deferred_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
