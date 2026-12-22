@@ -59,6 +59,8 @@ pub fn derive_session_title(endpoint: &EndpointSummary) -> String {
         .repo_root
         .as_ref()
         .or(endpoint.cwd.as_ref())
+        // Several bots can work in one directory; their names tell them apart.
+        .filter(|_| !crate::live::is_managed_bot_endpoint(&endpoint.id))
         .filter(|p| !home.as_deref().is_some_and(|h| h == p.as_path()))
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
@@ -395,6 +397,7 @@ impl Engine {
             ));
         }
         self.check_non_tty_cli_confinement(caller, "connect")?;
+        self.refuse_widening_during_delegated_turn()?;
         if let Some(ep) = &caller.endpoint
             && (self.confined_turn(ep).is_some() || self.active_lease(ep).is_some())
         {

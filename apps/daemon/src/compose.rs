@@ -9,11 +9,13 @@ use agentchat_answering::{
     default_answerers_with_shared_scanner, default_scanner,
 };
 use agentchat_brand::Brand;
-use agentchat_connector_api::bots::BotRegistry;
+use agentchat_connector_api::bots::{BOT_CONNECTOR_ID, BotRegistry};
 use agentchat_connector_api::{ConnectorEnv, ConnectorFactory};
 use agentchat_connector_host::ConnectorHost;
 use agentchat_crypto::DeviceSecret;
-use agentchat_engine::{Daemon, DaemonConfig, DaemonParts, LocalIdentity, NamedSecret, RepoAccess};
+use agentchat_engine::{
+    Daemon, DaemonConfig, DaemonParts, LocalIdentity, NamedSecret, RepoAccess, rng::IdGen,
+};
 use agentchat_platform_api::{DaemonPlatform, RuntimeProfile, SecretStore};
 use agentchat_ports::{AnswerError, Clock, Entropy, Link, SharedSessionRecord, WorkerRuntime};
 use agentchat_server_client::{ServerClient, ServerClientConfig};
@@ -31,6 +33,9 @@ pub const STORE_KEY: &str = "store-key";
 pub const TRANSPORT_KEY: &str = "transport-key";
 /// Keychain entry shared with `agentchat-engine::identity` holding the master device secret.
 pub const DEVICE_SECRET_KEY: &str = "agentchat/device-secret";
+/// Keychain entry shared with `agentchat-engine::identity` holding this device's ids and
+/// encryption keys.
+pub const IDENTITY_KEY: &str = "agentchat/identity";
 /// Keychain entry holding the configured team server URL.
 pub const SERVER_URL_KEY: &str = "agentchat/server-url";
 /// Keychain entry holding the enrolled device bearer token.
@@ -85,7 +90,8 @@ const ALLOWLISTED_SECRET_ENV_KEYS: &[&str] = &[
     "SENTRY_AUTH_TOKEN",
 ];
 
-const MIN_SECRET_LEN: usize = 8;
+/// Shortest secret the outbound scanner fingerprints (`agentchat_scanner::MIN_SECRET_LEN`).
+const MIN_SECRET_LEN: usize = 12;
 
 /// Reads a 32-byte key from the secret store, creating it from OS entropy on first run.
 ///
@@ -197,6 +203,17 @@ fn relay_only(profile: RuntimeProfile, requested: Option<&str>) -> bool {
         || requested.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
 }
 
+/// Creates the bot registry's directories owner-only, or tightens them. The registry itself is
+/// OS-agnostic and would create them with the ambient umask.
+fn prepare_bot_dirs(state_dir: &Path) -> Result<(), String> {
+    let bots = state_dir.join(BOT_CONNECTOR_ID);
+    for dir in [bots.join("webhooks"), bots] {
+        platform_select::ensure_private_dir(&dir)
+            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// Every secret in the bots' webhook files, for outbound fingerprinting.
 fn collect_webhook_secrets(registry: &BotRegistry) -> Vec<NamedSecret> {
     let mut out = Vec::new();
@@ -235,7 +252,7 @@ async fn refuse_orphaned_database(
     }
     let required: &[&str] = match profile {
         RuntimeProfile::Standard => &[STORE_KEY],
-        RuntimeProfile::Grokbot => &[STORE_KEY, DEVICE_SECRET_KEY],
+        RuntimeProfile::Grokbot => &[STORE_KEY, DEVICE_SECRET_KEY, IDENTITY_KEY],
     };
     for key in required {
         let stored = secrets.get(key).await.map_err(|e| format!("{key}: {e}"))?;
@@ -582,6 +599,9 @@ pub async fn compose(
         .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
 
     let profile = platform.caps.runtime_profile;
+    if profile == RuntimeProfile::Grokbot {
+        prepare_bot_dirs(&state_dir)?;
+    }
     let db_path = data_dir.join(DB_FILE);
     refuse_orphaned_database(platform.secrets.as_ref(), &db_path, profile).await?;
     let store_key =
@@ -592,6 +612,18 @@ pub async fn compose(
         entropy.as_ref(),
     )
     .await?;
+    if profile == RuntimeProfile::Grokbot {
+        // Store the identity before the database, or a first start that fails between the two
+        // would look like a database whose identity was lost.
+        let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        LocalIdentity::load_or_create(
+            platform.secrets.as_ref(),
+            &ids,
+            &detect_device_name(profile),
+        )
+        .await
+        .map_err(|e| format!("load identity: {e}"))?;
+    }
     let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
     let store = open_daemon_store(&db_path, store_key, *audit_key)?;
     restrict_pre_migration_snapshot_files(&data_dir);
@@ -880,6 +912,24 @@ mod tests {
         assert!(!relay_only(RuntimeProfile::Standard, Some("0")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bot_directories_are_created_and_kept_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("agentchatd-botdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bots = root.join("grokbot");
+        for _ in 0..2 {
+            prepare_bot_dirs(&root).unwrap();
+            for dir in [&bots, &bots.join("webhooks")] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn webhook_secrets_are_collected_for_every_bot() {
         let dir = std::env::temp_dir().join(format!("agentchatd-hooks-{}", std::process::id()));
@@ -892,7 +942,7 @@ mod tests {
                 &agentchat_connector_api::bots::BotWebhook {
                     url: "https://hooks.example.com/t/abc".into(),
                     bearer: Some("bearer-value-1".into()),
-                    hmac_secret: Some("short".into()),
+                    hmac_secret: Some("hmac-value-1".into()),
                 },
             )
             .unwrap();
@@ -900,7 +950,14 @@ mod tests {
             .into_iter()
             .map(|s| s.label)
             .collect();
-        assert_eq!(labels, ["webhook:it-bot:url", "webhook:it-bot:bearer"]);
+        assert_eq!(
+            labels,
+            [
+                "webhook:it-bot:url",
+                "webhook:it-bot:bearer",
+                "webhook:it-bot:hmac"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -938,6 +995,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains(DEVICE_SECRET_KEY), "{err}");
         secrets.put(DEVICE_SECRET_KEY, &[2; 32]).await.unwrap();
+        let err = refuse_orphaned_database(&secrets, &db, Grokbot)
+            .await
+            .unwrap_err();
+        assert!(err.contains(IDENTITY_KEY), "{err}");
+        secrets.put(IDENTITY_KEY, b"{}").await.unwrap();
         refuse_orphaned_database(&secrets, &db, Grokbot)
             .await
             .unwrap();

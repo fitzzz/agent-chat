@@ -38,6 +38,10 @@ pub const DEFAULT_DENY_GLOBS: &[&str] = &[
     "**/.htpasswd",
     "**/agent-chat/secrets/**",
     "**/agent-chat/state/**",
+    "**/agent-chat/data/**",
+    "**/agent-chat/config/**",
+    "**/agent-chat/run/**",
+    "**/agent-chat/cache/**",
     "**/agent-chat/grokbot/**",
     "**/agent-chat/profiles/**",
 ];
@@ -400,7 +404,9 @@ mod tests {
     #[test]
     fn agent_chat_private_directories_are_always_denied() {
         let f = PathFence::new(&[".".to_string()], &[]).unwrap();
-        for dir in ["secrets", "state", "grokbot", "profiles"] {
+        for dir in [
+            "secrets", "state", "data", "config", "run", "cache", "grokbot", "profiles",
+        ] {
             for path in [
                 format!("agent-chat/{dir}"),
                 format!("agent-chat/{dir}/x.json"),

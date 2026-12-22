@@ -331,7 +331,7 @@ impl Engine {
                         }),
                     }),
                 };
-                if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false) {
+                if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false).await {
                     self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
                         task: &task,
                         thread: &thread,
@@ -612,7 +612,7 @@ impl Engine {
                         room: None,
                     }),
                 };
-                if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+                if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
                     self.rollback_thread_turn(&thread, inserted_budget);
                     let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
                     let has_active_interest = match caller.endpoint.as_ref() {
@@ -1539,7 +1539,7 @@ impl Engine {
                     }),
                 }),
             };
-            if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+            if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
                 return Err(if code == ReasonCode::HeldForOwner {
                     EngineError::HeldForOwner(
                         "reply contains a secret and was not sent".to_string(),
@@ -1795,6 +1795,9 @@ impl Engine {
         self.persist_live_deliveries().await;
 
         let ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
+        if let Some(ep) = ep {
+            self.restart_delegated_cooling(ep).await;
+        }
         let wake = self.endpoint_wake_path(ep).await;
         let has_active_interest = match ep {
             Some(ep) => self.has_active_interest(ep).await,

@@ -95,11 +95,12 @@ impl Engine {
     }
     /// Phase-1 pre-flight canonical outbound DLP scan (`T-10`): runs `evaluate_outbound` ONCE
     /// before mutating `next_seq` / `auto_streak` or sending to any recipient.
-    pub(crate) fn preflight_outbound_dlp(
+    pub(crate) async fn preflight_outbound_dlp(
         &self,
         canonical_body: &EnvelopeBody,
         tainted_turn_active: bool,
     ) -> Result<(), ReasonCode> {
+        self.refresh_managed_secrets().await;
         let scanner = self.current_scanner();
         let ctx = OutboundContext {
             envelope_id: self.inner.ids.envelope(),
@@ -350,7 +351,7 @@ impl Engine {
                 }),
             }),
         };
-        if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false) {
+        if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false).await {
             return Some(
                 self.reject_room_request(&d.from, &d.grant, &d.body, code)
                     .await,
@@ -738,7 +739,7 @@ impl Engine {
                 }),
             }),
         };
-        if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+        if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
             return self
                 .reject_room_request(&d.from, &d.grant, &d.body, code)
                 .await;
@@ -1535,8 +1536,11 @@ impl Engine {
         let guard_admits_live = guard.admits_live();
         // A clamp nothing here can enforce takes the non-live path below: hold a question for the
         // owner, keep an optional post visible to people only.
-        let clamp_unenforceable =
-            delegated_cannot_clamp(guard, self.turn_base_capability(Some(&session), true));
+        let clamp_unenforceable = delegated_cannot_clamp(
+            guard,
+            self.turn_base_capability(Some(&session), true),
+            self.account_read_scope(),
+        );
         let is_live_mode = !paused
             && effective_mode == AnsweringMode::LiveReadOnly
             && guard_admits_live
@@ -2624,7 +2628,11 @@ impl Engine {
                 }),
             }),
         };
-        if self.preflight_outbound_dlp(&preflight_body, false).is_err() {
+        if self
+            .preflight_outbound_dlp(&preflight_body, false)
+            .await
+            .is_err()
+        {
             return;
         }
 

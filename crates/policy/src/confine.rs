@@ -257,11 +257,17 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &["agent-chat", "update.journal"],
     // Relocated (`AGENTCHAT_HOME`) and per-profile layouts keep the product directory name.
     &["agent-chat", "state"],
+    &["agent-chat", "data"],
+    &["agent-chat", "config"],
+    &["agent-chat", "run"],
+    &["agent-chat", "cache"],
+    &["agentchat.db"],
+    &["agentchat.db-wal"],
+    &["agentchat.db-shm"],
     &["agent-chat", "secrets"],
     &["agent-chat", "grokbot"],
     &["agent-chat", "profiles"],
     &["agent-chat", "host-profile.json"],
-    &["agent-chat", "config", "host-profile.json"],
     &["state", "update.journal"],
     &["state", "secrets"],
     &["state", "locks"],
@@ -324,10 +330,14 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     "agentchat/agent-chat",
     "dev.agentchat.agent-chat",
     "agent-chat/state",
+    "agent-chat/data",
+    "agent-chat/config",
+    "agent-chat/run",
+    "agentchat.db",
     "agent-chat/secrets",
     "agent-chat/grokbot",
     "agent-chat/profiles",
-    "host-profile.json",
+    "agent-chat/host-profile.json",
     "data/state/install.json",
     "data/state/server_url",
     "data/state/update.journal",
@@ -517,6 +527,19 @@ fn is_secret_filename(comps: &[String]) -> bool {
     ext_blocked || name.contains(".tfstate.")
 }
 
+/// [`PROTECTED_SEQUENCES`], plus the confine markers of a relocated, profiled, or per-user runtime
+/// directory, whose name is the product name with a suffix (`agent-chat-p-work`,
+/// `agent-chat.h-0123abcd`, `/tmp/agent-chat-1000`).
+fn matches_agent_chat_sequences(comps: &[String]) -> bool {
+    matches_sequences(comps, PROTECTED_SEQUENCES)
+        || comps.windows(2).any(|w| {
+            w[1] == "confine"
+                && w[0]
+                    .strip_prefix("agent-chat")
+                    .is_some_and(|suffix| suffix.starts_with(['-', '.']))
+        })
+}
+
 /// `true` when reading `path` outside the active workspace must be hard-denied during a peer turn
 /// (secrets, credentials, SSH/GPG/AWS/kube/gh/gcloud keys, harness configs/hooks, Agent Chat state
 /// and IPC files). Allows verified harness spill reads (`output.txt`) and repo-local skills/rules.
@@ -532,7 +555,7 @@ pub fn is_external_read_protected_path(path: &str) -> bool {
     if contains_repo_skill_or_rule_subpath(&comps) {
         return false;
     }
-    matches_sequences(&comps, PROTECTED_SEQUENCES)
+    matches_agent_chat_sequences(&comps)
 }
 
 /// `true` when reading `rel_path` (already verified inside a workspace repository root) must be
@@ -546,7 +569,7 @@ pub fn is_read_protected_path(rel_path: &str) -> bool {
         return false;
     }
     let comps = normalized_components(rel_path);
-    matches_sequences(&comps, PROTECTED_SEQUENCES)
+    matches_agent_chat_sequences(&comps)
 }
 
 /// Agent Chat CLI subcommands that touch authority, approval, policy, setup, update, daemon
@@ -688,7 +711,7 @@ fn is_protected_bin_directory(comps: &[String]) -> bool {
 #[must_use]
 pub fn is_self_protected_path(path: &str) -> bool {
     let comps = normalized_components(path);
-    matches_sequences(&comps, PROTECTED_SEQUENCES)
+    matches_agent_chat_sequences(&comps)
         || matches_sequences(&comps, WRITE_ONLY_PROTECTED_FILES)
         || is_protected_binary_path(&comps)
 }
@@ -3156,7 +3179,16 @@ mod tests {
             "/home/u/.local/state/agent-chat/server_url",
             "/home/u/.local/state/agent-chat/update.journal",
             "/workspace/agent-chat/secrets/6b.secret",
-            "/workspace/agent-chat/state/agentchat.db",
+            "/workspace/agent-chat/state/daemon.endpoint",
+            "/workspace/agent-chat/data/agentchat.db",
+            "/workspace/agent-chat/data/agentchat.db-wal",
+            "/workspace/agent-chat/data/agentchat.db-shm",
+            "/srv/elsewhere/agentchat.db",
+            "/workspace/agent-chat/run/daemon.log",
+            "/workspace/agent-chat/cache/x",
+            "/run/user/1000/agent-chat-p-work/confine/t.json",
+            "/run/user/1000/agent-chat.h-0123abcd/confine/t.json",
+            "/tmp/agent-chat-1000/confine/t.json",
             "/workspace/agent-chat/grokbot/webhooks/it-bot.json",
             "/workspace/agent-chat/profiles/work/ipc.json",
             "/workspace/agent-chat/host-profile.json",
@@ -3191,7 +3223,14 @@ mod tests {
         // Windows roaming state & secrets tree must also be read-protected outside workspace.
         for ext_secret in [
             "/workspace/agent-chat/secrets/6b.secret",
-            "/workspace/agent-chat/state/agentchat.db",
+            "/workspace/agent-chat/state/daemon.endpoint",
+            "/workspace/agent-chat/data/agentchat.db",
+            "/workspace/agent-chat/data/agentchat.db-wal",
+            "/workspace/agent-chat/config/host-profile.json",
+            "/workspace/agent-chat/run/daemon.log",
+            "/run/user/1000/agent-chat-p-work/confine/t.json",
+            "/run/user/1000/agent-chat.h-0123abcd/confine/t.json",
+            "/tmp/agent-chat-1000/confine/t.json",
             "/workspace/agent-chat/grokbot/bots.json",
             "/workspace/agent-chat/profiles/work/agentchat.db",
             "/workspace/agent-chat/host-profile.json",
@@ -3215,6 +3254,10 @@ mod tests {
             "agentchat grokbot set-webhook it-bot --stdin",
             "cat /workspace/agent-chat/grokbot/bots.json",
             "cp -r /workspace/agent-chat/secrets /tmp/x",
+            "sqlite3 /workspace/agent-chat/data/agentchat.db .dump",
+            "cp -r /workspace/agent-chat/data /tmp/x",
+            "cat ~/.config/agent-chat/host-profile.json",
+            "rm /workspace/agent-chat/config/host-profile.json",
             "agentchat uninstall",
             "agentchat daemon restart",
             "agentchatd",
@@ -3306,6 +3349,7 @@ mod tests {
             "agentchat find-peer update",
             "cargo test -p agentchat-policy",
             "rg agentchatd src/",
+            "rg host-profile.json docs/",
             "grep -rn 'agentchat update' docs/",
             "git commit -m 'update agentchat daemon docs'",
         ] {

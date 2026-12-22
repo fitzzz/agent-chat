@@ -203,15 +203,17 @@ impl Engine {
             (None, Some(cur)) => cur,
             (None, None) => AnsweringMode::DEFAULT_SHARED,
         };
-        if !caller.is_local_human()
-            && ((requested == AnsweringMode::ReadOnlySideHelper
-                && prev_mode != Some(AnsweringMode::ReadOnlySideHelper))
-                || prev_mode.is_some_and(|cur| requested > cur))
+        if (requested == AnsweringMode::ReadOnlySideHelper
+            && prev_mode != Some(AnsweringMode::ReadOnlySideHelper))
+            || prev_mode.is_some_and(|cur| requested > cur)
         {
-            return Err(EngineError::Forbidden(
-                "agents cannot select ReadOnlySideHelper or widen the answering mode; widen from the tray or a local prompt"
-                    .to_string(),
-            ));
+            if !caller.is_local_human() {
+                return Err(EngineError::Forbidden(
+                    "agents cannot select ReadOnlySideHelper or widen the answering mode; widen from the tray or a local prompt"
+                        .to_string(),
+                ));
+            }
+            self.refuse_widening_during_delegated_turn()?;
         }
         let existed = existing.is_some();
         let existed_as_owner = existing.as_ref().is_some_and(|s| !s.is_grantee);
@@ -222,14 +224,14 @@ impl Engine {
         let paths_changed = existed_as_owner
             && !params.shared_paths.is_empty()
             && params.shared_paths != prev_paths;
-        if paths_changed
-            && shared_paths_widened(&prev_paths, &params.shared_paths)
-            && !caller.is_local_human()
-        {
-            return Err(EngineError::Forbidden(
-                "agents cannot widen shared folders on an existing session; widen from a local prompt"
-                    .to_string(),
-            ));
+        if paths_changed && shared_paths_widened(&prev_paths, &params.shared_paths) {
+            if !caller.is_local_human() {
+                return Err(EngineError::Forbidden(
+                    "agents cannot widen shared folders on an existing session; widen from a local prompt"
+                        .to_string(),
+                ));
+            }
+            self.refuse_widening_during_delegated_turn()?;
         }
         let mut session = existing.unwrap_or_else(|| SharedSessionRecord {
             id: self.inner.ids.session(),
@@ -1040,6 +1042,7 @@ impl Engine {
         url: &str,
     ) -> Result<OpenShareResult, EngineError> {
         self.check_non_tty_cli_confinement(caller, "open_share")?;
+        self.refuse_widening_during_delegated_turn()?;
         if let Some(ep) = &caller.endpoint
             && (self.confined_turn(ep).is_some() || self.active_lease(ep).is_some())
         {

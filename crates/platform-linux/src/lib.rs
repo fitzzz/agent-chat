@@ -79,6 +79,20 @@ fn select_secret_backend(
     }
 }
 
+/// Keychain service holding this instance's secrets. A relocated or profiled instance is a separate
+/// device, so it must not read or overwrite the default one's keys.
+#[cfg_attr(
+    not(feature = "daemon"),
+    allow(dead_code, reason = "only the daemon build opens the keychain")
+)]
+fn keyring_service_name(brand: &Brand, paths: &PortablePaths) -> String {
+    format!(
+        "{}{}",
+        brand.reverse_dns,
+        paths.instance_suffix().unwrap_or_default()
+    )
+}
+
 /// The desktop environment as seen through the session's environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionEnv {
@@ -247,7 +261,7 @@ impl LinuxPlatform {
         match &self.secrets {
             #[cfg(feature = "daemon")]
             SecretBackend::Keyring => Arc::new(secrets::KeyringSecretStore::new(
-                self.brand.reverse_dns.to_string(),
+                keyring_service_name(&self.brand, &self.paths),
             )),
             #[cfg(not(feature = "daemon"))]
             SecretBackend::Keyring => {
@@ -409,6 +423,22 @@ pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_instance_has_its_own_keychain_service() {
+        let brand = &Brand::CURRENT;
+        let service = |home: Option<&str>, profile: Option<&str>| {
+            keyring_service_name(
+                brand,
+                &PortablePaths::with_overrides(brand, home, profile).unwrap(),
+            )
+        };
+        assert_eq!(service(None, None), "dev.agentchat");
+        assert_eq!(service(None, Some("work")), "dev.agentchat-p-work");
+        let relocated = service(Some("/workspace"), None);
+        assert!(relocated.starts_with("dev.agentchat.h-"), "{relocated}");
+        assert_ne!(relocated, service(Some("/workspace"), Some("work")));
+    }
 
     #[test]
     fn capabilities_follow_session() {

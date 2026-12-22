@@ -928,7 +928,7 @@ impl Engine {
         let live_cap = self.turn_base_capability(Some(&local_session), true);
         let guard = self.guard_status(&local_endpoint);
         let live_mode_eligible = !paused
-            && !delegated_cannot_clamp(guard, live_cap)
+            && !delegated_cannot_clamp(guard, live_cap, self.account_read_scope())
             && effective_mode == AnsweringMode::LiveReadOnly
             && (live_cap != ConfineCapability::ReadOnly || risk_chips.is_empty());
         let guard_admits_live = guard.admits_live();

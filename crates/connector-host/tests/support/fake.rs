@@ -26,6 +26,7 @@ pub struct Script {
     pub ring_outcomes: BTreeMap<String, Result<DeliveryOutcome, ConnectorError>>,
     pub harness_version: Option<String>,
     pub probe_delay_ms: u64,
+    pub discover_error: bool,
     pub rings: Vec<(String, String)>,
     pub notes: Vec<(String, String)>,
     pub manifests_created: Vec<ConnectorManifest>,
@@ -156,6 +157,9 @@ impl Connector for FakeConnector {
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         let role = self.manifest.role;
+        if lock(&self.script).discover_error {
+            return Err(ConnectorError::Drift("unreadable list".to_string()));
+        }
         Ok(lock(&self.script)
             .sessions
             .iter()

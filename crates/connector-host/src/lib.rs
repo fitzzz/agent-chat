@@ -285,6 +285,16 @@ pub struct ConnectorHost {
     feed: Mutex<FeedState>,
     feed_apply_lock: tokio::sync::Mutex<()>,
     changes: broadcast::Sender<EndpointId>,
+    /// Last successful discovery per connector, reused while its next one fails.
+    last_discovered: Mutex<BTreeMap<String, Vec<Candidate>>>,
+    /// Where each managed bot's shims run. The bot connector itself cannot know.
+    bot_cwds: RwLock<BTreeMap<String, BotDir>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BotDir {
+    cwd: PathBuf,
+    repo_root: Option<PathBuf>,
 }
 
 impl fmt::Debug for ConnectorHost {
@@ -436,6 +446,8 @@ impl ConnectorHost {
             }),
             feed_apply_lock: tokio::sync::Mutex::new(()),
             changes,
+            last_discovered: Mutex::new(BTreeMap::new()),
+            bot_cwds: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -446,6 +458,40 @@ impl ConnectorHost {
             && read(&self.slots)
                 .iter()
                 .any(|s| s.id == BOT_CONNECTOR_ID && !s.step_down.disable_connector)
+    }
+
+    /// Remembers where `slug`'s shim runs, as the kernel reports it, or as the shim says when the
+    /// kernel cannot. Returns `true` when that changed. A shim outside any repository never hides
+    /// the repository (and its policy) another shim of the same bot already showed.
+    fn learn_bot_dir(&self, slug: &str, pid: Pid, shim: &ShimContext) -> bool {
+        let usable = |dir: &Path| {
+            dir.is_absolute()
+                .then(|| std::fs::canonicalize(dir).ok())
+                .flatten()
+                .filter(|dir| dir.is_dir())
+        };
+        let Some(cwd) = self
+            .env
+            .processes
+            .info(pid)
+            .and_then(|p| usable(&p.cwd?))
+            .or_else(|| usable(Path::new(shim.cwd.as_deref()?)))
+        else {
+            return false;
+        };
+        let dir = BotDir {
+            repo_root: resolve_git_repo_root(&cwd),
+            cwd,
+        };
+        let mut dirs = write(&self.bot_cwds);
+        if dirs
+            .get(slug)
+            .is_some_and(|old| *old == dir || (old.repo_root.is_some() && dir.repo_root.is_none()))
+        {
+            return false;
+        }
+        dirs.insert(slug.to_string(), dir);
+        true
     }
 
     /// The bot id belongs to the built-in connector: whoever holds it decides which sessions may
@@ -686,17 +732,25 @@ impl ConnectorHost {
             })
             .collect();
         let mut candidates = Vec::new();
+        lock(&self.last_discovered).retain(|id, _| targets.iter().any(|t| &t.id == id));
         for t in &targets {
             match t.instance.discover().await {
                 Ok(sessions) => {
+                    let mut found = Vec::with_capacity(sessions.len());
                     for mut session in sessions {
                         session.connector_id.clone_from(&t.id);
+                        if t.id == BOT_CONNECTOR_ID
+                            && let Some(dir) = read(&self.bot_cwds).get(&session.native_id.0)
+                        {
+                            session.cwd = Some(dir.cwd.clone());
+                            session.repo_root.clone_from(&dir.repo_root);
+                        }
                         if session.repo_root.is_none()
                             && let Some(cwd) = session.cwd.as_deref()
                         {
                             session.repo_root = resolve_git_repo_root(cwd);
                         }
-                        candidates.push(Candidate {
+                        found.push(Candidate {
                             connector_id: t.id.clone(),
                             connector_name: t.name.clone(),
                             role: t.role,
@@ -705,9 +759,22 @@ impl ConnectorHost {
                             session,
                         });
                     }
+                    lock(&self.last_discovered).insert(t.id.clone(), found.clone());
+                    candidates.extend(found);
                 }
+                // Failing to look is not the same as finding nothing: dropping the sessions here
+                // would soon close every one of their shares.
                 Err(e) => {
-                    tracing::debug!(connector = %t.id, error = %e, "discover failed");
+                    let known = lock(&self.last_discovered)
+                        .get(&t.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if known.is_empty() {
+                        tracing::debug!(connector = %t.id, error = %e, "discover failed");
+                    } else {
+                        tracing::warn!(connector = %t.id, error = %e, "discover failed; keeping the sessions already known");
+                    }
+                    candidates.extend(known);
                 }
             }
         }
@@ -1414,9 +1481,15 @@ impl Endpoints for ConnectorHost {
                     tracing::warn!(pid = pid.0, %why, "not binding this process to a bot");
                     return None;
                 }
-                BotClaim::Bot(slug) => {
+                BotClaim::Bot {
+                    slug,
+                    shim: is_shim,
+                } => {
                     let id = endpoint_id(BOT_CONNECTOR_ID, &slug);
-                    if self.endpoint(&id).is_none() {
+                    // A person may run the command line from anywhere; the shim runs where the
+                    // bot works.
+                    let moved = is_shim && self.learn_bot_dir(&slug, pid, shim);
+                    if moved || self.endpoint(&id).is_none() {
                         self.refresh().await;
                     }
                     return self.endpoint(&id).map(|ep| ep.id);

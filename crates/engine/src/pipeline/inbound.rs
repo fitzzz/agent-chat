@@ -17,8 +17,8 @@ use agentchat_policy::{
 };
 use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
-    BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, EnvelopeId,
-    GrantId, Intent, ReasonCode, RepoPolicy, SealedEnvelope, StatusUpdate, TaskState,
+    ActionPolicy, BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader,
+    EnvelopeId, GrantId, Intent, ReasonCode, RepoPolicy, SealedEnvelope, StatusUpdate, TaskState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1284,6 +1284,18 @@ impl Engine {
                 repo_policy.as_ref(),
             )
             .await;
+        // Without hooks nobody can keep reads inside the workspace, so the owner's setting is a
+        // clamp this session cannot honor.
+        let repo_policy = if host_delegated
+            && self.account_read_scope() == agentchat_policy::confine::ReadScope::WorkspaceOnly
+        {
+            Some(RepoPolicy {
+                max_action_policy: Some(ActionPolicy::AskBeforeActions),
+                ..repo_policy.unwrap_or_default()
+            })
+        } else {
+            repo_policy
+        };
         let ctx = InboundContext {
             now,
             limits: self.limits(),

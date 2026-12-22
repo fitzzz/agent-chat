@@ -23,8 +23,12 @@ pub const DEFAULT_BOT_SLUG: &str = "default";
 /// Most bots one container may register.
 pub const MAX_BOTS: usize = 64;
 
+const BOTS_FILE_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_WEBHOOK_URL_BYTES: usize = 2_048;
+/// Shorter secrets could not be recognized in an outbound message
+/// (`agentchat_scanner::MIN_SECRET_LEN`).
+const MIN_WEBHOOK_SECRET_BYTES: usize = 12;
 const MAX_WEBHOOK_SECRET_BYTES: usize = 1_024;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -78,12 +82,12 @@ impl BotWebhook {
     pub fn validate(&self) -> Result<Url, BotError> {
         for (what, value) in [("bearer", &self.bearer), ("hmac_secret", &self.hmac_secret)] {
             if let Some(value) = value
-                && (value.is_empty()
+                && (value.len() < MIN_WEBHOOK_SECRET_BYTES
                     || value.len() > MAX_WEBHOOK_SECRET_BYTES
                     || !value.bytes().all(|b| b.is_ascii_graphic()))
             {
                 return Err(BotError::Invalid(format!(
-                    "`{what}` must be 1 to {MAX_WEBHOOK_SECRET_BYTES} printable characters without spaces"
+                    "`{what}` must be {MIN_WEBHOOK_SECRET_BYTES} to {MAX_WEBHOOK_SECRET_BYTES} printable characters without spaces"
                 )));
             }
         }
@@ -128,6 +132,10 @@ impl BotRegistry {
         };
         let damaged = || BotError::Damaged(path.display().to_string());
         let file: BotsFile = serde_json::from_slice(&raw).map_err(|_| damaged())?;
+        // A newer format may carry fields this build would silently drop on the next write.
+        if file.version != BOTS_FILE_VERSION {
+            return Err(damaged());
+        }
         let slugs: BTreeSet<String> = file.bots.into_iter().map(|b| b.slug).collect();
         if slugs.len() > MAX_BOTS || slugs.iter().any(|s| validate_bot_slug(s).is_err()) {
             return Err(damaged());
@@ -221,7 +229,7 @@ impl BotRegistry {
         write_private(
             &self.bots_path(),
             &BotsFile {
-                version: 1,
+                version: BOTS_FILE_VERSION,
                 bots: slugs.into_iter().map(|slug| BotEntry { slug }).collect(),
             },
         )
@@ -430,6 +438,7 @@ mod tests {
             "{}",
             r#"{"version":1,"bots":[{"slug":"../../etc"}]}"#,
             r#"{"version":1,"bots":["it-bot"]}"#,
+            r#"{"version":2,"bots":[]}"#,
         ] {
             std::fs::write(&path, raw).unwrap();
             assert!(matches!(reg.list(), Err(BotError::Damaged(_))), "{raw}");
@@ -550,10 +559,16 @@ mod tests {
     #[test]
     fn webhook_debug_and_secret_validation() {
         let mut webhook = hook("https://hooks.example.com/SECRET");
-        webhook.bearer = Some("SECRET".into());
+        webhook.bearer = Some("SECRET_123456".into());
         assert!(!format!("{webhook:?}").contains("SECRET"));
         webhook.validate().unwrap();
-        for bad in ["", "two words", "line\nbreak", &"x".repeat(2_000)] {
+        for bad in [
+            "",
+            "short_11chr",
+            "two words here",
+            "line\nbreak and more",
+            &"x".repeat(2_000),
+        ] {
             webhook.bearer = Some(bad.to_string());
             assert!(webhook.validate().is_err(), "{bad:?}");
         }

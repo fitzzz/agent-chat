@@ -17,7 +17,7 @@ use agentchat_connector_api::{
 };
 use agentchat_connector_host::{ConnectorHost, endpoint_id};
 use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
-use agentchat_platform_api::{Pid, RuntimeProfile};
+use agentchat_platform_api::{Pid, ProcessInspector as _, RuntimeProfile};
 use agentchat_ports::{EndpointId, Endpoints, ListenerWake};
 use agentchat_protocol::Timestamp;
 use futures_util::StreamExt as _;
@@ -148,6 +148,78 @@ async fn an_unnamed_shim_is_only_accepted_while_there_is_no_choice() {
 }
 
 #[tokio::test]
+async fn an_unreadable_or_malformed_command_line_is_refused_even_with_one_bot() {
+    let (t, host, s) = container(RuntimeProfile::Grokbot);
+    seen(&s, &["it-bot"]);
+    BotRegistry::new(&t.env.state_dir).add("it-bot").unwrap();
+    for (pid, name) in [(100, "agentchat-mcp"), (101, "agentchat")] {
+        proc(&t.processes, pid, Some(RUNTIME), 1_000, name, &[], &[]);
+        assert_eq!(bind(&host, pid).await, None, "{name}");
+    }
+    shim(&t, 102, RUNTIME, &["--grokbot", "other"]);
+    assert_eq!(bind(&host, 102).await, None);
+    assert_eq!(bots(&t), ["it-bot"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_bot_list_keeps_the_sessions_already_known() {
+    let (t, host, s) = container(RuntimeProfile::Grokbot);
+    seen(&s, &["it-bot", "lead"]);
+    shim(&t, 100, RUNTIME, &["--grokbot=it-bot"]);
+    let it = bind(&host, 100).await.unwrap();
+    script(&s).discover_error = true;
+    assert_eq!(host.list().await.len(), 2);
+    assert!(host.is_host_confined(&it));
+    // A successful, shorter list still removes a bot.
+    script(&s).discover_error = false;
+    seen(&s, &["it-bot"]);
+    assert_eq!(host.list().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_bot_works_in_the_directory_its_shim_runs_in() {
+    let (t, host, s) = container(RuntimeProfile::Grokbot);
+    seen(&s, &["it-bot", "lead"]);
+    let repo = t.env.state_dir.join("work/repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let repo = std::fs::canonicalize(repo).unwrap();
+    shim(&t, 100, RUNTIME, &["--grokbot=it-bot"]);
+    let mut info = t.processes.info(Pid(100)).unwrap();
+    info.cwd = Some(repo.join("src"));
+    t.processes
+        .insert(info.clone(), std::collections::BTreeMap::new());
+    let it = bind(&host, 100).await.unwrap();
+    let of = |list: Vec<agentchat_ports::EndpointSummary>, id: &EndpointId| {
+        list.into_iter().find(|e| &e.id == id).unwrap()
+    };
+    let bot = of(host.cached_list().await, &it);
+    assert_eq!(bot.cwd, Some(repo.join("src")));
+    assert_eq!(bot.repo_root.as_ref(), Some(&repo));
+    let lead = of(host.list().await, &endpoint_id("grokbot", "lead"));
+    assert_eq!((lead.cwd, lead.repo_root), (None, None));
+
+    // The kernel's answer wins over what the shim says, which only fills a gap. A shim or command
+    // line outside the repository does not hide it.
+    let claimed = ShimContext {
+        cwd: Some(repo.to_string_lossy().into_owned()),
+        ..ShimContext::default()
+    };
+    host.bind_client(Some(Pid(100)), &claimed).await.unwrap();
+    assert_eq!(of(host.list().await, &it).cwd, Some(repo.join("src")));
+    info.cwd = Some(t.env.state_dir.clone());
+    t.processes
+        .insert(info.clone(), std::collections::BTreeMap::new());
+    bind(&host, 100).await.unwrap();
+    assert_eq!(of(host.list().await, &it).cwd, Some(repo.join("src")));
+    info.cwd = None;
+    t.processes.insert(info, std::collections::BTreeMap::new());
+    host.bind_client(Some(Pid(100)), &claimed).await.unwrap();
+    assert_eq!(of(host.cached_list().await, &it).cwd, Some(repo));
+}
+
+#[tokio::test]
 async fn the_bot_name_is_never_taken_from_what_the_shim_sends() {
     let (t, host, s) = container(RuntimeProfile::Grokbot);
     seen(&s, &["it-bot", "lead"]);
@@ -207,6 +279,12 @@ async fn the_command_line_joins_a_known_bot_but_never_creates_one() {
         &["inbox", "--has-unread", "--grokbot=it-bot"],
     );
     cli(&t, 102, RUNTIME, &["hook", "claude", "Stop"]);
+    cli(
+        &t,
+        103,
+        RUNTIME,
+        &["--title", "x", "hook", "claude", "Stop"],
+    );
     assert_eq!(bind(&host, 101).await, None, "unknown bot");
     assert!(bots(&t).is_empty());
 
@@ -216,6 +294,7 @@ async fn the_command_line_joins_a_known_bot_but_never_creates_one() {
     assert_eq!(bind(&host, 100).await.as_ref(), Some(&it));
     assert_eq!(bind(&host, 101).await.as_ref(), Some(&it));
     assert_ne!(bind(&host, 102).await.as_ref(), Some(&it), "harness hook");
+    assert_ne!(bind(&host, 103).await.as_ref(), Some(&it), "harness hook");
 
     BotRegistry::new(&t.env.state_dir).add("lead").unwrap();
     seen(&s, &["it-bot", "lead"]);

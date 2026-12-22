@@ -1104,10 +1104,22 @@ impl Engine {
         self.inner.identity.is_enrolled()
     }
 
-    /// `true` while any session is handling a connected message without tool hooks.
+    /// `true` while any session is handling a connected message without tool hooks: a
+    /// host-delegated turn, or a managed bot's request that the owner approved.
     #[must_use]
     pub fn has_active_delegated_turn(&self) -> bool {
-        self.state().turns.values().any(|t| t.host_delegated)
+        let now = self.now();
+        let managed = self.inner.platform.caps.runtime_profile == RuntimeProfile::Grokbot;
+        let st = self.state();
+        st.turns
+            .values()
+            .any(|t| t.host_delegated && !t.delegated_cooling_is_over(now))
+            || (managed
+                && st.leases.values().any(|l| {
+                    l.expires_at > now
+                        && l.turns_left > 0
+                        && crate::live::is_managed_bot_endpoint(&l.endpoint)
+                }))
     }
 
     /// `true` while any session is handling a connected message, confined or owner-approved.
@@ -2533,6 +2545,7 @@ impl Engine {
                 "publish_note requires a local human or the session's agent".to_string(),
             ));
         }
+        self.refresh_managed_secrets().await;
         let scanner = self.current_scanner();
         let scan_field = |text: String| -> Result<(String, u32), EngineError> {
             let report = scanner.scan(&text);

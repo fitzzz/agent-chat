@@ -21,17 +21,21 @@ use agentchat_engine::{
     IpcServer, LocalIdentity, rng::IdGen,
 };
 use agentchat_ipc_contract::{
-    AckParams, AskParams, CAP_MESSAGE_V1, CAP_ROOM_V1, ClientKind, IPC_VERSION, InboxItem,
-    InboxParams, ListenerKind, ReplyParams, ShareSessionParams, WaitParams, WaitResult,
+    AckParams, AskParams, CAP_MESSAGE_V1, CAP_ROOM_V1, ClientKind, CloseParams, HookEventParams,
+    IPC_VERSION, InboxItem, InboxParams, ListenerKind, ReplyParams, ShareSessionParams,
+    ShareSessionResult, WaitParams, WaitResult,
 };
 use agentchat_platform_api::{
     IpcConnection, PeerProcess, Pid, ProcessInfo, RuntimeProfile, SecretStore,
 };
 use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{DoorbellKind, GuardStatus, HoldReason, OwnerDecision};
-use agentchat_ports::{EndpointId, EndpointSummary, ReceivedShareRecord, Store as _};
-use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, TaskId, TaskState};
+use agentchat_ports::{Clock as _, EndpointId, EndpointSummary, ReceivedShareRecord, Store as _};
+use agentchat_protocol::{
+    ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskId, TaskState,
+};
 use agentchat_testkit::{FakeEndpoints, SeededEntropy, fake_daemon_platform};
+use agentchat_viewmodel::ViewIntent;
 use serde_json::{Value, json};
 use support::{Node, World, eventually, share_between};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -264,6 +268,52 @@ async fn direct_share(bot: &Bot, guest: &Node) -> ReceivedShareRecord {
         .wait_share_accepted(&opened.share, 3_000)
         .await
         .unwrap()
+}
+
+/// The bot hosts a group chat that every guest joins.
+async fn form_room(bot: &Bot, guests: &[&Node]) -> ShareSessionResult {
+    let shared = bot
+        .node
+        .engine
+        .share_session(
+            &room_mcp(&bot.node),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Ops Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: Vec::new(),
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    for guest in guests {
+        guest
+            .engine
+            .connect_share(&room_mcp(guest), &shared.share_url)
+            .await
+            .unwrap();
+    }
+    for _ in 0..200 {
+        let ready = guests[0].engine.find_peer("").await.is_ok_and(|found| {
+            found
+                .group_chats
+                .iter()
+                .any(|g| g.members.len() > guests.len())
+        });
+        if ready {
+            return shared;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("group roster did not sync");
+}
+
+async fn post_to_room(from: &Node, text: &str) {
+    from.engine
+        .ask(&room_mcp(from), ask("Ops Room", text))
+        .await
+        .unwrap();
 }
 
 fn forbidden<T: std::fmt::Debug>(res: Result<T, EngineError>) -> bool {
@@ -528,51 +578,8 @@ async fn a_clamped_group_host_keeps_posts_away_from_the_agent() {
     let bot = Bot::grokbot(&world, "Host").await;
     let bob = world.node("Bob").await;
     let carol = world.node("Carol").await;
-    let shared = bot
-        .node
-        .engine
-        .share_session(
-            &room_mcp(&bot.node),
-            ShareSessionParams {
-                for_participant: None,
-                title: Some("Ops Room".into()),
-                mode: Some(AnsweringMode::LiveReadOnly),
-                shared_paths: Vec::new(),
-                ttl_s: None,
-            },
-        )
-        .await
-        .unwrap();
-    for guest in [&bob, &carol] {
-        guest
-            .engine
-            .connect_share(&room_mcp(guest), &shared.share_url)
-            .await
-            .unwrap();
-    }
-    let mut ready = false;
-    for _ in 0..200 {
-        ready = bob
-            .engine
-            .find_peer("")
-            .await
-            .is_ok_and(|found| found.group_chats.iter().any(|g| g.members.len() >= 3));
-        if ready {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(ready, "group roster synced");
-
-    let post = |text: &'static str| {
-        let bob = &bob;
-        async move {
-            bob.engine
-                .ask(&room_mcp(bob), ask("Ops Room", text))
-                .await
-                .unwrap();
-        }
-    };
+    let shared = form_room(&bot, &[&bob, &carol]).await;
+    let post = |text: &'static str| post_to_room(&bob, text);
     post("Build is green").await;
     assert!(bot.queued(1).await);
     let got = bot.pull().await;
@@ -833,6 +840,485 @@ async fn an_ordinary_machine_still_fails_closed_and_never_mentions_the_profile()
     let bot = Bot::grokbot(&world, "Bot").await;
     let report = serde_json::to_value(bot.node.engine.doctor().await).unwrap();
     assert_eq!(report["runtime_profile"], "grokbot");
+}
+
+/// Everything a command line or view could use to widen access or reach a third peer.
+async fn assert_everything_wider_is_locked(bot: &Bot, session: &SharedSessionId, third: &str) {
+    let engine = &bot.node.engine;
+    let url = "https://chat.test/s/x#y";
+    engine.set_paused(true);
+    for human in [cli(true), Node::shell()] {
+        for intent in [
+            ViewIntent::StopActiveTurn {
+                session: session.clone(),
+            },
+            ViewIntent::SetPaused { paused: false },
+            ViewIntent::ConnectShareUrl { url: url.into() },
+        ] {
+            let what = format!("{intent:?}");
+            let res = engine.dispatch_view_intent(&human, intent).await;
+            assert!(forbidden(res), "{what}");
+        }
+        assert!(forbidden(engine.open_share_for_caller(&human, url).await));
+        assert!(forbidden(engine.connect_share(&human, url).await));
+    }
+    assert!(engine.status().await.paused, "still paused");
+    engine.set_paused(false);
+    // Pausing only ever narrows.
+    let pause = ViewIntent::SetPaused { paused: true };
+    engine
+        .dispatch_view_intent(&cli(true), pause)
+        .await
+        .unwrap();
+    engine.set_paused(false);
+
+    for terminal in [
+        cli(true),
+        cli(false),
+        Caller {
+            endpoint: Some(EndpointId("ep_mcp_other".into())),
+            ..cli(true)
+        },
+    ] {
+        assert!(forbidden(engine.ask(&terminal, ask(third, "leak")).await));
+        let all = CloseParams {
+            peer: None,
+            all: true,
+        };
+        assert!(forbidden(engine.close_session(&terminal, all).await));
+    }
+}
+
+/// Another session of the same owner, already shared, that a person may normally widen.
+async fn share_other_session(bot: &Bot) -> Caller {
+    bot.fake
+        .set_endpoints(vec![summary(BOT_EP), summary("ep_mcp_other")]);
+    let other = Caller {
+        endpoint: Some(EndpointId("ep_mcp_other".into())),
+        ..Node::shell()
+    };
+    share_paths(bot, &other, AnsweringMode::SharedContextOnly, "docs")
+        .await
+        .unwrap();
+    other
+}
+
+async fn share_paths(
+    bot: &Bot,
+    caller: &Caller,
+    mode: AnsweringMode,
+    path: &str,
+) -> Result<ShareSessionResult, EngineError> {
+    bot.node
+        .engine
+        .share_session(
+            caller,
+            ShareSessionParams {
+                for_participant: None,
+                title: None,
+                mode: Some(mode),
+                shared_paths: vec![path.into()],
+                ttl_s: None,
+            },
+        )
+        .await
+}
+
+async fn assert_sharing_cannot_widen(bot: &Bot, other: &Caller) {
+    for (mode, path) in [
+        (AnsweringMode::LiveReadOnly, "docs"),
+        (AnsweringMode::SharedContextOnly, "."),
+    ] {
+        assert!(
+            forbidden(share_paths(bot, other, mode, path).await),
+            "{mode:?} {path}"
+        );
+    }
+    share_paths(bot, other, AnsweringMode::SharedContextOnly, "docs/api")
+        .await
+        .unwrap();
+    share_paths(bot, other, AnsweringMode::AskMeFirst, "docs/api")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_with_its_own_terminal_cannot_end_its_turn_or_reach_further() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Pty").await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let to_carol = share_between(&carol, &bot.node, None).await;
+    let other = share_other_session(&bot).await;
+    let ticket = send(&bob, &share, "Hello?").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(bot.pull().await.len(), 1);
+
+    assert_everything_wider_is_locked(&bot, &share.session, &to_carol.title).await;
+    assert_sharing_cannot_widen(&bot, &other).await;
+    assert_eq!(bot.phase(), Some(ConfinePhase::Answering));
+
+    // The lock covers the cooling window and ends with it, even before the next cleanup pass.
+    bot.reply(&ticket).await;
+    assert_everything_wider_is_locked(&bot, &share.session, &to_carol.title).await;
+    world
+        .clock
+        .advance_ms(u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000);
+    assert!(!bot.node.engine.has_active_delegated_turn());
+    share_paths(&bot, &other, AnsweringMode::LiveReadOnly, "docs")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_approved_request_on_a_bot_keeps_the_lock_and_cools_down() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Approved").await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::AskMeFirst)).await;
+    let to_carol = share_between(&carol, &bot.node, None).await;
+    let ticket = send(&bob, &share, "May I?").await;
+    let engine = &bot.node.engine;
+    assert!(eventually(2_000, || engine.pending_holds().len() == 1).await);
+    let hold = engine.pending_holds()[0].0.clone();
+    engine
+        .decide(
+            &Node::shell(),
+            &hold,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let items = bot.pull().await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(bot.phase(), None, "covered by the owner's lease alone");
+    assert!(engine.has_active_delegated_turn());
+    assert_everything_wider_is_locked(&bot, &share.session, &to_carol.title).await;
+
+    // The reply cannot be chained into a message to someone else.
+    bot.reply(&ticket).await;
+    assert_eq!(bot.phase(), Some(ConfinePhase::Cooling));
+    assert_eq!(bot.markers(), 1);
+    assert!(engine.has_active_delegated_turn());
+    let me = bot.node.me_mcp();
+    assert!(forbidden(
+        engine.ask(&me, ask(&to_carol.title, "leak")).await
+    ));
+    world
+        .clock
+        .advance_ms(u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000);
+    engine
+        .ask(&me, ask(&to_carol.title, "unrelated"))
+        .await
+        .unwrap();
+    assert_eq!(bot.markers(), 0);
+}
+
+#[tokio::test]
+async fn a_forged_hook_event_neither_proves_confinement_nor_ends_the_turn() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Forger").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let ticket = send(&bob, &share, "Hello?").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(bot.pull().await.len(), 1);
+    let pid = Pid(4_200);
+    bot.node.processes.insert(
+        ProcessInfo {
+            pid,
+            parent: None,
+            started_at_ms: 1_000,
+            name: "claude".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["claude".into()],
+        },
+        BTreeMap::new(),
+    );
+    let forged = Caller {
+        kind: ClientKind::Hook,
+        ..bot.node.me_mcp()
+    };
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "UserPromptSubmit",
+        "Stop",
+        "SessionEnd",
+    ] {
+        let params = HookEventParams {
+            harness: "claude".into(),
+            event: event.into(),
+            payload: json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } }),
+        };
+        let engine = &bot.node.engine;
+        for res in [
+            engine.hook_event_async(&forged, &params).await,
+            engine
+                .hook_event_from_peer(&forged, Some(pid), &params)
+                .await,
+        ] {
+            assert_eq!(res.unwrap()["decision"], "allow", "{event}");
+        }
+        assert_eq!(bot.guard(), GuardStatus::HostDelegated, "{event}");
+        assert_eq!(bot.phase(), Some(ConfinePhase::Answering), "{event}");
+    }
+
+    // Over IPC a hook connection is never bound to a bot in the first place.
+    bot.fake.bind_peer(Pid(77), bot.node.endpoint.clone());
+    let mut ipc = Ipc::connect(&bot.node.engine, ClientKind::Hook, false).await;
+    for event in ["PreToolUse", "SessionEnd"] {
+        ipc.call(
+            "hook.event",
+            json!({ "harness": "claude", "event": event, "payload": {} }),
+        )
+        .await;
+    }
+    assert_eq!(bot.guard(), GuardStatus::HostDelegated);
+    assert_eq!(bot.phase(), Some(ConfinePhase::Answering));
+    bot.reply(&ticket).await;
+}
+
+#[tokio::test]
+async fn group_notices_cool_down_in_the_short_window_from_the_latest_exchange() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Fyi").await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    form_room(&bot, &[&bob, &carol]).await;
+    let engine = &bot.node.engine;
+    let window_ms = u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000;
+    let until = || {
+        engine
+            .confined_turn(&bot.node.endpoint)
+            .unwrap()
+            .marker_expires_at
+            .0
+    };
+
+    // Nobody is waiting, and the turn still ends after the short window.
+    post_to_room(&bob, "one").await;
+    assert!(bot.queued(1).await);
+    assert!(!bot.pull().await.is_empty());
+    let start = world.clock.now().0;
+    assert_eq!(until(), start + window_ms);
+    world.clock.advance_ms(window_ms - 1);
+    assert_eq!(engine.expire_confined_turns().await, 0);
+    world.clock.advance_ms(1);
+    assert_eq!(engine.expire_confined_turns().await, 1);
+
+    // A second notice restarts the window, whoever else is waiting.
+    let dave = world.node("Dave").await;
+    let to_bot = direct_share(&bot, &dave).await;
+    post_to_room(&bob, "two").await;
+    assert!(bot.queued(1).await);
+    assert!(!bot.pull().await.is_empty());
+    let start = world.clock.now().0;
+    send(&dave, &to_bot, "Are you free?").await;
+    assert!(bot.queued(1).await);
+    world.clock.advance_ms(window_ms - 1_000);
+    post_to_room(&bob, "three").await;
+    assert!(bot.queued(2).await);
+    let got = bot.pull().await;
+    assert!(got.iter().any(|i| i.framed_text.contains("three")));
+    assert_eq!(until(), start + 2 * window_ms - 1_000);
+    world.clock.advance_ms(window_ms - 1);
+    assert!(
+        bot.pull().await.is_empty(),
+        "Dave waits for the whole window"
+    );
+    assert_eq!(bot.phase(), Some(ConfinePhase::Cooling));
+
+    // So does posting an optional answer to the group.
+    let fyi = got
+        .iter()
+        .find(|i| i.framed_text.contains("three"))
+        .unwrap();
+    engine
+        .reply(
+            &room_mcp(&bot.node),
+            ReplyParams {
+                ticket: fyi.ticket.clone(),
+                text: "noted".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(until(), world.clock.now().0 + window_ms);
+    world.clock.advance_ms(window_ms);
+    let got = bot.pull().await;
+    assert_eq!(got.len(), 1);
+    assert!(got[0].framed_text.contains("Are you free?"));
+}
+
+#[tokio::test]
+async fn polling_a_busy_bot_never_keeps_an_abandoned_turn_alive() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Stuck").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let ticket = send(&bob, &share, "Please look into this").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(bot.pull().await.len(), 1);
+    let engine = &bot.node.engine;
+    let deadline = || {
+        engine
+            .confined_turn(&bot.node.endpoint)
+            .unwrap()
+            .shadow_deadline
+    };
+    let before = deadline();
+    let grace_ms = u64::from(bot.node.cfg.limits.delegated_turn_grace_s) * 1_000;
+    for _ in 0..2 {
+        world.clock.advance_ms(grace_ms / 2);
+        let res = engine
+            .wait(
+                &room_mcp(&bot.node),
+                ConnId(9),
+                None,
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 1,
+                    include_notes: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&res.0, WaitResult::Busy { ticket: t } if *t == ticket),
+            "{:?}",
+            res.0
+        );
+        assert_eq!(deadline(), before);
+    }
+    // Nor does any other call revive it once the deadline has passed.
+    let _ = bot.pull().await;
+    assert_eq!(deadline(), before);
+    assert_eq!(engine.expire_confined_turns().await, 1);
+}
+
+#[tokio::test]
+async fn a_restart_right_after_the_reply_still_cools_down_quickly() {
+    let world = World::new();
+    let mut bot = Bot::grokbot(&world, "Crash").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let ticket = send(&bob, &share, "Hello?").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(bot.pull().await.len(), 1);
+    // The reply was recorded, but the daemon died before it saved the cooling turn.
+    bot.node
+        .store
+        .task_set(&ticket, TaskState::Completed, None, None)
+        .await
+        .unwrap();
+    bot.rebuild(&world).await;
+    let turn = bot.node.engine.confined_turn(&bot.node.endpoint).unwrap();
+    assert_eq!(turn.phase, ConfinePhase::Cooling);
+    let window_ms = u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000;
+    assert_eq!(turn.marker_expires_at.0, world.clock.now().0 + window_ms);
+}
+
+#[tokio::test]
+async fn workspace_only_reads_hold_messages_where_no_hook_can_enforce_them() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Reads").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Queued before the owner changes the setting, then one that arrives after.
+    send(&bob, &share, "first").await;
+    assert!(bot.queued(1).await);
+    let engine = &bot.node.engine;
+    engine
+        .set_account_read_scope(&Node::shell(), true)
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .inbox(&bot.node.me_mcp(), &InboxParams::default())
+            .items
+            .is_empty()
+    );
+    assert!(bot.pull().await.is_empty());
+    send(&bob, &share, "second").await;
+    assert!(eventually(2_000, || engine.pending_holds().len() == 2).await);
+    for (_, reason, _) in engine.pending_holds() {
+        assert_eq!(reason, HoldReason::LiveConfinementUnavailable);
+    }
+    assert!(bot.pull().await.is_empty());
+    assert_eq!(bot.phase(), None);
+
+    // A session with real hooks enforces the setting itself and still receives messages.
+    let hooked = Bot::start(
+        &world,
+        "Hooked",
+        RuntimeProfile::Grokbot,
+        "ep_claude-code_x_0123456789abcdef",
+    )
+    .await;
+    hooked
+        .node
+        .engine
+        .record_hook_heartbeat(&hooked.node.endpoint, "claude");
+    assert_eq!(hooked.guard(), GuardStatus::Enforced);
+    hooked
+        .node
+        .engine
+        .set_account_read_scope(&Node::shell(), true)
+        .await
+        .unwrap();
+    let carol = world.node("Carol").await;
+    let share = share_between(&hooked.node, &carol, Some(AnsweringMode::LiveReadOnly)).await;
+    send(&carol, &share, "hello").await;
+    assert!(hooked.queued(1).await);
+    assert_eq!(hooked.pull().await.len(), 1);
+}
+
+#[tokio::test]
+async fn unread_counts_only_what_the_inbox_would_hand_over() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Unread").await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let bob_share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let carol_share = direct_share(&bot, &carol).await;
+    let engine = &bot.node.engine;
+    let bound = |endpoint: &str, tty| Caller {
+        endpoint: Some(EndpointId(endpoint.into())),
+        ..cli(tty)
+    };
+    let first = send(&bob, &bob_share, "one").await;
+    assert!(bot.queued(1).await);
+    for caller in [bound(BOT_EP, false), bound(BOT_EP, true), cli(true)] {
+        assert_eq!(engine.unread_count(&caller), Some(1));
+    }
+    assert_eq!(engine.unread_count(&cli(false)), None);
+    // A terminal that names another bot sees only that bot.
+    assert_eq!(engine.unread_count(&bound("ep_grokbot_b", true)), Some(0));
+    engine.set_paused(true);
+    assert_eq!(engine.unread_count(&bound(BOT_EP, false)), Some(0));
+    engine.set_paused(false);
+
+    // The second peer's message waits behind the first one's turn.
+    assert_eq!(bot.pull().await.len(), 1);
+    send(&carol, &carol_share, "two").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(engine.unread_count(&bound(BOT_EP, false)), Some(0));
+    bot.reply(&first).await;
+    assert_eq!(engine.unread_count(&bound(BOT_EP, false)), Some(0));
+    world
+        .clock
+        .advance_ms(u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000);
+    assert_eq!(engine.unread_count(&bound(BOT_EP, false)), Some(1));
+    assert_eq!(bot.pull().await.len(), 1);
 }
 
 fn hold_id() -> HoldId {

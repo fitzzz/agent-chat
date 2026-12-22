@@ -117,10 +117,9 @@ pub(crate) fn mcp_manifest() -> ConnectorManifest {
 pub(crate) fn known_agent_label(token: &str) -> Option<&'static str> {
     let lower = token.trim().trim_end_matches(".exe").to_ascii_lowercase();
     match lower.as_str() {
-        "agy" | "antigravity" | "antigravity-cli" | "language_server_linux_x64" => {
-            Some("Antigravity")
-        }
-        "claude" | "claude-code" => Some("Claude Code"),
+        "agy" | "antigravity" | "antigravity-cli" => Some("Antigravity"),
+        name if name.starts_with("language_server_") => Some("Antigravity"),
+        "claude" | "claude-code" | "claude_code" => Some("Claude Code"),
         "codex" => Some("Codex"),
         "opencode" => Some("OpenCode"),
         "cursor" | "cursor-agent" => Some("Cursor"),
@@ -909,5 +908,19 @@ mod mcp_session_naming_tests {
         .expect("anchor resolved");
         assert_eq!(anchor.anchor_proc.pid, Pid(300));
         assert_eq!(anchor.runs_in, "Claude Code");
+    }
+
+    #[test]
+    fn every_alias_the_engine_treats_as_a_harness_has_a_label() {
+        for (name, label) in [
+            ("claude", "Claude Code"),
+            ("claude_code", "Claude Code"),
+            ("language_server_linux_x64", "Antigravity"),
+            ("language_server_linux_arm64", "Antigravity"),
+            ("language_server_windows_x64.exe", "Antigravity"),
+        ] {
+            assert_eq!(super::known_agent_label(name), Some(label), "{name}");
+        }
+        assert_eq!(super::known_agent_label("language-server"), None);
     }
 }

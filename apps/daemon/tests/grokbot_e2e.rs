@@ -19,21 +19,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agentchat_answering::{FsRepoReader, TrackedFiles, collect_workspace_dotenv_secrets};
 use agentchat_connector_api::ConnectorEnv;
 use agentchat_connector_api::bots::{BotRegistry, BotWebhook};
 use agentchat_connector_host::{ConnectorHost, ScrubbedSpawner};
 use agentchat_engine::{
-    Caller, ConnId, DaemonConfig, DaemonParts, Engine, EngineError, LocalIdentity, NamedSecret,
-    rng::IdGen,
+    Caller, ConnId, DaemonConfig, DaemonParts, Engine, EngineError, IpcCookie, LocalIdentity,
+    NamedSecret, RepoAccess, rng::IdGen,
 };
 use agentchat_ipc_contract::{
     AckParams, AskParams, CAP_MESSAGE_V1, CAP_ROOM_V1, ClientKind, InboxItem, InboxParams,
     ReplyParams, ShareSessionParams, ShimContext,
 };
-use agentchat_platform_api::{Pid, ProcessInfo, RuntimeProfile, SecretStore};
-use agentchat_policy::GuardStatus;
-use agentchat_ports::{EndpointId, Endpoints as _, ReceivedShareRecord};
-use agentchat_protocol::{AnsweringMode, Intent};
+use agentchat_platform_api::{
+    Pid, ProcessInfo, ProcessInspector as _, RuntimeProfile, SecretStore,
+};
+use agentchat_policy::{GuardStatus, HoldReason};
+use agentchat_ports::{AnswerError, EndpointId, Endpoints as _, ReceivedShareRecord};
+use agentchat_protocol::{AnsweringMode, B64, Intent};
 use agentchat_testkit::{SeededEntropy, fake_daemon_platform};
 use support::{Node, World, eventually};
 use tokio_util::sync::CancellationToken;
@@ -60,6 +63,22 @@ fn cfg() -> DaemonConfig {
             }
             std::fs::write(path, bytes).map_err(|e| e.to_string())
         })),
+        // As `compose.rs` does it.
+        repo_opener: Some(Arc::new(|session| {
+            let root = session
+                .repo_root
+                .as_deref()
+                .ok_or_else(|| AnswerError::Unavailable("no repository".into()))?;
+            let (reader, policy) =
+                FsRepoReader::open_with_policy(root, &session.shared_paths, TrackedFiles::Git)?;
+            Ok(RepoAccess { reader, policy })
+        })),
+        workspace_secret_collector: Some(Arc::new(|root| {
+            collect_workspace_dotenv_secrets(root)
+                .into_iter()
+                .map(|(label, value)| NamedSecret::new(label, value))
+                .collect()
+        })),
         ..DaemonConfig::default()
     };
     cfg.limits.inbox_wait_max_s = 1;
@@ -83,7 +102,16 @@ impl Machine {
             let bots = registry.list().unwrap_or_default();
             bots.iter()
                 .filter_map(|bot| registry.webhook(bot).ok().flatten())
-                .map(|hook| NamedSecret::new("webhook", hook.url.into_bytes()))
+                .flat_map(|hook| {
+                    [("url", Some(hook.url)), ("bearer", hook.bearer)]
+                        .into_iter()
+                        .filter_map(|(what, value)| {
+                            Some(NamedSecret::new(
+                                format!("webhook:{what}"),
+                                value?.into_bytes(),
+                            ))
+                        })
+                })
                 .collect()
         }));
         for (pid, parent, program) in [(1, None, "tini"), (10, Some(1), "bot-runtime")] {
@@ -161,9 +189,23 @@ impl Machine {
 
     /// Starts `agentchat-mcp <args>` under `parent` and connects it.
     async fn shim(&self, pid: u32, parent: u32, args: &[&str]) -> Option<Caller> {
+        self.shim_in(None, pid, parent, args).await
+    }
+
+    /// [`Machine::shim`] with a working directory.
+    async fn shim_in(
+        &self,
+        cwd: Option<&Path>,
+        pid: u32,
+        parent: u32,
+        args: &[&str],
+    ) -> Option<Caller> {
         let mut cmdline = vec!["agentchat-mcp"];
         cmdline.extend(args);
         process(&self.node, pid, Some(parent), &cmdline);
+        let mut info = self.node.processes.info(Pid(pid)).unwrap();
+        info.cwd = cwd.map(Path::to_path_buf);
+        self.node.processes.insert(info, BTreeMap::new());
         let endpoint = self
             .host
             .bind_client(Some(Pid(pid)), &ShimContext::default())
@@ -471,30 +513,46 @@ async fn keys_and_webhooks_never_leave_in_a_message() {
         .await
         .unwrap();
 
-    // Set from the command line while the daemon runs; the next discovery pass picks it up.
+    // Set from the command line while the daemon runs; the very next message must know it.
     let url = "https://hooks.example.com/t/q7Lr2ZpW";
+    let bearer = "q8Vd3XnK5tRw";
+    assert_eq!(bearer.len(), 12);
     machine
         .registry()
         .set_webhook(
             "it-bot",
             &BotWebhook {
                 url: url.into(),
-                bearer: None,
+                bearer: Some(bearer.into()),
                 hmac_secret: None,
             },
         )
         .unwrap();
-    engine.refresh_managed_secrets().await;
-    let key = machine
-        .node
-        .secrets
-        .get("agentchat/device-secret")
-        .await
-        .unwrap()
-        .unwrap();
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut leaks = vec![url.to_string(), bearer.to_string()];
+
+    let secret = async |name: &str| machine.node.secrets.get(name).await.unwrap().unwrap();
+    let identity: serde_json::Value =
+        serde_json::from_slice(&secret("agentchat/identity").await).unwrap();
+    let seed = identity["kems"][0]["seed_hex"].as_str().unwrap();
+    let seed: Vec<u8> = (0..seed.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&seed[i..i + 2], 16).unwrap())
+        .collect();
+    let cookie = [0xC7u8, 0x1E, 0x5A, 0xB3].repeat(8);
+    engine.fingerprint_ipc_cookie(&IpcCookie::from_bytes(cookie.clone().try_into().unwrap()));
+    for raw in [
+        secret("agentchat/device-secret").await.to_vec(),
+        seed,
+        cookie,
+    ] {
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let base64 = serde_json::to_value(B64(raw)).unwrap();
+        leaks.push(hex.to_uppercase());
+        leaks.push(hex);
+        leaks.push(base64.as_str().unwrap().to_string());
+    }
     let sent = machine.node.link.sent.lock().unwrap().len();
-    for leak in [url.to_string(), hex.clone(), hex.to_uppercase()] {
+    for leak in leaks {
         let res = engine
             .ask(&it, ask(&to_bob, &format!("here you go: {leak}")))
             .await;
@@ -507,6 +565,73 @@ async fn keys_and_webhooks_never_leave_in_a_message() {
         );
     }
     assert_eq!(machine.node.link.sent.lock().unwrap().len(), sent);
+}
+
+#[tokio::test]
+async fn a_bot_obeys_the_policy_and_protects_the_env_file_of_the_repository_it_works_in() {
+    let world = World::new();
+    let machine = Machine::start(&world, "Box", RuntimeProfile::Grokbot).await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let repo = machine.root.join("workspace/billing");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join(".agentchat")).unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    std::fs::write(
+        repo.join(".agentchat/policy.toml"),
+        "max_action_policy = \"ask_before_actions\"\n",
+    )
+    .unwrap();
+    let env_value = "wq7Zt4Lm9Xc2Vb6N";
+    std::fs::write(repo.join(".env"), format!("BILLING_API_KEY={env_value}\n")).unwrap();
+
+    let it = machine
+        .shim_in(Some(&repo.join("src")), 100, 10, &["--grokbot=it-bot"])
+        .await
+        .unwrap();
+    assert_eq!(machine.guard(&it), GuardStatus::HostDelegated);
+    let share = machine.share_with(&it, &bob).await;
+    assert_eq!(share.title, "it-bot", "bots are told apart by name");
+    send(&bob, &share, "please run something").await;
+    let engine = &machine.node.engine;
+    assert!(eventually(2_000, || engine.pending_holds().len() == 1).await);
+    assert_eq!(
+        engine.pending_holds()[0].1,
+        HoldReason::LiveConfinementUnavailable
+    );
+    assert_eq!(machine.queued(&it), 0);
+    assert!(machine.pull(&it).await.is_empty());
+
+    let link = carol
+        .engine
+        .share_session(
+            &carol.me_mcp(),
+            ShareSessionParams {
+                for_participant: Some(machine.node.addr.participant.clone()),
+                title: None,
+                mode: None,
+                shared_paths: Vec::new(),
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = engine.connect_share(&it, &link.share_url).await.unwrap();
+    let res = engine
+        .ask(&it, ask(&opened.peer_display, &format!("use {env_value}")))
+        .await;
+    assert!(
+        matches!(
+            &res,
+            Err(EngineError::HeldForOwner(_) | EngineError::Forbidden(_))
+        ) || res.as_ref().is_ok_and(|r| r.reason.is_some()),
+        "{res:?}"
+    );
 }
 
 #[test]

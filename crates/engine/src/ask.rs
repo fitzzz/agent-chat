@@ -717,13 +717,22 @@ impl Engine {
 
     /// Rejects non-TTY CLI calls (`!caller.is_local_human()`) when the bound endpoint is
     /// confined/tainted OR when unbound while ANY confined turn or active tainted lease exists
-    /// on the daemon (`T-02`).
+    /// on the daemon (`T-02`). While a host-delegated turn runs, rejects every CLI call: that
+    /// agent's shell is not confined, and it can open a terminal of its own.
     pub(crate) fn check_non_tty_cli_confinement(
         &self,
         caller: &Caller,
         action: &str,
     ) -> Result<(), EngineError> {
-        if caller.kind != ClientKind::Cli || caller.is_local_human() {
+        if caller.kind != ClientKind::Cli {
+            return Ok(());
+        }
+        if self.has_active_delegated_turn() {
+            return Err(EngineError::Forbidden(format!(
+                "`{action}` from the command line is blocked while an agent is handling a connected message; try again when it finishes"
+            )));
+        }
+        if caller.is_local_human() {
             return Ok(());
         }
         let now = self.now();
@@ -1497,15 +1506,27 @@ impl Engine {
                 ..
             } => {
                 let mut lease_removed = false;
+                let mut cooling = None;
                 if let Some(ep) = &ticket.endpoint {
+                    let after_lease = self.delegated_cooling_after_lease(ep, &ticket).await;
                     let mut st = self.state();
                     if st.leases.get(ep).is_some_and(|l| l.ticket == ticket.task) {
                         st.leases.remove(ep);
                         lease_removed = true;
+                        // In the same step, so the lock never lapses between the two.
+                        if let Some(turn) = after_lease
+                            && !st.turns.contains_key(ep)
+                        {
+                            st.turns.insert(ep.clone(), turn.clone());
+                            cooling = Some(turn);
+                        }
                     }
                 }
                 if lease_removed {
                     self.persist_leases().await;
+                }
+                if let Some(turn) = cooling {
+                    self.save_confined_turn(&turn).await;
                 }
                 let _ = self
                     .inner
@@ -1628,9 +1649,10 @@ impl Engine {
                 self.guard_status(ep)
             });
         let guard_admits_live = guard.admits_live();
+        let read_scope = self.account_read_scope();
         // Never release an explicitly clamped request where nothing could enforce the clamp.
         let live_admitted = |cap: Option<agentchat_policy::confine::ConfineCapability>| {
-            guard_admits_live && !cap.is_some_and(|c| delegated_cannot_clamp(guard, c))
+            guard_admits_live && !cap.is_some_and(|c| delegated_cannot_clamp(guard, c, read_scope))
         };
         let me = self.me();
         let matched_entries: Vec<InboxEntry> = {
@@ -1882,9 +1904,10 @@ impl Engine {
                     (cap, _) => cap,
                 }
                 // The owner approved this exact request, so an unenforceable clamp does not hold
-                // it again (that would loop): it runs under the owner's one-turn lease, exactly
-                // like an approval on a session without hooks.
-                .filter(|c| !delegated_cannot_clamp(guard, *c))
+                // it again (that would loop): it runs under the owner's one-turn lease. On a
+                // managed bot that lease keeps the widening lock (`has_active_delegated_turn`),
+                // and the reply starts the same cooling window as any delegated turn.
+                .filter(|c| !delegated_cannot_clamp(guard, *c, self.account_read_scope()))
             } else {
                 None
             };
@@ -2012,7 +2035,7 @@ impl Engine {
             }
             return RevalidateOutcome::Keep(Some(effective_cap));
         }
-        if delegated_cannot_clamp(guard, effective_cap) {
+        if delegated_cannot_clamp(guard, effective_cap, self.account_read_scope()) {
             if entry.reply_optional || ticket.room.reply_optional {
                 return RevalidateOutcome::ConvertToHumanOnly;
             }

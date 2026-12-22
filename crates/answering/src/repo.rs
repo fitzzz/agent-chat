@@ -33,6 +33,10 @@ pub const HARD_DENIED_GLOBS: &[&str] = &[
     "**/.git/**",
     "**/agent-chat/secrets/**",
     "**/agent-chat/state/**",
+    "**/agent-chat/data/**",
+    "**/agent-chat/config/**",
+    "**/agent-chat/run/**",
+    "**/agent-chat/cache/**",
     "**/agent-chat/grokbot/**",
     "**/agent-chat/profiles/**",
 ];
@@ -933,6 +937,40 @@ pub(crate) mod tests {
             .unwrap();
         assert!(ok.content.contains("event_id"));
         assert!(!ok.content.contains("Webhook payload"));
+    }
+
+    #[tokio::test]
+    async fn agent_chat_private_directories_are_never_shared() {
+        let repo = TempRepo::new("private-dirs");
+        let private: Vec<String> = [
+            "data/agentchat.db",
+            "data/agentchat.db-wal",
+            "config/host-profile.json",
+            "run/confine/t.json",
+            "cache/x",
+        ]
+        .map(|p| format!("agent-chat/{p}"))
+        .to_vec();
+        for path in &private {
+            repo.write(path, "private\n");
+            let absolute = format!("/workspace/{path}");
+            assert!(is_self_protected_path(&absolute), "{absolute}");
+            assert!(is_external_read_protected_path(&absolute), "{absolute}");
+        }
+        repo.write("data/public.txt", "public\n");
+        let mut tracked = private.clone();
+        tracked.push("data/public.txt".into());
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &[".".to_string()],
+            &[],
+            TrackedFiles::Listed(tracked),
+        )
+        .unwrap();
+        assert_eq!(reader.list().await.unwrap(), ["data/public.txt"]);
+        for path in &private {
+            assert!(reader.read(path, None, None).await.is_err(), "{path}");
+        }
     }
 
     #[tokio::test]

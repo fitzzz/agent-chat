@@ -577,6 +577,10 @@ impl IpcServer {
             },
             ClientKind::Shell | ClientKind::View | ClientKind::Popup => None,
         };
+        // Bots have no hooks, so a hook that claims to be one is forged.
+        let endpoint = endpoint.filter(|ep| {
+            hello.client != ClientKind::Hook || !crate::live::is_managed_bot_endpoint(ep)
+        });
         let client_build = match hello.client_build {
             Some(b) => Some(
                 sanitize_client_build(b)

@@ -23,20 +23,17 @@ pub fn runtime_dir(brand: &Brand, xdg_runtime_dir: Option<&str>, uid: Option<u32
     }
 }
 
-/// Appends `suffix` to the runtime directory of a relocated or profiled instance, falling back to
-/// `/tmp` when the socket path would not fit `sun_path`. `None` keeps `base` untouched.
+/// Appends `suffix` (if any) to the runtime directory of a relocated or profiled instance, falling
+/// back to `/tmp` when the socket path would not fit `sun_path`.
 fn instance_runtime_dir(
     brand: &Brand,
     base: PathBuf,
     suffix: Option<&str>,
     uid: Option<u32>,
 ) -> PathBuf {
-    let Some(suffix) = suffix else {
-        return base;
-    };
     let with_suffix = |dir: PathBuf| {
         let mut name = dir.into_os_string();
-        name.push(suffix);
+        name.push(suffix.unwrap_or_default());
         PathBuf::from(name)
     };
     let dir = with_suffix(base);
@@ -111,10 +108,15 @@ mod tests {
         );
         let slug = "a".repeat(32);
         let long = PathBuf::from(format!("/run/{}/agent-chat", "x".repeat(80)));
+        assert_eq!(
+            instance_runtime_dir(brand, long.clone(), None, Some(1000)),
+            PathBuf::from("/tmp/agent-chat-1000"),
+            "the default instance must fit too"
+        );
         let dir = instance_runtime_dir(
             brand,
             long,
-            Some(&format!("-p-{slug}-0123abcd")),
+            Some(&format!("-p-{slug}.h-0123abcd")),
             Some(u32::MAX),
         );
         assert!(dir.starts_with("/tmp"));

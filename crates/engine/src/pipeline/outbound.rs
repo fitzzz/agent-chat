@@ -134,6 +134,10 @@ impl Engine {
             BodyKind::Control(Control::ShareRedeem { share, .. }) => Some(share.clone()),
             _ => None,
         };
+        if !is_control {
+            // A webhook written a moment ago must already be recognized.
+            self.refresh_managed_secrets().await;
+        }
         let scanner = self.current_scanner();
         let verdict = evaluate_outbound(
             body,

@@ -1271,6 +1271,9 @@ impl Engine {
                 self.revoke_share(caller, &session).await.map(|()| ok)
             }
             ViewIntent::SetPaused { paused } => {
+                if !paused && self.state().paused {
+                    self.refuse_widening_during_delegated_turn()?;
+                }
                 self.set_paused(paused);
                 Ok(ok)
             }
@@ -1322,6 +1325,7 @@ impl Engine {
                         "connecting from a view needs a local human".to_string(),
                     ));
                 }
+                self.refuse_widening_during_delegated_turn()?;
                 let result = self.connect_share(caller, &url).await?;
                 serde_json::to_value(result).map_err(|e| EngineError::Internal(e.to_string()))
             }
@@ -1378,6 +1382,10 @@ impl Engine {
     /// `setup.set_server`: validates strictly, clears prior-origin credentials when switching
     /// servers, reconfigures `Directory` live, and persists to `SecretStore`.
     pub async fn set_server(&self, caller: &Caller, url: &str) -> Result<(), EngineError> {
+        // Before anything is decided: a sign-in that finishes while this waits must be seen, or a
+        // first-time setup without a terminal would wipe the enrollment it was never allowed to
+        // change.
+        let _auth = self.inner.auth_lock.lock().await;
         self.authorize_setup(caller)?;
         let (normalized, is_loopback_http) = validate_server_url(url)?;
         let prev_origin = self
@@ -1396,7 +1404,7 @@ impl Engine {
             || (self.is_enrolled() && enrolled_origin.is_some() && enrolled_origin != new_origin)
             || (self.is_enrolled() && prev_origin.is_none());
 
-        // Cancel any in-flight login poll and serialize against poll_login commits.
+        // Cancel any in-flight login poll.
         {
             let mut st = self.state();
             if let Some(tok) = st.login_poll_cancel.take() {
@@ -1407,7 +1415,6 @@ impl Engine {
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
         self.clear_sync_caches();
-        let _auth = self.inner.auth_lock.lock().await;
 
         let has_saved_bearer = self
             .inner
@@ -1902,5 +1909,102 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(with_mode.mode, AnsweringMode::SharedContextOnly);
+    }
+
+    /// A first-time managed container: no terminal needed until someone has signed in.
+    async fn fresh_container(tag: &str) -> Engine {
+        use std::sync::Arc;
+        let clock: Arc<dyn agentchat_ports::Clock> =
+            Arc::new(agentchat_testkit::FakeClock::new(10_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> =
+            Arc::new(agentchat_testkit::SeededEntropy::new(78));
+        let ids = crate::rng::IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-settings-unit-{tag}-{}",
+            std::process::id()
+        ));
+        let mut platform = agentchat_testkit::fake_daemon_platform(root);
+        platform.caps.runtime_profile = agentchat_platform_api::RuntimeProfile::Grokbot;
+        let identity = crate::identity::LocalIdentity::load_or_create(
+            platform.secrets.as_ref(),
+            &ids,
+            "Grokbot",
+        )
+        .await
+        .unwrap();
+        let link = agentchat_testkit::SimNet::new()
+            .attach(identity.me(), agentchat_ports::LinkKind::Relay);
+        Engine::new(
+            crate::DaemonParts {
+                store: Arc::new(agentchat_testkit::InMemoryStore::new()),
+                link: Arc::new(link),
+                directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(Vec::new())),
+                answerers: Vec::new(),
+                platform,
+                clock,
+                entropy,
+            },
+            crate::DaemonConfig::default(),
+            identity,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_first_locks_out_unattended_setup() {
+        let engine = fresh_container("race").await;
+        let cli = Caller {
+            kind: ClientKind::Cli,
+            tty: false,
+            endpoint: None,
+            capabilities: std::collections::BTreeSet::new(),
+        };
+        engine.set_server(&cli, "https://chat.test").await.unwrap();
+
+        // `poll_login` holds the lock while it saves the approved sign-in.
+        let commit = engine.inner.auth_lock.lock().await;
+        let waiting = tokio::spawn({
+            let (engine, cli) = (engine.clone(), cli.clone());
+            async move { engine.set_server(&cli, "https://elsewhere.test").await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let generation = engine.state().login_generation;
+        let secrets = engine.inner.platform.secrets.as_ref();
+        secrets
+            .put("agentchat/bearer-token", b"token-0123456789")
+            .await
+            .unwrap();
+        let me = engine.me();
+        engine
+            .inner
+            .identity
+            .apply_enrollment_for_server(
+                secrets,
+                me.participant,
+                me.device,
+                "Grokbot",
+                Some("https://chat.test"),
+            )
+            .await
+            .unwrap();
+        drop(commit);
+
+        let res = waiting.await.unwrap();
+        assert!(matches!(res, Err(EngineError::Forbidden(_))), "{res:?}");
+        assert!(engine.is_enrolled());
+        assert!(
+            secrets
+                .get("agentchat/bearer-token")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(engine.state().login_generation, generation);
+        assert_eq!(
+            engine.state().server_url.as_deref(),
+            Some("https://chat.test")
+        );
     }
 }

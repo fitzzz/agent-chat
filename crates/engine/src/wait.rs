@@ -337,7 +337,7 @@ impl Engine {
         }
 
         // Branch B: endpoint-wide live listener.
-        self.settle_delegated_endpoint(&ep).await;
+        self.maybe_release_expired_delegated_cooling(&ep).await;
         // In-place upgrade: a listening session pairs accepted links back (bidirectional).
         self.upgrade_unpaired_shares(&ep, None).await;
         if let Some(turn) = self.confined_turn(&ep)
@@ -369,6 +369,9 @@ impl Engine {
                 None,
             ));
         }
+        // Only now: a poll that is told `Busy` shows nothing about the turn it asks about, and
+        // must not keep an abandoned one alive.
+        self.settle_delegated_endpoint(&ep).await;
 
         let has_ready_now = self.has_eligible_inbox(&ep, params.kind, params.include_notes);
         if !has_ready_now && !self.has_active_interest(&ep).await {

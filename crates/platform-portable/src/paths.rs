@@ -110,6 +110,11 @@ impl PortablePaths {
             .transpose()
             .map_err(|why| PlatformError::PermissionDenied(why.to_string()))?;
         if let Some(slug) = profile {
+            if VOLATILE_SEGMENTS.contains(&slug) {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "the Agent Chat profile is named like a directory that gets cleaned up: {slug}"
+                )));
+            }
             for dir in [
                 &mut paths.config,
                 &mut paths.data,
@@ -120,11 +125,12 @@ impl PortablePaths {
                 *dir = dir.join("profiles").join(slug);
             }
         }
+        // Profile names never contain `.`, so no profile can spell a relocated instance's suffix.
         paths.instance_suffix = match (profile, digest) {
             (None, None) => None,
             (Some(slug), None) => Some(format!("-p-{slug}")),
-            (None, Some(digest)) => Some(format!("-{digest}")),
-            (Some(slug), Some(digest)) => Some(format!("-p-{slug}-{digest}")),
+            (None, Some(digest)) => Some(format!(".h-{digest}")),
+            (Some(slug), Some(digest)) => Some(format!("-p-{slug}.h-{digest}")),
         };
         Ok(paths)
     }
@@ -218,25 +224,56 @@ impl PortablePaths {
     }
 }
 
-/// Reads the single `"runtime_profile"` member of the small flat JSON object the installer
-/// writes. Anything ambiguous (missing, repeated, or unknown value) is `None`.
+/// Reads the `"runtime_profile"` member of the small flat JSON object the installer writes.
+/// Anything else (nesting, a repeated key, trailing text, an unknown value) is `None`.
 fn parse_host_profile_pin(raw: &str) -> Option<RuntimeProfile> {
-    let body = raw.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut values = body.split("\"runtime_profile\"").skip(1);
-    let value = values.next()?;
-    if values.next().is_some() {
+    let mut members: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut rest = raw.trim().strip_prefix('{')?.trim_start();
+    if !rest.starts_with('}') {
+        loop {
+            let (key, after) = plain_json_string(rest)?;
+            let (value, after) = json_scalar(after.trim_start().strip_prefix(':')?.trim_start())?;
+            if members.iter().any(|(seen, _)| *seen == key) {
+                return None;
+            }
+            members.push((key, value));
+            rest = after.trim_start();
+            match rest.strip_prefix(',') {
+                Some(next) => rest = next.trim_start(),
+                None => break,
+            }
+        }
+    }
+    if rest != "}" {
         return None;
     }
-    let value = value
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('"')?;
-    match value.split('"').next()? {
+    let (_, value) = members.iter().find(|(key, _)| *key == "runtime_profile")?;
+    match (*value)? {
         "grokbot" => Some(RuntimeProfile::Grokbot),
         "standard" => Some(RuntimeProfile::Standard),
         _ => None,
     }
+}
+
+/// A JSON string without escapes, and the text after it.
+fn plain_json_string(raw: &str) -> Option<(&str, &str)> {
+    let (text, rest) = raw.strip_prefix('"')?.split_once('"')?;
+    (!text.contains(|c: char| c == '\\' || c.is_control())).then_some((text, rest))
+}
+
+/// A JSON string (returned), or an integer, boolean, or `null` (skipped), and the text after it.
+fn json_scalar(raw: &str) -> Option<(Option<&str>, &str)> {
+    if raw.starts_with('"') {
+        return plain_json_string(raw).map(|(text, rest)| (Some(text), rest));
+    }
+    let end = raw
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(raw.len());
+    let (word, rest) = raw.split_at(end);
+    let integer = !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_digit())
+        && (word == "0" || !word.starts_with('0'));
+    (integer || matches!(word, "true" | "false" | "null")).then_some((None, rest))
 }
 
 impl AppPaths for PortablePaths {
@@ -287,6 +324,11 @@ pub fn discover_endpoint(paths: &dyn AppPaths, explicit: Option<&str>) -> String
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const WORKSPACE: &str = "C:/workspace";
+    #[cfg(not(windows))]
+    const WORKSPACE: &str = "/workspace";
+
     #[test]
     fn endpoint_discovery_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -311,29 +353,28 @@ mod tests {
     #[test]
     fn home_override_relocates_everything_under_the_product_directory() {
         let brand = &Brand::CURRENT;
-        for raw in [
-            "/workspace",
-            "/workspace/agent-chat",
-            "/workspace/agent-chat/",
-        ] {
-            let p = PortablePaths::with_overrides(brand, Some(raw), None).unwrap();
-            assert_eq!(p.state_dir(), PathBuf::from("/workspace/agent-chat/state"));
+        let root = Path::new(WORKSPACE).join("agent-chat");
+        for raw in ["", "/agent-chat", "/agent-chat/"].map(|end| format!("{WORKSPACE}{end}")) {
+            let p = PortablePaths::with_overrides(brand, Some(&raw), None).unwrap();
+            assert_eq!(p.state_dir(), root.join("state"));
             assert_eq!(
                 p.host_profile_path(),
-                PathBuf::from("/workspace/agent-chat/config/host-profile.json")
+                root.join("config").join("host-profile.json")
             );
-            assert_eq!(p.instance_suffix().unwrap().len(), 9, "{raw}");
+            let suffix = p.instance_suffix().unwrap();
+            assert!(suffix.starts_with(".h-") && suffix.len() == 11, "{suffix}");
         }
+        assert!(PortablePaths::with_overrides(brand, Some("relative/dir"), None).is_err());
         for bad in [
-            "relative/dir",
-            "/workspace/../etc",
-            "/workspace/dist/x",
-            "/workspace/Target",
-            "/home/box/.cache/agent-chat",
-            "/srv/.next",
+            "/../etc",
+            "/dist/x",
+            "/Target",
+            "/.cache/agent-chat",
+            "/.next",
         ] {
             assert!(
-                PortablePaths::with_overrides(brand, Some(bad), None).is_err(),
+                PortablePaths::with_overrides(brand, Some(&format!("{WORKSPACE}{bad}")), None)
+                    .is_err(),
                 "{bad}"
             );
         }
@@ -349,14 +390,28 @@ mod tests {
         assert_eq!(p.state_dir(), base.state_dir().join("profiles/it_bot-1"));
         assert_eq!(p.config_dir(), base.config_dir().join("profiles/it_bot-1"));
         assert_eq!(p.host_profile_path(), base.host_profile_path());
-        for bad in ["", "-x", "Upper", "a/b", "..", &"a".repeat(33)] {
+        let long = "a".repeat(33);
+        for bad in [
+            "", "-x", "Upper", "a/b", "..", "a.h-b", "build", "target", "dist", "out", "coverage",
+            &long,
+        ] {
             assert!(
                 PortablePaths::with_overrides(brand, None, Some(bad)).is_err(),
                 "{bad}"
             );
         }
-        let both = PortablePaths::with_overrides(brand, Some("/workspace"), Some("a")).unwrap();
-        assert!(both.instance_suffix().unwrap().starts_with("-p-a-"));
+        let suffix = |home: Option<&str>, profile: &str| {
+            PortablePaths::with_overrides(brand, home, Some(profile))
+                .unwrap()
+                .instance_suffix()
+                .unwrap()
+                .to_string()
+        };
+        let both = suffix(Some(WORKSPACE), "a");
+        let digest = both.strip_prefix("-p-a.h-").unwrap();
+        for look_alike in [format!("a-{digest}"), format!("a-h-{digest}")] {
+            assert_ne!(suffix(None, &look_alike), both);
+        }
     }
 
     #[test]
@@ -381,6 +436,15 @@ mod tests {
                 None,
             ),
             ("{\"note\":\"grokbot\"}", None),
+            ("{\"nested\":{\"runtime_profile\":\"grokbot\"}}", None),
+            ("{\"x\":1,\"runtime_profile\":{\"y\":\"grokbot\"}}", None),
+            ("{\"runtime_profile\":\"grokbot\" junk}", None),
+            ("{\"runtime_profile\":\"grokbot\"} junk", None),
+            ("{\"runtime_profile\":\"grokbot\"}}", None),
+            ("{\"runtime_profile\":\"grokbot\",}", None),
+            ("{\"x\" \"runtime_profile\":\"grokbot\"}", None),
+            ("{\"x\":\"\\\",\"runtime_profile\":\"grokbot\"}", None),
+            ("{}", None),
             ("grokbot", None),
             ("", None),
         ] {

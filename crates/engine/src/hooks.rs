@@ -176,6 +176,13 @@ impl Engine {
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
         let event = params.event.to_ascii_lowercase();
+        if caller
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| self.has_no_real_hooks(ep))
+        {
+            return Ok(json!({ "decision": "allow" }));
+        }
         if matches!(event.as_str(), "sessionend" | "session_end") {
             if let Some(endpoint) = caller.endpoint.as_ref() {
                 if crate::live::is_host_managed_endpoint(endpoint) {

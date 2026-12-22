@@ -55,7 +55,7 @@ use tokio::sync::oneshot;
 
 use crate::engine::{
     Caller, ChangeOrigin, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    MAX_TRACKED_THREADS, PendingTerminalClose, State, Ticket, sanitize_label,
+    MAX_TRACKED_THREADS, PendingTerminalClose, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
 use crate::origin::{OriginEvidence, PeerRouteKey};
@@ -621,14 +621,26 @@ pub(crate) fn is_host_managed_endpoint(endpoint: &EndpointId) -> bool {
 }
 
 /// `true` for the endpoints of bots registered in a managed container.
-fn is_managed_bot_endpoint(endpoint: &EndpointId) -> bool {
+pub(crate) fn is_managed_bot_endpoint(endpoint: &EndpointId) -> bool {
     endpoint.0.starts_with("ep_grokbot_")
 }
 
-/// `true` when nothing on this endpoint could enforce the explicit read-only clamp `capability`,
-/// so the message must be held instead of released.
-pub(crate) fn delegated_cannot_clamp(guard: GuardStatus, capability: ConfineCapability) -> bool {
-    guard == GuardStatus::HostDelegated && capability == ConfineCapability::ReadOnly
+/// `true` when nothing on this endpoint could enforce the explicit read-only clamp `capability` or
+/// the owner's workspace-only `read_scope`, so the message must be held instead of released.
+pub(crate) fn delegated_cannot_clamp(
+    guard: GuardStatus,
+    capability: ConfineCapability,
+    read_scope: ReadScope,
+) -> bool {
+    guard == GuardStatus::HostDelegated
+        && (capability == ConfineCapability::ReadOnly || read_scope == ReadScope::WorkspaceOnly)
+}
+
+impl ConfinedTurn {
+    /// `true` once a host-delegated turn's `Cooling` window is over.
+    pub(crate) fn delegated_cooling_is_over(&self, now: Timestamp) -> bool {
+        self.host_delegated && self.phase == ConfinePhase::Cooling && self.marker_expires_at <= now
+    }
 }
 
 /// Persists an explicit live harness process anchor `(pid, started_at_ms)` for `endpoint`
@@ -2137,7 +2149,8 @@ impl Engine {
     /// Renews a host-delegated `Answering` turn on Agent Chat tool activity, the only liveness
     /// signal such a host gives.
     pub(crate) async fn refresh_delegated_turn_deadline(&self, endpoint: &EndpointId) {
-        let deadline = self.now().saturating_add_secs(self.delegated_grace_s());
+        let now = self.now();
+        let deadline = now.saturating_add_secs(self.delegated_grace_s());
         let renewed = {
             let mut st = self.state();
             match st.turns.get_mut(endpoint) {
@@ -2145,6 +2158,7 @@ impl Engine {
                 Some(t)
                     if t.host_delegated
                         && t.phase == ConfinePhase::Answering
+                        && t.shadow_deadline > now
                         && deadline
                             > t.shadow_deadline
                                 .saturating_add_secs(DELEGATED_RENEW_STEP_S) =>
@@ -2162,28 +2176,6 @@ impl Engine {
         }
     }
 
-    /// `true` once a host-delegated turn's `Cooling` window is over. A turn that never had a
-    /// question to answer (`started_in_cooling`) also ends early when another peer is waiting,
-    /// but never sooner than the same anti-chain window after it began.
-    fn delegated_cooling_is_over(&self, st: &State, turn: &ConfinedTurn, now: Timestamp) -> bool {
-        if !turn.host_delegated || turn.phase != ConfinePhase::Cooling {
-            return false;
-        }
-        turn.marker_expires_at <= now
-            || (turn.started_in_cooling
-                && turn
-                    .started_at
-                    .saturating_add_secs(self.delegated_cooling_s())
-                    <= now
-                && st.inbox.iter().any(|e| {
-                    e.endpoint.as_ref() == Some(&turn.endpoint)
-                        && e.live_capability.is_some()
-                        && e.lease.is_none()
-                        && !e.human_only
-                        && !e.reply_optional
-                }))
-    }
-
     /// Ends a host-delegated turn whose `Cooling` window is over, so the next peer's message is
     /// visible to the very `inbox` or `wait` call that asks for it.
     pub(crate) async fn maybe_release_expired_delegated_cooling(&self, endpoint: &EndpointId) {
@@ -2195,7 +2187,7 @@ impl Engine {
                 && st
                     .turns
                     .get(endpoint)
-                    .is_some_and(|t| self.delegated_cooling_is_over(&st, t, now))
+                    .is_some_and(|t| t.delegated_cooling_is_over(now))
         };
         if over {
             Box::pin(self.release_confined_turn(endpoint, ReleaseReason::TurnEnded)).await;
@@ -2368,6 +2360,12 @@ impl Engine {
                             turn.phase = ConfinePhase::Cooling;
                             turn.capability = base_cap;
                             turn.allow_once_digests.clear();
+                            if turn.host_delegated {
+                                // The reply went out before its cooling window was saved.
+                                turn.marker_expires_at = turn
+                                    .marker_expires_at
+                                    .min(now.saturating_add_secs(self.delegated_cooling_s()));
+                            }
                             pruned = true;
                         }
                         _ => {
@@ -2750,8 +2748,13 @@ impl Engine {
             ));
         }
         let now = self.now();
-        let (shadow_s, marker_s) = if host_delegated && !started_in_cooling {
-            (self.delegated_grace_s(), self.delegated_grace_s())
+        let (shadow_s, marker_s) = if host_delegated {
+            let window = if started_in_cooling {
+                self.delegated_cooling_s()
+            } else {
+                self.delegated_grace_s()
+            };
+            (window, window)
         } else {
             (u64::from(self.limits().wake_grace_s), self.marker_ttl_s())
         };
@@ -2915,6 +2918,76 @@ impl Engine {
             self.persist_confined_turns().await;
         }
         self.bump();
+    }
+
+    /// The `Cooling` turn that follows `ticket` when the owner's lease alone covered it on a
+    /// managed bot, so `reply(A); ask(C)` stays blocked there too. `None` everywhere else.
+    pub(crate) async fn delegated_cooling_after_lease(
+        &self,
+        endpoint: &EndpointId,
+        ticket: &Ticket,
+    ) -> Option<ConfinedTurn> {
+        if self.guard_status(endpoint) != GuardStatus::HostDelegated {
+            return None;
+        }
+        let session = match &ticket.session {
+            Some(sid) => self.session_record(sid).await.ok(),
+            None => None,
+        };
+        let is_room = ticket.room.room_session.is_some();
+        let now = self.now();
+        let until = now.saturating_add_secs(self.delegated_cooling_s());
+        Some(ConfinedTurn {
+            endpoint: endpoint.clone(),
+            ticket: ticket.task.clone(),
+            thread: ticket.thread.clone(),
+            peer: ticket.peer.clone(),
+            grant: ticket.grant.clone(),
+            session: ticket.session.clone(),
+            harness: HarnessKind::Claude,
+            phase: ConfinePhase::Cooling,
+            capability: self.turn_base_capability(session.as_ref(), is_room),
+            started_at: now,
+            shadow_deadline: until,
+            marker_expires_at: until,
+            allow_once_digests: Vec::new(),
+            stop_nudged: false,
+            origin_evidence: if is_room {
+                None
+            } else {
+                ticket.origin_evidence.clone()
+            },
+            peer_route_grant: Some(ticket.grant.clone()),
+            room_session: ticket.room.room_session.clone(),
+            room_host: ticket.room.room_host.clone(),
+            started_in_cooling: false,
+            host_delegated: true,
+            released_tickets: BTreeSet::from([ticket.task.clone()]),
+            user_input_hash: None,
+        })
+    }
+
+    /// Restarts a host-delegated turn's anti-chain window after its agent posted to the group.
+    pub(crate) async fn restart_delegated_cooling(&self, endpoint: &EndpointId) {
+        let until = self.now().saturating_add_secs(self.delegated_cooling_s());
+        let extended = {
+            let mut st = self.state();
+            st.turns
+                .get_mut(endpoint)
+                .filter(|t| t.host_delegated && t.marker_expires_at < until)
+                .map(|t| {
+                    t.marker_expires_at = until;
+                    t.clone()
+                })
+        };
+        if let Some(turn) = extended {
+            self.save_confined_turn(&turn).await;
+        }
+    }
+
+    pub(crate) async fn save_confined_turn(&self, turn: &ConfinedTurn) {
+        let _ = self.write_marker(turn).await;
+        self.persist_confined_turns().await;
     }
 
     /// Ends the confined turn for `endpoint`; an unanswered request escalates as `NoAnswer`.
@@ -3513,12 +3586,6 @@ impl Engine {
             let mut expired = Vec::new();
             let mut refreshed = Vec::new();
             let marker_ttl = self.marker_ttl_s();
-            let delegated_over: BTreeSet<EndpointId> = st
-                .turns
-                .iter()
-                .filter(|(_, t)| self.delegated_cooling_is_over(&st, t, now))
-                .map(|(ep, _)| ep.clone())
-                .collect();
             for t in st.turns.values_mut() {
                 let awaiting_action = pending_actions
                     .iter()
@@ -3532,9 +3599,7 @@ impl Engine {
                     } else {
                         expired.push((t.endpoint.clone(), t.ticket.clone()));
                     }
-                } else if t.phase == ConfinePhase::Cooling
-                    && (t.marker_expires_at <= now || delegated_over.contains(&t.endpoint))
-                {
+                } else if t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now {
                     if awaiting_action {
                         t.marker_expires_at = now.saturating_add_secs(marker_ttl);
                         refreshed.push(t.clone());
@@ -3573,8 +3638,7 @@ impl Engine {
                             && t.shadow_deadline <= now
                             && !awaiting_action)
                             || (t.phase == ConfinePhase::Cooling
-                                && (t.marker_expires_at <= now
-                                    || self.delegated_cooling_is_over(&st, t, now))
+                                && t.marker_expires_at <= now
                                 && !awaiting_action))
                 })
             };
@@ -3598,6 +3662,7 @@ impl Engine {
                 "only a local human can stop a live turn".to_string(),
             ));
         }
+        self.refuse_widening_during_delegated_turn()?;
         let endpoint = self
             .state()
             .turns
@@ -3614,6 +3679,15 @@ impl Engine {
     // Hook events
     // -----------------------------------------------------------------------------------------
 
+    /// `true` when a hook event for `endpoint` cannot come from a harness: managed bots have no
+    /// hooks. Such an event must not count as proof of confinement or end the turn.
+    pub(crate) fn has_no_real_hooks(&self, endpoint: &EndpointId) -> bool {
+        is_managed_bot_endpoint(endpoint)
+            || self
+                .confined_turn(endpoint)
+                .is_some_and(|t| t.host_delegated)
+    }
+
     /// AUTO-LIVE-001 hook handling layered before the legacy tainted-lease handler. Returns
     /// `None` when no confined turn governs this event.
     #[allow(
@@ -3629,6 +3703,9 @@ impl Engine {
         event: &str,
         payload: &Value,
     ) -> Option<Value> {
+        if self.has_no_real_hooks(endpoint) {
+            return Some(allow());
+        }
         self.record_hook_heartbeat_for_peer_inner(
             endpoint,
             harness,

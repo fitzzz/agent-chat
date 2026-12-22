@@ -69,8 +69,8 @@ fn structural_signals(facts: &EnvironmentFacts) -> usize {
     let desktop_artifacts = facts.browser_cdp_exists || facts.screenshots_exists;
     let box_user = facts.home_dir.as_deref() == Some(Path::new("/home/box"))
         || (facts.user.as_deref() == Some("box") && facts.home_box_exists);
-    let box_workspace =
-        facts.workspace_exists && (facts.shared_persistent_volume || desktop_artifacts);
+    // Desktop artifacts live inside `/workspace`; they count once, below.
+    let box_workspace = facts.workspace_exists && facts.shared_persistent_volume;
     [
         box_user,
         box_workspace,
@@ -280,6 +280,25 @@ mod tests {
             workspace_exists: true,
             shared_persistent_volume: true,
             ..EnvironmentFacts::default()
+        }));
+        // Screenshots or a browser folder in a mounted repository are one signal, not two.
+        let dev_container = EnvironmentFacts {
+            pid1_comm: Some("docker-init".into()),
+            home_dir: Some("/home/vscode".into()),
+            user: Some("vscode".into()),
+            workspace_exists: true,
+            screenshots_exists: true,
+            browser_cdp_exists: true,
+            ..EnvironmentFacts::default()
+        };
+        assert!(!is_grokbot(&dev_container));
+        assert!(is_grokbot(&EnvironmentFacts {
+            home_dir: Some("/home/box".into()),
+            ..dev_container.clone()
+        }));
+        assert!(is_grokbot(&EnvironmentFacts {
+            shared_persistent_volume: true,
+            ..dev_container
         }));
         // The full structure without a container init is not enough either.
         assert!(!is_grokbot(&EnvironmentFacts {

@@ -296,16 +296,41 @@ fn scrub_daemon_env(
     }
 }
 
-/// Largest stderr log kept across daemon starts; a bigger file is emptied before it is reused.
+/// Largest stderr log kept across daemon starts; a bigger file is replaced by an empty one.
 pub const MAX_DETACHED_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 /// util-linux (or BusyBox) `setsid`, used to start the daemon as leader of its own session.
 #[cfg(unix)]
 const SETSID_BIN: &str = "/usr/bin/setsid";
 
-/// Opens `path` for appending as an owner-only (`0600` on Unix) regular file, emptying it first
-/// when it has grown past [`MAX_DETACHED_LOG_BYTES`]. Refuses symlinks and special files.
+/// Opens `path` for appending as an owner-only (`0600` on Unix) regular file, replacing it with a
+/// new one when it has grown past [`MAX_DETACHED_LOG_BYTES`]. Refuses symlinks, special files, and
+/// files that also have another name. Runs before the instance lock, so it never truncates a file
+/// that someone else may be using.
 fn open_bounded_private_log(path: &Path) -> Result<std::fs::File, PlatformError> {
+    let file = open_private_log(path)?;
+    let len = file
+        .metadata()
+        .map_err(|e| PlatformError::Io(format!("stat log {}: {e}", path.display())))?
+        .len();
+    if len <= MAX_DETACHED_LOG_BYTES {
+        return Ok(file);
+    }
+    // Windows cannot replace a file that is still open.
+    drop(file);
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(PlatformError::Io(format!(
+                "rotate log {}: {e}",
+                path.display()
+            )));
+        }
+        _ => {}
+    }
+    open_private_log(path)
+}
+
+fn open_private_log(path: &Path) -> Result<std::fs::File, PlatformError> {
     create_private_file_if_missing(path)?;
     let file = std::fs::OpenOptions::new()
         .append(true)
@@ -313,17 +338,19 @@ fn open_bounded_private_log(path: &Path) -> Result<std::fs::File, PlatformError>
         .map_err(|e| PlatformError::Io(format!("open log {}: {e}", path.display())))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // Judge the opened file itself; the path may have changed since it was checked.
+        let meta = file
+            .metadata()
+            .map_err(|e| PlatformError::Io(format!("stat log {}: {e}", path.display())))?;
+        if !meta.file_type().is_file() || meta.nlink() > 1 {
+            return Err(PlatformError::PermissionDenied(format!(
+                "{} must be a regular file with a single name",
+                path.display()
+            )));
+        }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|e| PlatformError::Io(format!("chmod log {}: {e}", path.display())))?;
-    }
-    let len = file
-        .metadata()
-        .map_err(|e| PlatformError::Io(format!("stat log {}: {e}", path.display())))?
-        .len();
-    if len > MAX_DETACHED_LOG_BYTES {
-        file.set_len(0)
-            .map_err(|e| PlatformError::Io(format!("truncate log {}: {e}", path.display())))?;
     }
     Ok(file)
 }
@@ -596,7 +623,7 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(meta.len(), 11);
 
-        // Exactly at the limit is kept; one byte past it is emptied.
+        // Exactly at the limit is kept; one byte past it starts a new owner-only file.
         let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
         file.set_len(MAX_DETACHED_LOG_BYTES).unwrap();
         drop(open_bounded_private_log(&log).unwrap());
@@ -606,7 +633,14 @@ mod tests {
         );
         file.set_len(MAX_DETACHED_LOG_BYTES + 1).unwrap();
         drop(open_bounded_private_log(&log).unwrap());
-        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        let meta = std::fs::metadata(&log).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            MAX_DETACHED_LOG_BYTES + 1,
+            "a running daemon's log is replaced, never truncated"
+        );
 
         // A symlinked log is refused, its target stays untouched, and the program still starts.
         let victim = dir.path().join("victim");
@@ -616,6 +650,31 @@ mod tests {
         assert!(open_bounded_private_log(&link).is_err());
         assert!(spawn_detached_with_log(sh, &args, Some(&link)).is_ok());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_log_is_refused_and_its_other_name_stays_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TestDir::new("log-link");
+        let state = dir.path().join("state");
+        ensure_private_dir(&state).unwrap();
+        let victim = dir.path().join("victim");
+        let file = std::fs::File::create(&victim).unwrap();
+        file.set_len(MAX_DETACHED_LOG_BYTES + 1).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let log = state.join("daemon.log");
+        std::fs::hard_link(&victim, &log).unwrap();
+        assert!(matches!(
+            open_bounded_private_log(&log),
+            Err(PlatformError::PermissionDenied(_))
+        ));
+        let meta = std::fs::metadata(&victim).unwrap();
+        assert_eq!(meta.len(), MAX_DETACHED_LOG_BYTES + 1);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert!(log.exists());
     }
 
     /// A child holds copies of our open files from fork until exec. Forking next to the
