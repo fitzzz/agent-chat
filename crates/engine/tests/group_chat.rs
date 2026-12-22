@@ -3616,3 +3616,37 @@ where
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+// =================================================================================================
+// Fix B (#469): an informational room notice never disturbs a busy turn: it rings `IdleOnly`.
+// =================================================================================================
+
+#[tokio::test]
+async fn room_notices_ring_idle_only() {
+    use agentchat_connector_api::RingMode;
+    use agentchat_policy::DoorbellKind;
+
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (_lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Ops Team Bot Room").await;
+    // Lum joining made the room active: the host and Kris each got a "joined" notice.
+    for node in [&fitz, &kris] {
+        let modes = node.endpoints.ring_log.lock().unwrap().clone();
+        let notices: Vec<_> = modes
+            .iter()
+            .filter(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+            .collect();
+        assert!(
+            !notices.is_empty(),
+            "{} must be told about the join",
+            node.name
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|(_, _, mode)| *mode == RingMode::IdleOnly),
+            "room notices must ring IdleOnly on {}: {notices:?}",
+            node.name
+        );
+    }
+}

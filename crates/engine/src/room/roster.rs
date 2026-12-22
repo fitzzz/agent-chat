@@ -499,7 +499,9 @@ impl Engine {
                 let outcome = self
                     .inner
                     .endpoints
-                    .ring(ep, bell, RingMode::IdleOrQueue)
+                    // A room notice is informational: it never disturbs a busy turn and is read
+                    // from the inbox on the agent's next turn.
+                    .ring(ep, bell, RingMode::IdleOnly)
                     .await;
                 if matches!(
                     outcome,

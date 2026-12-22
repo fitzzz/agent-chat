@@ -619,6 +619,8 @@ type ListenerMap = Arc<Mutex<BTreeMap<EndpointId, ListenerSlot>>>;
 pub struct RecordingEndpoints {
     pub endpoints: Mutex<Vec<EndpointSummary>>,
     pub rings: Mutex<Vec<(EndpointId, Doorbell)>>,
+    /// Every ring's endpoint, doorbell kind, and `RingMode` (Fix B: notices ring `IdleOnly`).
+    pub ring_log: Mutex<Vec<(EndpointId, agentchat_policy::DoorbellKind, RingMode)>>,
     pub notes: Mutex<Vec<(EndpointId, QuietNote)>>,
     pub context: Mutex<SessionContext>,
     pub pid_bindings: Mutex<BTreeMap<Pid, EndpointId>>,
@@ -645,6 +647,7 @@ impl RecordingEndpoints {
                 repo_root: None,
             }]),
             rings: Mutex::new(Vec::new()),
+            ring_log: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
             context: Mutex::new(SessionContext::default()),
             pid_bindings: Mutex::new(BTreeMap::new()),
@@ -716,6 +719,10 @@ impl Endpoints for RecordingEndpoints {
     {
         Box::pin(async move {
             self.ring_modes.lock().unwrap().push(mode);
+            self.ring_log
+                .lock()
+                .unwrap()
+                .push((endpoint.clone(), doorbell.get().kind, mode));
             self.rings
                 .lock()
                 .unwrap()

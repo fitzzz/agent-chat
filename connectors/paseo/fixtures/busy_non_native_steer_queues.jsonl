@@ -1,0 +1,4 @@
+{"scenario":"busy_non_native_steer_queues","op":"ring","session":"agent-7","expect":{"outcome":"queued"}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":{"agents":[{"id":"agent-7","title":"orchestrator","status":"running","provider":"antigravity","cwd":"/work/aos"}]}}
+# Antigravity runs over ACP: Paseo cannot steer its foreground turn, and a refused steer from an external (person) caller REPLACES the turn, cancelling the tool in flight. Queue instead: it runs right after the turn ends.
+{"door":"cli","method":"send","params":{"args":["send","--behavior","queue","--no-wait","--json","agent-7","${DOORBELL}"]},"result":{"deliveryStatus":"queued"}}

@@ -320,6 +320,32 @@ pub fn map_status(raw: Option<&str>) -> SessionState {
     }
 }
 
+const STEER: &str = "steer";
+const QUEUE: &str = "queue";
+
+/// Paseo providers whose sessions take a prompt INTO a running turn without ending it (Claude's
+/// queued `next` message, Codex `turn/steer`, Pi `steer`, OpenCode `delivery: "steer"`).
+///
+/// Every other provider, including Antigravity over ACP (which Paseo can only steer while it waits
+/// on deferred background tools), refuses a mid-turn steer. Paseo treats an external caller as a
+/// person, and a person's refused steer REPLACES the running turn, cancelling the tool in flight.
+const NATIVE_STEER_PROVIDERS: &[&str] = &["claude", "codex", "pi", "opencode"];
+
+/// `steer` when the agent is idle (starts its turn now) or its provider steers natively; `queue`
+/// (Paseo runs it right after the current turn ends, never replacing it) for a busy agent on any
+/// other provider, including an unknown one.
+fn active_turn_behavior(state: SessionState, provider: Option<&str>) -> &'static str {
+    let native = provider.is_some_and(|p| {
+        let p = p.trim().to_ascii_lowercase();
+        NATIVE_STEER_PROVIDERS.contains(&p.as_str())
+    });
+    if state == SessionState::Busy && !native {
+        QUEUE
+    } else {
+        STEER
+    }
+}
+
 pub struct PaseoConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
@@ -429,6 +455,15 @@ impl PaseoConnector {
             .ok_or_else(|| ConnectorError::Drift("`paseo ls -g --json` lacks `agents`".to_string()))
     }
 
+    /// One agent's live `ls` entry (never the discover cache).
+    async fn agent(&self, session: &NativeSessionId) -> Result<Value, ConnectorError> {
+        self.agents()
+            .await?
+            .into_iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
+            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))
+    }
+
     pub(crate) async fn ring_doorbell(
         &self,
         session: &NativeSessionId,
@@ -439,7 +474,8 @@ impl PaseoConnector {
         if session.0.is_empty() || session.0.starts_with('-') {
             return Err(ConnectorError::SessionNotFound(session.0.clone()));
         }
-        let state = Connector::state(self, session).await?;
+        let agent = self.agent(session).await?;
+        let state = map_status(agent.get("status").and_then(Value::as_str));
         match state {
             SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
@@ -449,20 +485,23 @@ impl PaseoConnector {
             }
             SessionState::Idle | SessionState::Busy => {}
         }
+        let provider = agent.get("provider").and_then(Value::as_str);
+        let behavior = active_turn_behavior(state, provider);
         let text = doorbell.render();
-        // ALWAYS explicit steer + --no-wait: external callers without `PASEO_AGENT_ID` default to
-        // `interrupt` (which replaces the turn), `--behavior queue` defers behind the active turn,
-        // and omitting `--no-wait` blocks until turn completion (tripping the CLI timeout).
+        // Always an explicit behavior + --no-wait: a caller without `PASEO_AGENT_ID` is a person to
+        // Paseo and defaults to `interrupt` (which replaces the turn), and omitting `--no-wait`
+        // blocks until turn completion (tripping the CLI timeout).
         let args = [
             "send",
             "--behavior",
-            "steer",
+            behavior,
             "--no-wait",
             "--json",
             session.0.as_str(),
             text.as_str(),
         ];
         match self.run(&args).await {
+            Ok(_) if behavior == QUEUE => Ok(DeliveryOutcome::Queued),
             Ok(v) => Ok(DeliveryOutcome::Delivered {
                 native_turn: v.get("turn").and_then(|t| {
                     t.as_str()
@@ -647,12 +686,8 @@ impl Connector for PaseoConnector {
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        let agents = self.agents().await?;
-        agents
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
-            .map(|a| map_status(a.get("status").and_then(Value::as_str)))
-            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))
+        let agent = self.agent(session).await?;
+        Ok(map_status(agent.get("status").and_then(Value::as_str)))
     }
 
     async fn ring(
@@ -961,6 +996,22 @@ mod tests {
                 .unwrap(),
             json!([{"id": "a1", "name": "demo", "status": "idle"}])
         );
+    }
+
+    #[test]
+    fn busy_agents_on_providers_without_native_steer_are_queued_never_steered() {
+        use SessionState::{Busy, Idle};
+        for provider in ["claude", "codex", "pi", "opencode", " Claude "] {
+            assert_eq!(
+                active_turn_behavior(Busy, Some(provider)),
+                STEER,
+                "{provider}"
+            );
+        }
+        for provider in [Some("antigravity"), Some("gemini"), Some(""), None] {
+            assert_eq!(active_turn_behavior(Busy, provider), QUEUE, "{provider:?}");
+            assert_eq!(active_turn_behavior(Idle, provider), STEER, "{provider:?}");
+        }
     }
 
     #[test]

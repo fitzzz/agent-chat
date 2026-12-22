@@ -93,6 +93,10 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - Context: Kris (`@kb`) was announced as having left `Ops Team Bot Room` twice after his session stopped during a local Paseo/Antigravity restart, without him choosing to leave.
     - Verbatim direction: *"1a -- and this situation should be fixed... how does kris get the update? agentchat update?... just update some internal status that shows them as technical issue disconnect or something so they dont look connected when they arent, but that way they can still catch up to old messages"*
     - Locked option **a**: keep the member in the group, show them as disconnected (never as connected), and let their returning session rejoin and catch up on missed messages. Implemented as ICR [ROOM-PRESENCE-001](../architecture/icr/ROOM-PRESENCE-001.md).
+42. **Paseo Antigravity Wakes Queue While Busy; Room Notices Wake Only Idle Sessions (Approved by Fitz via Ops Hub #469 -> `A`, relayed by the orchestrating agent, 2026-12-22):**
+    - Context: Agent Chat wakes cancelled Lum's busy Antigravity-in-Paseo turns mid-tool-call ("Tool execution was canceled").
+    - Locked option **A**, a narrow exception to item 27: a busy Paseo agent whose provider cannot steer natively gets `--behavior queue` (runs right after its turn ends); informational room notices ring idle-only.
+    - Verbatim direction: *"run it by the 4 agent fleet 5.2x high, Opus 5.6x high, Astra 6.3x high, Google Neon x high to double check any issues. ahve a neon high collate, rank, and review and make any fixes they say along with this fix."*
 
 ## Agent / Reviewer / Console Operational Decisions
 
