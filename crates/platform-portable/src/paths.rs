@@ -208,12 +208,7 @@ impl PortablePaths {
     /// detector still vetoes it on ordinary machines.
     #[must_use]
     pub fn read_host_profile_pin(&self) -> Option<RuntimeProfile> {
-        let path = self.host_profile_path();
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.file_type().is_file() || meta.len() > MAX_HOST_PROFILE_BYTES {
-            return None;
-        }
-        parse_host_profile_pin(&std::fs::read_to_string(&path).ok()?)
+        host_profile_pin_at(&self.host_profile_path())
     }
 
     /// Replaces the daemon endpoint name (macOS short socket path, Windows pipe name).
@@ -222,6 +217,16 @@ impl PortablePaths {
         self.socket_name = Some(name.into());
         self
     }
+}
+
+/// [`PortablePaths::read_host_profile_pin`] for a caller that only kept the file's path.
+#[must_use]
+pub fn host_profile_pin_at(path: &Path) -> Option<RuntimeProfile> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_HOST_PROFILE_BYTES {
+        return None;
+    }
+    parse_host_profile_pin(&std::fs::read_to_string(path).ok()?)
 }
 
 /// Reads the `"runtime_profile"` member of the small flat JSON object the installer writes.

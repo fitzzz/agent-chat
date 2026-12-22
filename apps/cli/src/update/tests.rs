@@ -610,9 +610,111 @@ fn validate_install_dir_refuses_package_managers_and_cargo_target() {
 fn self_update_lock_contention_fails_fast() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
-    let _guard1 = acquire_update_lock(&state_dir).unwrap();
-    let err = acquire_update_lock(&state_dir).unwrap_err();
+    let bin_dir = tmp.path().join("bin");
+    let _guard1 = acquire_update_lock(&state_dir, &bin_dir).unwrap();
+    let err = acquire_update_lock(&state_dir, &bin_dir).unwrap_err();
     assert!(err.to_string().contains("already running"), "{err}");
+    assert!(!bin_dir.exists(), "taking the lock creates no directory");
+}
+
+#[test]
+fn profiles_that_share_a_binary_directory_update_one_at_a_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let (one, two) = (tmp.path().join("one"), tmp.path().join("two"));
+    let first = acquire_update_lock(&one, &bin_dir).unwrap();
+    let err = acquire_update_lock(&two, &bin_dir).unwrap_err();
+    assert!(err.to_string().contains("already running"), "{err}");
+    drop(first);
+    acquire_update_lock(&two, &bin_dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_update_adds_the_tray_only_where_a_desktop_can_show_it() {
+    let bins = [
+        "agentchat",
+        "agentchatd",
+        "agentchat-mcp",
+        "agentchat-tray",
+        "agentchat-install",
+    ];
+    let entries: Vec<_> = bins.iter().map(|b| (*b, b'0', b.as_bytes())).collect();
+    let archive = gzip_encode(&build_tar(&entries));
+    let name = "agentchat-linux-x86_64.tar.gz";
+    let sums = format!("{}  {name}\n", sha256_hex(&archive));
+    let (url, server) = spawn_mock_http(HashMap::from([
+        (
+            "/version.txt".to_string(),
+            (200, "text/plain", b"0.118\n".to_vec()),
+        ),
+        (
+            "/SHA256SUMS".to_string(),
+            (200, "text/plain", sums.into_bytes()),
+        ),
+        (format!("/{name}"), (200, "application/gzip", archive)),
+    ]))
+    .await;
+    // Supervisor in the receipt, host profile, tray already there, `--from` a folder: tray after?
+    for (supervisor, pinned, had_tray, from, want) in [
+        ("on_demand", false, false, false, false),
+        ("on_demand", false, false, true, false),
+        ("on_demand", false, true, false, true),
+        ("systemd-user", true, false, false, false),
+        ("systemd-user", false, false, false, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = test_target(tmp.path());
+        let (state_dir, bin_dir) = (target.paths.state_dir(), tmp.path().join("bin"));
+        let source = tmp.path().join("release");
+        for dir in [&state_dir, &bin_dir, &source, &target.paths.config_dir()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(bin_dir.join("agentchat"), b"old").unwrap();
+        if had_tray {
+            fs::write(bin_dir.join("agentchat-tray"), b"old").unwrap();
+        }
+        for bin in bins {
+            fs::write(source.join(bin), bin).unwrap();
+        }
+        fs::write(source.join("version.txt"), "0.118\n").unwrap();
+        let receipt = json!({ "bin_dir": bin_dir, "supervisor": supervisor });
+        fs::write(InstallReceipt::path(&state_dir), receipt.to_string()).unwrap();
+        if pinned {
+            fs::write(
+                target.paths.host_profile_path(),
+                r#"{"runtime_profile":"grokbot"}"#,
+            )
+            .unwrap();
+        }
+        let runner = StubRunner::smoke_ok("0.118");
+        let env = UpdateEnv {
+            current_version: "0.117",
+            platform: PlatformTarget::from_env_consts("linux", "x86_64").unwrap(),
+            is_interactive: true,
+            trusted_keys: &[],
+            health_gate_timeout: Duration::from_millis(80),
+            health_gate_poll: Duration::from_millis(20),
+            fs_ops: &RealFsOps,
+            runner: &runner,
+            rpc: &StubRpc::offline(),
+        };
+        let opts = UpdateOptions {
+            from: from.then_some(source),
+            releases: (!from).then(|| url.clone()),
+            bin_dir: Some(bin_dir.clone()),
+            no_restart: true,
+            ..Default::default()
+        };
+        execute_update(&target, &opts, &env).await.unwrap();
+        assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), b"agentchat");
+        assert_eq!(
+            fs::read(bin_dir.join("agentchat-tray")).ok(),
+            want.then(|| b"agentchat-tray".to_vec()),
+            "{supervisor} pinned={pinned} had_tray={had_tray} from={from}"
+        );
+    }
+    server.abort();
 }
 
 #[tokio::test]

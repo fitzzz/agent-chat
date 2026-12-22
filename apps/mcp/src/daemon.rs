@@ -16,8 +16,10 @@ use agentchat_ipc_contract::{
     CAP_TOOL_CATALOG_V1, ClientBuildInfo, ClientKind, DaemonBuildInfo, HelloParams, HelloResult,
     IPC_VERSION, JsonRpcRequest, JsonRpcResponse, ShimContext,
 };
-use agentchat_platform_api::{AppPaths, IpcStream, LocalIpc};
-use agentchat_platform_portable::{PortablePaths, discover_endpoint};
+use agentchat_platform_api::{AppPaths, IpcStream, LocalIpc, RuntimeProfile};
+use agentchat_platform_portable::{
+    PortablePaths, clean_daemon_env, discover_endpoint, host_profile_pin_at,
+};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{
@@ -384,11 +386,6 @@ const AUTOSTART_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
 
-/// Asks `agentchatd --daemonize` to start the daemon with only the environment it needs, so this
-/// session's keys and tokens never reach a process that serves every session of this user. The
-/// list of what it needs lives in `apps/daemon/src/platform_select.rs`.
-const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
-
 /// Starts a missing daemon on machines where no service manager does it.
 struct DaemonAutostart {
     state_dir: PathBuf,
@@ -425,7 +422,9 @@ impl DaemonAutostart {
     /// Whether this install starts its daemon on demand. Read afresh each time, because an
     /// install or upgrade can change it while this shim runs.
     fn is_enabled(&self) -> bool {
-        self.requested || self.host_profile.is_file() || self.receipt_says_on_demand()
+        self.requested
+            || host_profile_pin_at(&self.host_profile) == Some(RuntimeProfile::Grokbot)
+            || self.receipt_says_on_demand()
     }
 
     fn receipt_says_on_demand(&self) -> bool {
@@ -474,30 +473,21 @@ impl DaemonAutostart {
             return false;
         };
         let mut cmd = std::process::Command::new(bin);
+        clean_daemon_env(&mut cmd);
         // Our stdin and stdout carry the MCP protocol and must not leak into the daemon.
-        let child = cmd
-            .arg("--daemonize")
-            .env(CLEAN_ENV_REQUEST, "1")
+        cmd.arg("--daemonize")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(e) => {
+            .stderr(std::process::Stdio::null());
+        // Tokio reaps the child even when we stop waiting for it.
+        let mut cmd = tokio::process::Command::from(cmd);
+        match tokio::time::timeout(DAEMONIZE_TIMEOUT, cmd.status()).await {
+            Ok(Ok(status)) => status.success(),
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "could not start agentchatd");
-                return false;
+                false
             }
-        };
-        let deadline = tokio::time::Instant::now() + DAEMONIZE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(AUTOSTART_POLL).await;
-                }
-                Ok(None) | Err(_) => return false,
-            }
+            Err(_) => false,
         }
     }
 }
@@ -1737,11 +1727,43 @@ mod tests {
         assert_eq!(spawns(&dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // So is the host profile.
+        // So is the host profile, when it names a managed container.
         let (dir, target) = autostart_target("host-profile", false, 1);
-        std::fs::write(dir.join("host-profile.json"), "{}").unwrap();
-        assert!(!target.maybe_autostart_daemon().await);
-        assert_eq!(spawns(&dir), 1);
+        for (pin, want) in [
+            ("{}", 0),
+            (r#"{"runtime_profile":"standard"}"#, 0),
+            (r#"{"runtime_profile":"grokbot"}"#, 1),
+        ] {
+            std::fs::write(dir.join("host-profile.json"), pin).unwrap();
+            assert!(!target.maybe_autostart_daemon().await);
+            assert_eq!(spawns(&dir), want, "{pin}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_abandoned_start_leaves_no_zombie() {
+        let (dir, target) = autostart_target("zombie", true, 0);
+        let bin = dir.join("agentchatd");
+        let pid_file = dir.join("pid");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho $$ > '{}'\nsleep 0.3\n", pid_file.display()),
+        )
+        .unwrap();
+        let autostart = &target.endpoint_file.as_ref().unwrap().autostart;
+        let given_up = tokio::time::timeout(Duration::from_millis(100), autostart.spawn()).await;
+        assert!(given_up.is_err());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let status = PathBuf::from("/proc").join(pid.trim());
+        for _ in 0..300 {
+            if !status.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!status.exists(), "the child was never reaped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

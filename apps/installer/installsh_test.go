@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -640,7 +641,7 @@ func (e *shEnv) deadSystemctl() {
 }
 
 // localBins puts binaries in a folder. The daemon writes its arguments and
-// environment to daemon.log beside that folder.
+// environment to daemon.log beside that folder, and records a live socket.
 func (e *shEnv) localBins() string {
 	from := filepath.Join(e.release, "local")
 	_ = os.MkdirAll(from, 0o755)
@@ -650,7 +651,30 @@ func (e *shEnv) localBins() string {
 }
 
 func (e *shEnv) daemonScript() string {
-	return "#!/bin/sh\n{ echo \"args: $*\"; env; } > '" + filepath.Join(filepath.Dir(e.stubs), "daemon.log") + "'\n"
+	return "#!/bin/sh\n{ echo \"args: $*\"; env; } > '" + filepath.Join(filepath.Dir(e.stubs), "daemon.log") + `'
+state="$XDG_STATE_HOME/agent-chat"
+[ -z "$AGENTCHAT_HOME" ] || state="$AGENTCHAT_HOME/agent-chat/state"
+[ -z "$AGENTCHAT_PROFILE" ] || state="$state/profiles/$AGENTCHAT_PROFILE"
+mkdir -p "$state"
+echo '` + e.liveSocket() + `' > "$state/daemon.endpoint"
+`
+}
+
+// liveSocket listens on a socket for the rest of the test. Its folder is
+// short because socket paths are limited to about a hundred bytes.
+func (e *shEnv) liveSocket() string {
+	e.t.Helper()
+	dir, err := os.MkdirTemp("", "ac")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	path := filepath.Join(dir, "d.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = l.Close(); _ = os.RemoveAll(dir) })
+	return path
 }
 
 func (e *shEnv) daemonLog() string {
@@ -732,7 +756,8 @@ func TestManagedContainerInstall(t *testing.T) {
 		e.onHost(fakeHost{init: "tini", homeBox: true})
 		e.deadSystemctl()
 		e.extra = append(e.extra, "DISPLAY=:0", "XAI_API_KEY=sk-secret", "AGENTCHAT_MODEL_API_KEY=sk-secret",
-			"HTTPS_PROXY=http://user:sk-secret@proxy.test", "NO_PROXY=chat.acme.test")
+			"HTTPS_PROXY=http://user:sk-secret@proxy.test", "NO_PROXY=chat.acme.test",
+			"XAI_BOT_ID=sk-secret-bot", "XDG_CURRENT_DESKTOP=XFCE", "TERMINAL=xterm")
 		out, err := install("--grokbot", "--server", "https://chat.acme.test")
 		if err != nil {
 			t.Fatalf("install failed: %v\n%s", err, out)
@@ -769,7 +794,8 @@ func TestManagedContainerInstall(t *testing.T) {
 		if !strings.HasPrefix(log, "args: --daemonize\n") {
 			t.Errorf("the daemon should be started with --daemonize:\n%s", log)
 		}
-		for _, want := range []string{"HOME=" + e.home + "\n", "DISPLAY=:0\n", "NO_PROXY=chat.acme.test\n"} {
+		for _, want := range []string{"HOME=" + e.home + "\n", "DISPLAY=:0\n", "NO_PROXY=chat.acme.test\n",
+			"XAI_BOT_ID=1\n", "XDG_CURRENT_DESKTOP=XFCE\n", "TERMINAL=xterm\n"} {
 			if !strings.Contains(log, want) {
 				t.Errorf("the daemon should get %q:\n%s", want, log)
 			}
@@ -802,6 +828,115 @@ func TestManagedContainerRespectsDisabledDaemon(t *testing.T) {
 		}
 		if log := e.daemonLog(); log != "" {
 			t.Errorf("a disabled daemon must not be started:\n%s", log)
+		}
+	})
+}
+
+// A daemon that hands over and then stops is not reported as running.
+func TestManagedContainerReportsADaemonThatStops(t *testing.T) {
+	e := newShEnv(t)
+	e.onHost(fakeHost{init: "tini", homeBox: true})
+	e.deadSystemctl()
+	from := e.localBins()
+	e.write(filepath.Join(from, "agentchatd"), "#!/bin/sh\nexit 0\n", 0o755)
+	// A crash can leave this behind.
+	e.write(filepath.Join(e.home, ".local", "state", "agent-chat", "daemon.endpoint"), "/nonexistent/d.sock\n", 0o600)
+	out, err := e.runScript(installScript, "--from", from, "--grokbot")
+	if err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Running in the background") || !strings.Contains(out, "The background service did not start.") {
+		t.Errorf("the stopped daemon should be reported:\n%s", out)
+	}
+}
+
+// A trial install into another folder leaves a live bot container alone.
+func TestTrialInstallLeavesTheLiveContainerAlone(t *testing.T) {
+	e := newShEnv(t)
+	e.onHost(fakeHost{init: "tini", homeBox: true, dirs: []string{"workspace/screenshots"}})
+	e.deadSystemctl()
+	receipt := filepath.Join(e.home, ".local", "state", "agent-chat", "install.json")
+	live := fmt.Sprintf("{\n  \"bin_dir\": %q\n}\n", filepath.Join(e.home, ".local", "bin"))
+	e.write(receipt, live, 0o600)
+	stage := filepath.Join(filepath.Dir(e.stubs), "stage")
+	out, err := e.runScript(installScript, "--from", e.localBins(), "--bin-dir", stage)
+	if err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(e.hostProfile()); err == nil {
+		t.Error("a trial install wrote the live host-profile.json")
+	}
+	if log := e.daemonLog(); log != "" {
+		t.Errorf("a trial install started a daemon:\n%s", log)
+	}
+	if raw, _ := os.ReadFile(receipt); string(raw) != live {
+		t.Errorf("a trial install changed the live receipt:\n%s", raw)
+	}
+	if _, err := os.Stat(filepath.Join(stage, ".agentchat-state", "install.json")); err != nil {
+		t.Errorf("the trial has no receipt of its own: %v", err)
+	}
+}
+
+// The first-time steps are for first-time installs that go on to the setup.
+func TestManagedContainerSkipsTheFirstTimeSteps(t *testing.T) {
+	const steps = "Two steps finish the setup:"
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "tini", homeBox: true})
+		e.deadSystemctl()
+		out, err := install("--grokbot", "--no-setup")
+		if err != nil || strings.Contains(out, steps) {
+			t.Errorf("--no-setup should end without the steps: %v\n%s", err, out)
+		}
+	})
+	t.Run("upgrade", func(t *testing.T) {
+		e := newShEnv(t)
+		e.onHost(fakeHost{init: "tini", homeBox: true})
+		e.deadSystemctl()
+		from := e.localBins()
+		// Its help lists --from, so the script hands the upgrade over to it.
+		cli := "#!/bin/sh\necho \"--from: $*\"\n"
+		e.write(filepath.Join(from, "agentchat"), cli, 0o755)
+		e.write(filepath.Join(e.bin, "agentchat"), cli, 0o755)
+		out, err := e.runScript(installScript, "--from", from, "--grokbot")
+		if err != nil || strings.Contains(out, steps) {
+			t.Errorf("an upgrade should end without the steps: %v\n%s", err, out)
+		}
+	})
+}
+
+// AGENTCHAT_HOME and AGENTCHAT_PROFILE move the files the scripts write to
+// where the daemon they start looks for them.
+func TestManagedContainerFollowsARelocatedInstance(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "tini", homeBox: true})
+		e.deadSystemctl()
+		root := filepath.Join(filepath.Dir(e.stubs), "volume")
+		plain := e.extra
+		for _, c := range []struct{ profile, state string }{
+			{"", "state"},
+			{"lead_2", "state/profiles/lead_2"},
+		} {
+			e.extra = append(plain[:len(plain):len(plain)], "AGENTCHAT_HOME="+root+"/", "AGENTCHAT_PROFILE="+c.profile)
+			out, err := install("--grokbot")
+			if err != nil || !strings.Contains(out, "Running in the background") {
+				t.Fatalf("install failed: %v\n%s", err, out)
+			}
+			for _, want := range []string{"config/host-profile.json", c.state + "/install.json"} {
+				if _, err := os.Stat(filepath.Join(root, "agent-chat", want)); err != nil {
+					t.Errorf("profile %q: %v", c.profile, err)
+				}
+			}
+		}
+		for _, stray := range []string{".config/agent-chat", ".local/state/agent-chat"} {
+			if _, err := os.Stat(filepath.Join(e.home, stray)); err == nil {
+				t.Errorf("%s should not be used", stray)
+			}
+		}
+		for _, bad := range []string{"AGENTCHAT_HOME=volume", "AGENTCHAT_HOME=" + root + "/../x", "AGENTCHAT_PROFILE=../x", "AGENTCHAT_PROFILE=-x"} {
+			e.extra = append(plain[:len(plain):len(plain)], bad)
+			if out, err := install("--grokbot"); err == nil {
+				t.Errorf("%s should be refused:\n%s", bad, out)
+			}
 		}
 	})
 }
@@ -916,9 +1051,12 @@ func TestManagedHostDetection(t *testing.T) {
 		{"home alone", fakeHost{init: "tini", homeBox: true}, false, nil, nil, false},
 		{"devcontainer", fakeHost{init: "tini", dirs: []string{"workspaces/app"}}, false, nil, nil, false},
 		{"devcontainer with /workspace", fakeHost{init: "tini", dirs: []string{"workspace"}}, false, nil, nil, false},
+		{"devcontainer with /workspace/screenshots", fakeHost{init: "docker-init", dirs: []string{"workspace/screenshots"}}, false, nil, nil, false},
+		{"devcontainer with /workspace/browser-cdp", fakeHost{init: "tini", dirs: []string{"workspace/browser-cdp"}}, false, nil, nil, false},
 		{"other init", with(box, func(h *fakeHost) { h.init = "bash" }), false, nil, nil, false},
 		{"unknown init", with(box, func(h *fakeHost) { h.init = "" }), false, nil, []string{"--grokbot"}, false},
 		{"opted out", box, true, []string{"AGENTCHAT_RUNTIME_PROFILE=standard"}, []string{"--grokbot"}, false},
+		{"opted out in capitals", box, true, []string{"AGENTCHAT_RUNTIME_PROFILE=STANDARD"}, []string{"--grokbot"}, false},
 		{"flag", fakeHost{init: "bash"}, false, nil, []string{"--grokbot"}, true},
 		{"variable", fakeHost{init: "bash"}, false, []string{"AGENTCHAT_RUNTIME_PROFILE=grokbot"}, nil, true},
 		{"pinned earlier", fakeHost{init: "bash"}, true, nil, nil, true},

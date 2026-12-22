@@ -9,6 +9,7 @@
 //! and Windows.
 
 pub mod caps;
+pub mod daemon_env;
 pub mod desktop;
 pub mod entropy;
 pub mod inspector;
@@ -27,6 +28,7 @@ use agentchat_platform_api::{
 };
 
 pub use crate::caps::headless_capabilities;
+pub use crate::daemon_env::clean_daemon_env;
 pub use crate::desktop::{
     BrowserSurfaceLauncher, HeadlessLifecycle, NoPanel, NoPresence, UnsupportedNotifier,
     UnsupportedTray,
@@ -34,7 +36,7 @@ pub use crate::desktop::{
 pub use crate::entropy::{fill_random, random_32, to_hex};
 pub use crate::inspector::SysinfoInspector;
 pub use crate::ipc::{HardenedPortableIpc, PathHook, PortableIpc, current_user_id};
-pub use crate::paths::{ENDPOINT_FILE, PortablePaths, discover_endpoint};
+pub use crate::paths::{ENDPOINT_FILE, PortablePaths, discover_endpoint, host_profile_pin_at};
 pub use crate::sandbox::NoSandbox;
 pub use crate::secrets::{FileSecretStore, PrivateFileWriter};
 

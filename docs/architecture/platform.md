@@ -51,13 +51,13 @@ and the gtk-rs graph never reaches Ring 0-2 or the macOS/Windows closures (`carg
 
 ### Managed Grokbot container (`runtime.rs`, ICR [GROKBOT-001](icr/GROKBOT-001.md))
 
-`detect_runtime_profile` is a pure function over `EnvironmentFacts`. Any sign of systemd (`/run/systemd/system`, PID 1, the user manager's socket), an unreadable PID 1, or `AGENTCHAT_RUNTIME_PROFILE=standard` forces `RuntimeProfile::Standard`, over every pin. Otherwise the installer's pin (`<config_dir>/host-profile.json`) or `AGENTCHAT_RUNTIME_PROFILE=grokbot` selects `Grokbot`, and so do two of three structural signals under a container init (`tini`, `docker-init`, `dumb-init`): the `box` user, a persistent `/workspace`, and the bot desktop's files or vendor variables. A session D-Bus does not count against it, because the container's virtual desktop can run one.
+`detect_runtime_profile` is a pure function over `EnvironmentFacts`. Any sign of systemd (`/run/systemd/system`, PID 1, the user manager's socket), an unreadable PID 1, or `AGENTCHAT_RUNTIME_PROFILE=standard` forces `RuntimeProfile::Standard`, over every pin. Otherwise the installer's pin (`<config_dir>/host-profile.json`) or `AGENTCHAT_RUNTIME_PROFILE=grokbot` selects `Grokbot`, and so do two of three structural signals under a container init (`tini`, `docker-init`, `dumb-init`): the `box` user, a `/workspace` that shares a persistent volume with `/home/box`, and the bot desktop's files or vendor variables. The desktop's files count once, so a dev container with a `/workspace/screenshots` folder is not mistaken for a bot. A session D-Bus does not count against it, because the container's virtual desktop can run one.
 
 | In the container | Behavior |
 | --- | --- |
 | Secrets | `FileSecretStore::for_managed_container`: `0700` directory and `0600` files owned by the current user, no symlinks, audited before every use. `Ready` while the audit passes, `Unavailable` otherwise; it never repairs anything. |
 | Desktop | No tray, notifications, or panel, even with `DISPLAY` set. |
-| Directories | Cache under `<state_dir>/cache`. `AGENTCHAT_HOME` and `AGENTCHAT_PROFILE` can move or namespace everything (on any OS), with a socket directory per instance on Linux. |
+| Directories | Cache under `<state_dir>/cache`. `AGENTCHAT_HOME` and `AGENTCHAT_PROFILE` can move or namespace everything (on any OS), with a socket directory and a keychain service per instance on Linux. The install scripts follow both. |
 | Network | No direct office-LAN link (`relay_only`; also `AGENTCHAT_RELAY_ONLY=1` anywhere). |
 | Service | None: see on-demand start in [self-update.md](../rules/self-update.md). |
 
@@ -224,7 +224,7 @@ never run `rm -rf` with wildcards like `agentchat*.service` or unguarded environ
    - Portable / headless `FileSecretStore` (`AGENTCHAT_SECRET_STORE=file` or headless macOS/Windows v1): stored under `<state_dir>/secrets` (removed in step 6).
    - Native macOS Keychain / Windows Credential Manager (post-v1): clear entries under service `dev.agentchat`.
 5. **Binaries & updater quarantine:** remove `agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`,
-   `agentchat-install`, `agentchat-update`, and any `<bin_dir>/.agentchat-old/` or `<bin_dir>/.agentchat-stage-*`
+   `agentchat-install`, `agentchat-update`, `.agentchat-update.lock`, and any `<bin_dir>/.agentchat-old/` or `<bin_dir>/.agentchat-stage-*`
    update directories from your install bin directory (`${AGENTCHAT_BIN_DIR:-$HOME/.local/bin}`, or `/usr/bin` for an
    Arch package via `pacman -R agent-chat`).
 6. **Local state, config, data, cache, and runtime socket:** remove the exact `state_dir` (including `install.json`,

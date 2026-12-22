@@ -39,7 +39,6 @@ SERVER=""
 SETUP=1
 ALLOW_ORIGIN_CHANGE=0
 WANT_MANAGED=0
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-chat"
 PROBE_ROOT="${AGENTCHAT_INSTALL_PROBE_ROOT:-}"
 
 usage() {
@@ -387,20 +386,43 @@ JS
   return 1
 }
 
+# Where the daemon keeps its settings and state. AGENTCHAT_HOME moves both and
+# AGENTCHAT_PROFILE gives state a folder of its own, as in the daemon itself;
+# host-profile.json describes the computer, so profiles share it.
+choose_instance_dirs() {
+  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-chat"
+  LIVE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
+  if [ -n "${AGENTCHAT_HOME:-}" ]; then
+    case "$AGENTCHAT_HOME/" in */../*) return 1 ;; /*) ;; *) return 1 ;; esac
+    instance_root="${AGENTCHAT_HOME%/}"
+    case "$instance_root" in */agent-chat) ;; *) instance_root="$instance_root/agent-chat" ;; esac
+    CONFIG_DIR="$instance_root/config"
+    LIVE_STATE_DIR="$instance_root/state"
+  fi
+  if [ -n "${AGENTCHAT_PROFILE:-}" ]; then
+    case "$AGENTCHAT_PROFILE" in *[!a-z0-9_-]*|[!a-z0-9]*) return 1 ;; esac
+    LIVE_STATE_DIR="$LIVE_STATE_DIR/profiles/$AGENTCHAT_PROFILE"
+  fi
+}
+
 # A managed bot container has no systemd and keeps its home and workspace on a
 # volume of their own. A computer that runs systemd is never treated as one,
 # whatever a flag, variable or copied file says. PROBE_ROOT is empty except in tests.
 MANAGED_HOST=0
 is_managed_host() {
   [ "$os" = "linux" ] || return 1
-  [ "${AGENTCHAT_RUNTIME_PROFILE:-}" != "standard" ] || return 1
+  wanted=$(printf '%s' "${AGENTCHAT_RUNTIME_PROFILE:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  [ "$wanted" != "standard" ] || return 1
   [ ! -e "$PROBE_ROOT/run/systemd/system" ] || return 1
   if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "$XDG_RUNTIME_DIR/systemd/private" ]; then return 1; fi
   init=$(cat "$PROBE_ROOT/proc/1/comm" 2>/dev/null || true)
   case "$init" in ""|systemd) return 1 ;; esac
 
-  if [ "$WANT_MANAGED" -eq 1 ] || [ "${AGENTCHAT_RUNTIME_PROFILE:-}" = "grokbot" ]; then return 0; fi
-  if grep -q '"runtime_profile" *: *"grokbot"' "$CONFIG_DIR/host-profile.json" 2>/dev/null; then return 0; fi
+  if [ "$WANT_MANAGED" -eq 1 ] || [ "$wanted" = "grokbot" ]; then return 0; fi
+  # Named twice, it is not a file we wrote, and the daemon refuses it too.
+  pin="$CONFIG_DIR/host-profile.json"
+  if [ ! -L "$pin" ] && [ "$(grep -o '"runtime_profile"' "$pin" 2>/dev/null | wc -l)" -eq 1 ] &&
+    grep -q '"runtime_profile" *: *"grokbot"' "$pin" 2>/dev/null; then return 0; fi
 
   case "$init" in tini|docker-init|dumb-init) ;; *) return 1 ;; esac
   box="$PROBE_ROOT/home/box"
@@ -413,9 +435,9 @@ is_managed_host() {
   if [ -e "$work/browser-cdp" ] || [ -e "$work/screenshots" ]; then seen=1; fi
   if [ -d "$work" ]; then
     work_dev=$(stat -c %d "$work" 2>/dev/null || true)
-    if [ "$seen" -eq 1 ] || { [ -n "$work_dev" ] &&
+    if [ -n "$work_dev" ] &&
       [ "$work_dev" = "$(stat -c %d "$box" 2>/dev/null)" ] &&
-      [ "$work_dev" != "$(stat -c %d "$PROBE_ROOT/" 2>/dev/null)" ]; }; then
+      [ "$work_dev" != "$(stat -c %d "$PROBE_ROOT/" 2>/dev/null)" ]; then
       marks=$(( marks + 1 ))
     fi
   fi
@@ -462,7 +484,7 @@ start_daemon_detached() {
   set -- env -i
   for name in HOME USER LOGNAME SHELL PATH LANG LC_ALL TZ TMPDIR \
     XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
-    DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY \
+    XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY TERMINAL \
     SSL_CERT_FILE SSL_CERT_DIR \
     AGENTCHAT_HOME AGENTCHAT_PROFILE AGENTCHAT_RUNTIME_PROFILE AGENTCHAT_SECRET_STORE \
     AGENTCHAT_SERVER AGENTCHAT_ALLOW_INSECURE_HTTP AGENTCHAT_DEVICE_NAME AGENTCHAT_LOG AGENTCHAT_RELAY_ONLY \
@@ -474,7 +496,25 @@ start_daemon_detached() {
     eval "value=\${$name:-}"
     case "$value" in ""|*@*) ;; *) set -- "$@" "$name=$value" ;; esac
   done
+  # The daemon only asks whether these are set, so their values stay here.
+  for name in GROKBOT_SANDBOX GROKBOT_BOX_ID XAI_BOT_ID; do
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then set -- "$@" "$name=1"; fi
+  done
   "$@" "$daemon_bin" --daemonize </dev/null >/dev/null 2>&1
+}
+
+# Whether the daemon listens, waiting up to two seconds. --daemonize returns
+# before the daemon has opened its files, and a daemon that cannot open them stops.
+daemon_listens() {
+  tries=0
+  while [ "$tries" -lt 20 ]; do
+    socket=$(cat "$STATE_DIR/daemon.endpoint" 2>/dev/null || true)
+    if [ -n "$socket" ] && [ -S "$socket" ]; then return 0; fi
+    tries=$(( tries + 1 ))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 1
 }
 
 validate_releases_url() {
@@ -501,6 +541,9 @@ fi
 if has_ctrl "$BIN_DIR"; then
   fail "Installer" "Install directory path contains control characters."
 fi
+if ! choose_instance_dirs; then
+  fail "Installer" "AGENTCHAT_HOME must be a full path without \"..\", and AGENTCHAT_PROFILE a lowercase name."
+fi
 
 printf '\n  🤖 %s%s%s\n\n' "$B" "$BRAND" "$R"
 pause 0.25
@@ -520,7 +563,6 @@ esac
 # PortablePaths uses etcetera XDG strategy on both Linux and macOS.
 # Isolate secondary custom --bin-dir installs from an active live install's state dir
 # while keeping first-time custom installs in an empty HOME using XDG state.
-LIVE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
 STATE_DIR="$LIVE_STATE_DIR"
 ISOLATED_STATE=0
 if [ "$CUSTOM_BIN_DIR" -eq 1 ]; then
@@ -930,15 +972,16 @@ fi
 # 4. Background service. On Linux with a systemd user session the daemon gets
 # a user unit and is started now. Anywhere else the agentchat CLI starts
 # agentchatd by itself the first time it is needed.
-if [ "$MANAGED_HOST" -eq 1 ]; then
+# An isolated trial install leaves the live daemon and its settings alone.
+if [ "$ISOLATED_STATE" -eq 0 ] && [ "$MANAGED_HOST" -eq 1 ]; then
   if ! write_host_profile; then
     warn "Service" "Could not write $CONFIG_DIR/host-profile.json."
   fi
   if [ "$DELEGATED_UPGRADE" -eq 0 ] && [ ! -e "$STATE_DIR/daemon.disabled" ]; then
-    if start_daemon_detached "$BIN_DIR/agentchatd"; then
+    if start_daemon_detached "$BIN_DIR/agentchatd" && daemon_listens; then
       row "Service" "Running in the background"
     else
-      warn "Service" "The background service did not start."
+      warn "Service" "The background service did not start. See $STATE_DIR/daemon.log"
       more "Start it with: $(sh_quote "$BIN_DIR/agentchatd") --daemonize"
     fi
   fi
@@ -1054,6 +1097,10 @@ esac
 # No interactive setup here: a bot runs commands without a terminal, and the
 # owner approves the sign-in from their own browser.
 if [ "$MANAGED_HOST" -eq 1 ]; then
+  if [ "$SETUP" -eq 0 ] || [ "$DELEGATED_UPGRADE" -eq 1 ]; then
+    printf '\n'
+    exit 0
+  fi
   setup_cmd="$(sh_quote "$BIN_DIR/agentchat") setup --no-browser"
   if [ -n "$SERVER" ]; then setup_cmd="$setup_cmd --server $(sh_quote "$SERVER")"; fi
   printf '\n  %s→%s %s%-10s%s %s\n' "$V" "$R" "$M" "Next step" "$R" "Two steps finish the setup:"

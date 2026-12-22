@@ -1314,7 +1314,7 @@ pub async fn setup(
     if let Err(needs_tty) = require_interactive_tty("agentchat setup", json_out) {
         // A bot has no terminal. In its container the first sign-in may start without one, because
         // a person still approves it in their own browser; agentchatd decides whether it applies.
-        if no_browser && grokbot::is_hinted(&target.paths) {
+        if no_browser && grokbot::is_managed(target).await {
             return grokbot::setup_without_terminal(target, server, json_out).await;
         }
         return Err(needs_tty);
@@ -2482,8 +2482,8 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                             );
                         }
                         if grokbot::is_managed_report(&report) {
-                            for (code, line) in grokbot::doctor_lines(&target.paths) {
-                                check(true, "daemon", code, line, None);
+                            for (ok, code, line) in grokbot::doctor_lines(&target.paths) {
+                                check(ok, "daemon", code, line, None);
                             }
                         }
                         if let Some(sandbox) = report.get("sandbox") {

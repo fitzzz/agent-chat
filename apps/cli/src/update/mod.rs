@@ -33,7 +33,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentchat_brand::Brand;
-use agentchat_platform_api::AppPaths as _;
+use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
+use agentchat_platform_portable::discover_endpoint;
 use serde::Deserialize;
 
 use crate::CliError;
@@ -45,9 +46,9 @@ use crate::update::fetch::{
     validate_archive_filename, validate_remote_url,
 };
 use crate::update::manifest::{
-    InstallReceipt, InstalledReleaseMeta, PreviousInstallMeta, ReleaseVersion, TrustedReleaseKey,
-    fetch_release_manifest, fetch_remote_version, lookup_sha256sum, resolve_releases_url,
-    wall_clock_ms,
+    InstallReceipt, InstalledReleaseMeta, PreviousInstallMeta, ReleaseVersion,
+    SUPERVISOR_ON_DEMAND, TrustedReleaseKey, fetch_release_manifest, fetch_remote_version,
+    lookup_sha256sum, resolve_releases_url, wall_clock_ms,
 };
 use crate::update::progress::{UpdateProgress, format_size, use_color};
 use crate::update::report::{
@@ -493,7 +494,7 @@ async fn execute_update_with_progress(
     // interrupted crash journal BEFORE any early-return decisions (`astra-09`).
     let mut notes = Vec::new();
     let _lock = if !opts.check {
-        let lock = acquire_update_lock(&state_dir)?;
+        let lock = acquire_update_lock(&state_dir, &bin_dir)?;
         if let Some(recovery_note) = recover_journal_reconciling_daemon(
             &state_dir,
             &bin_dir,
@@ -739,7 +740,8 @@ async fn execute_update_with_progress(
     validate_install_dir(&bin_dir, explicit_bin_dir, existing_receipt.as_ref())?;
     let will_restart = !opts.no_restart && !isolated_rehearsal;
     if will_restart {
-        check_split_install_supervisor(&bin_dir, env.platform, &brand, env.runner).await?;
+        check_split_install_supervisor(&bin_dir, env.platform, &brand, env.runner, &state_dir)
+            .await?;
     }
     let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
 
@@ -813,7 +815,7 @@ async fn execute_update_with_progress(
         )));
     }
 
-    let extracted = extract_release_archive(&archive_bytes, env.platform, &brand)?;
+    let mut extracted = extract_release_archive(&archive_bytes, env.platform, &brand)?;
     for (bin_name, bin_bytes) in &extracted {
         if let Some(want_bin_sha) = expected_bin_shas.get(bin_name) {
             let got = sha256_hex(bin_bytes);
@@ -825,6 +827,14 @@ async fn execute_update_with_progress(
         }
     }
     progress.done("Verified", short_sha256(&actual_sha));
+    leave_out_unwanted_tray(
+        &mut extracted,
+        target,
+        &state_dir,
+        &bin_dir,
+        env.platform,
+        &brand,
+    );
 
     // Re-check confinement immediately before touching live binaries (`fable-20`, `astra-27`).
     refuse_if_confined(target, wall_clock_ms())?;
@@ -1020,7 +1030,7 @@ async fn execute_local_update(
     }
     let mut notes = Vec::new();
     let _lock = if !opts.check {
-        let lock = acquire_update_lock(state_dir)?;
+        let lock = acquire_update_lock(state_dir, bin_dir)?;
         if let Some(recovery_note) =
             recover_journal_reconciling_daemon(state_dir, bin_dir, isolated_rehearsal, brand, env)
                 .await?
@@ -1123,6 +1133,8 @@ async fn execute_local_update(
         verification_level = VerificationLevel::LocalSha256;
     }
 
+    leave_out_unwanted_tray(&mut found, target, state_dir, bin_dir, env.platform, brand);
+
     let (status_str, update_available, is_downgrade) = match &latest {
         Some(v) if v > current => ("update_available", true, false),
         Some(v) if v < current => ("up_to_date", false, true),
@@ -1195,7 +1207,7 @@ async fn execute_local_update(
     let swapping_daemon = found.iter().any(|(n, _)| n == &daemon_exe);
     let will_restart = !opts.no_restart && !isolated_rehearsal && swapping_daemon;
     if will_restart {
-        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner).await?;
+        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner, state_dir).await?;
     }
     let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
 
@@ -1367,7 +1379,7 @@ async fn execute_rollback(
     env: &UpdateEnv<'_>,
     progress: &UpdateProgress,
 ) -> Result<UpdateReport, CliError> {
-    let _lock = acquire_update_lock(state_dir)?;
+    let _lock = acquire_update_lock(state_dir, bin_dir)?;
     let mut notes = Vec::new();
     if let Some(recovery_note) =
         recover_journal_reconciling_daemon(state_dir, bin_dir, isolated_rehearsal, brand, env)
@@ -1392,7 +1404,7 @@ async fn execute_rollback(
 
     let will_restart = !opts.no_restart && !isolated_rehearsal;
     if will_restart {
-        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner).await?;
+        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner, state_dir).await?;
     }
     let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
     refuse_if_confined(target, wall_clock_ms())?;
@@ -2216,6 +2228,25 @@ fn restore_pre_migration_db_if_needed(
     Ok(true)
 }
 
+/// Releases always contain the tray, but installers skip it where no desktop can show one. An
+/// update must not add it there either.
+fn leave_out_unwanted_tray(
+    binaries: &mut Vec<(String, Vec<u8>)>,
+    target: &Target,
+    state_dir: &Path,
+    bin_dir: &Path,
+    platform: PlatformTarget,
+    brand: &Brand,
+) {
+    let tray = format!("{}{}", brand.bin_tray, platform.exe_suffix);
+    let runs_on_demand = InstallReceipt::supervisor(state_dir)
+        .is_some_and(|s| s == SUPERVISOR_ON_DEMAND)
+        || target.paths.read_host_profile_pin() == Some(RuntimeProfile::Grokbot);
+    if runs_on_demand && !bin_dir.join(&tray).exists() {
+        binaries.retain(|(name, _)| *name != tray);
+    }
+}
+
 #[derive(Deserialize)]
 struct ConfineMarkerExpiry {
     expires_at: u64,
@@ -2224,23 +2255,30 @@ struct ConfineMarkerExpiry {
 /// Refuses mutating updates whenever any live (non-expired) or unreadable confine marker exists,
 /// failing closed on `read_dir` errors other than `NotFound` (`fable-20`, `astra-27`).
 ///
+/// Looks beside the endpoint we were told to use and beside the one this instance's own daemon
+/// recorded, so `--endpoint` cannot point the check away from the state it protects.
+///
 /// # Errors
 /// Returns `CliError::Daemon` if an active confined peer turn is detected or marker state cannot be verified.
 pub fn refuse_if_confined(target: &Target, now_ms: u64) -> Result<(), CliError> {
     let mut dirs = Vec::new();
-    let is_device_namespace = target.endpoint.starts_with(r"\\.\")
-        || target.endpoint.starts_with(r"\\?\")
-        || target.endpoint.starts_with("//./");
-    if !is_device_namespace
-        && let Some(parent) = Path::new(&target.endpoint).parent()
-        && parent.is_absolute()
-    {
-        dirs.push(parent.join("confine"));
+    for endpoint in [
+        target.endpoint.clone(),
+        discover_endpoint(&target.paths, None),
+    ] {
+        let is_device_namespace = endpoint.starts_with(r"\\.\")
+            || endpoint.starts_with(r"\\?\")
+            || endpoint.starts_with("//./");
+        if !is_device_namespace
+            && let Some(parent) = Path::new(&endpoint).parent()
+            && parent.is_absolute()
+        {
+            dirs.push(parent.join("confine"));
+        }
     }
-    let portable = target.paths.runtime_dir().join("confine");
-    if !dirs.contains(&portable) {
-        dirs.push(portable);
-    }
+    dirs.push(target.paths.runtime_dir().join("confine"));
+    dirs.sort();
+    dirs.dedup();
 
     for dir in dirs {
         let entries = match fs::read_dir(&dir) {

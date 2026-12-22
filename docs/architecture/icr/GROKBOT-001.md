@@ -18,7 +18,7 @@ A Grokbot container runs `tini` instead of systemd, has no keychain, and holds s
 
 1. **Ring 0, `crates/policy`:** `GuardStatus::HostDelegated` with `admits_live()` and `confines_tools()`; `InboundContext.host_delegated`; `Limits::{delegated_turn_grace_s, delegated_cooling_s}` ([limits.md](../../rules/limits.md)).
 2. **Ring 1:**
-   - `crates/platform-api`: `RuntimeProfile`, `PlatformCapabilities.runtime_profile` (defaults to `Standard`), slug validators.
+   - `crates/platform-api`: `RuntimeProfile`, `PlatformCapabilities.runtime_profile` (defaults to `Standard`), slug validators, and `daemon_env`, the one list of settings an on-demand daemon may inherit.
    - `crates/ports`: `Endpoints::is_host_confined` (defaults to `false`).
    - `crates/connector-api`: `bots`, the on-disk registry and webhook format. It lives here because the daemon, the connector, and the `agentchat` command line all use it, and Rule A9 keeps the command line away from connector crates.
 3. **Ring 2:** `connectors/grokbot` (new crate); bot binding in `crates/connector-host/src/managed.rs`; hookless turns and secret fingerprints in `crates/engine` (`live.rs`, `managed.rs`); `DaemonConfig.host_secret_collector`.
@@ -34,14 +34,15 @@ I3 lets a peer request reach a live session without an owner click only under ve
 - the platform layer detected a managed container (never on a machine with systemd, whatever a pin or environment variable says);
 - the session is a registered bot of the built-in `grokbot` connector (the id is reserved, so no plugin or descriptor can claim it) and that connector is not turned off by a compat feed;
 - no coding harness, IDE, or desktop host app is in the shim's ancestry;
-- no hook was ever proven for the session in this daemon run.
+- no hook was ever proven for the session in this daemon run. Hook events for such a bot are ignored, because it has no hooks and the event must be forged.
 
-What the exception does **not** relax: no `ActGrant` is ever minted; `Handoff`, `.agentchat/policy.toml` clamps, and a session's "ask before actions" setting still hold the message for the owner, because nothing could enforce a read-only turn; hop containment, framing, budgets, and outbound scanning are unchanged.
+What the exception does **not** relax: no `ActGrant` is ever minted; `Handoff`, `.agentchat/policy.toml` clamps, and a session's "ask before actions" setting, and the owner's workspace-only reads still hold the message for the owner, because nothing could enforce a read-only turn; hop containment, framing, budgets, and outbound scanning are unchanged.
 
 What replaces the hook:
 
 - the turn ends on a timer (900 s, renewed by Agent Chat tool calls; 15 s after a reply);
-- while it lasts, every change that widens access is refused, even from a terminal, and `agentchat grokbot` refuses to change bots or webhooks;
+- while it lasts, every change that widens access is refused, even from a terminal or the tray: approving another hold, stopping the turn, unpausing, connecting a link, or widening a share. A request the owner approved counts too, until it is answered or expires. The command line's `ask`, `connect`, `share`, and `close` are refused as well, because the bot can open a terminal of its own;
+- `agentchat grokbot` checks for a turn right before it writes, after it has read its input, and beside the endpoint its own daemon recorded, whatever `--endpoint` says;
 - the container's file-backed keys, `ipc.cookie`, and webhook values are fingerprinted by the Outbound Scanner.
 
 ## Who a Shim Speaks For (Law L9)
@@ -60,7 +61,7 @@ Without the flag, a shim is accepted while at most one bot is registered. With t
 ## Known Limits
 
 - Detection is tested with simulated facts and in a Debian container built to look like a Grokbot one, not in a real Grokbot container.
-- A webhook secret set while the daemon runs is fingerprinted at the next discovery pass (at most 30 s later).
+- A webhook secret set while the daemon runs is fingerprinted before the next outbound scan. Secrets need at least 12 characters, or the scanner could not recognize them.
 - Webhooks ignore proxy settings, because a proxy would resolve the address itself and bypass the public-address check.
 - `AGENTCHAT_HOME` and `AGENTCHAT_PROFILE` move the files on every OS, but only Linux gives each profile its own socket. Do not run two profiles side by side on macOS or Windows.
-- The installers always use the default directories; they do not follow `AGENTCHAT_HOME` or `AGENTCHAT_PROFILE`.
+- An instance moved with `AGENTCHAT_HOME` or `AGENTCHAT_PROFILE` whose keys were in the Linux keychain under the shared service name does not find them under its own, and refuses to start over its database. No release has shipped these two settings.

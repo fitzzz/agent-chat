@@ -8,12 +8,15 @@ use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
     CAP_MESSAGE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams, IPC_VERSION, ShimContext,
 };
-use agentchat_platform_api::AppPaths as _;
-use agentchat_platform_portable::{PortableIpc, PortablePaths, discover_endpoint};
+use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
+use agentchat_platform_portable::{
+    PortableIpc, PortablePaths, clean_daemon_env, discover_endpoint,
+};
 use agentchat_shell::client::{DaemonClient, read_cookie};
 use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
+use crate::grokbot::is_hinted;
 use crate::update::manifest::{InstallReceipt, SUPERVISOR_ON_DEMAND};
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
@@ -213,7 +216,19 @@ async fn connect_attempt_with_json_tty(
     Ok(client)
 }
 
-/// Connects and handshakes. A popup token switches the client kind to `Popup`.
+/// Connects and handshakes with a daemon that is already running; never starts one. For the
+/// updater, which stops and restarts the daemon itself.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_existing(target: &Target) -> Result<DaemonClient, CliError> {
+    connect_attempt_with_json_tty(target, None, false)
+        .await
+        .map_err(ConnectAttemptError::into_cli)
+}
+
+/// Connects and handshakes, starting the daemon first where the install starts it on demand. A
+/// popup token switches the client kind to `Popup`.
 ///
 /// # Errors
 /// Daemon unreachable or handshake refused.
@@ -224,7 +239,7 @@ pub async fn connect(
     connect_with_json_tty(target, popup_token, false).await
 }
 
-/// Connects and handshakes, treating stdin-only TTY as interactive when `json_stdout` is `true`.
+/// Like [`connect`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
 ///
 /// # Errors
 /// Daemon unreachable or handshake refused.
@@ -233,6 +248,19 @@ pub async fn connect_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
+    connect_with(target, popup_token, json_stdout, &resolve_daemon_bin()).await
+}
+
+async fn connect_with(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+    daemon_bin: &Path,
+) -> Result<DaemonClient, CliError> {
+    // Only the daemon that issued a popup token knows it, so starting another one is no use.
+    if popup_token.is_none() && !target.explicit_endpoint && starts_on_demand(&target.paths) {
+        return connect_or_start_with(target, None, json_stdout, daemon_bin).await;
+    }
     connect_attempt_with_json_tty(target, popup_token, json_stdout)
         .await
         .map_err(ConnectAttemptError::into_cli)
@@ -261,22 +289,23 @@ const DAEMON_DISABLED_FILE: &str = "daemon.disabled";
 /// How long `agentchatd --daemonize` may take to hand over to the detached daemon.
 const DAEMONIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Asks `agentchatd --daemonize` to start the daemon with only the environment it needs, so this
-/// session's keys and tokens never reach a process that serves every session of this user. The
-/// list of what it needs lives in `apps/daemon/src/platform_select.rs`.
-const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
-
 /// Whether this install has no service manager and starts `agentchatd` when it is needed.
 fn starts_on_demand(paths: &PortablePaths) -> bool {
     InstallReceipt::supervisor(&paths.state_dir()).is_some_and(|s| s == SUPERVISOR_ON_DEMAND)
-        || paths.host_profile_path().is_file()
+        || paths.read_host_profile_pin() == Some(RuntimeProfile::Grokbot)
 }
 
-/// Requests a clean daemon environment when this install starts `agentchatd` on demand.
-/// Elsewhere the daemon keeps inheriting the caller's environment, as it always has.
-pub fn request_clean_env_if_on_demand(cmd: &mut std::process::Command) {
-    if PortablePaths::for_brand(&Brand::CURRENT).is_ok_and(|paths| starts_on_demand(&paths)) {
-        cmd.env(CLEAN_ENV_REQUEST, "1");
+/// Whether `agentchatd` must not see this session's keys and tokens: it is started by whichever
+/// session needs it first and then serves all of them. Elsewhere it inherits the caller's
+/// environment, as it always has.
+fn wants_clean_env(paths: &PortablePaths) -> bool {
+    starts_on_demand(paths) || is_hinted(paths)
+}
+
+/// Applies [`clean_daemon_env`] where [`wants_clean_env`] says so.
+pub fn clean_env_if_on_demand(cmd: &mut std::process::Command) {
+    if PortablePaths::for_brand(&Brand::CURRENT).is_ok_and(|paths| wants_clean_env(&paths)) {
+        clean_daemon_env(cmd);
     }
 }
 
@@ -300,13 +329,35 @@ fn start_decision(state_dir: &Path) -> StartDecision {
     }
 }
 
+/// Claims the start across every process of this user, with the lock the MCP shims use. `Err(())`
+/// means someone else is starting the daemon right now. `Ok(None)` means there is no state
+/// directory to coordinate in yet, where the daemon's own single-instance lock settles any race.
+fn claim_start(state_dir: &Path) -> Result<Option<std::fs::File>, ()> {
+    let locks = state_dir.join("locks");
+    if !state_dir.is_dir() || std::fs::create_dir_all(&locks).is_err() {
+        return Ok(None);
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join("daemon-start.lock"))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        _ => Ok(Some(file)),
+    }
+}
+
 /// Starts `daemon_bin` detached through `--daemonize`, falling back to a plain spawn for
 /// daemons older than v0.121, which reject that flag.
 async fn spawn_daemon(daemon_bin: &Path, clean_env: bool) {
     let command = |args: &[&str]| {
         let mut cmd = std::process::Command::new(daemon_bin);
         if clean_env {
-            cmd.env(CLEAN_ENV_REQUEST, "1");
+            clean_daemon_env(&mut cmd);
         }
         cmd.args(args)
             .stdin(std::process::Stdio::null())
@@ -351,6 +402,15 @@ pub async fn connect_or_start_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
+    connect_or_start_with(target, popup_token, json_stdout, &resolve_daemon_bin()).await
+}
+
+async fn connect_or_start_with(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+    daemon_bin: &Path,
+) -> Result<DaemonClient, CliError> {
     match connect_attempt_with_json_tty(target, popup_token.clone(), json_stdout).await {
         Ok(client) => return Ok(client),
         Err(ConnectAttemptError::Rejected(err)) => return Err(err),
@@ -361,11 +421,17 @@ pub async fn connect_or_start_with_json_tty(
         }
     }
 
-    let daemon_bin = resolve_daemon_bin();
     let state_dir = target.paths.state_dir();
-    match start_decision(&state_dir) {
-        StartDecision::Spawn => spawn_daemon(&daemon_bin, starts_on_demand(&target.paths)).await,
-        StartDecision::WaitForUpdate => {}
+    // Held until the daemon listens, so other processes wait for it instead of starting more.
+    let _claim = match start_decision(&state_dir) {
+        StartDecision::Spawn => match claim_start(&state_dir) {
+            Ok(claim) => {
+                spawn_daemon(daemon_bin, wants_clean_env(&target.paths)).await;
+                claim
+            }
+            Err(()) => None,
+        },
+        StartDecision::WaitForUpdate => None,
         StartDecision::Disabled => {
             return Err(CliError::Daemon(format!(
                 "{} is not running and automatic start is turned off (delete {} to turn it back on)",
@@ -373,7 +439,7 @@ pub async fn connect_or_start_with_json_tty(
                 state_dir.join(DAEMON_DISABLED_FILE).display()
             )));
         }
-    }
+    };
 
     let mut last_err = None;
     for _ in 0..30 {
@@ -821,8 +887,124 @@ mod tests {
         std::fs::write(&receipt, r#"{"supervisor":"on_demand"}"#).unwrap();
         assert!(starts_on_demand(&paths));
         std::fs::write(&receipt, "{}").unwrap();
-        std::fs::write(paths.host_profile_path(), "{}").unwrap();
-        assert!(starts_on_demand(&paths));
+        for (pin, want) in [
+            ("{}", false),
+            (r#"{"runtime_profile":"standard"}"#, false),
+            (r#"{"runtime_profile":"grokbot"}"#, true),
+        ] {
+            std::fs::write(paths.host_profile_path(), pin).unwrap();
+            assert_eq!(starts_on_demand(&paths), want, "{pin}");
+        }
+    }
+
+    /// A stopped daemon whose binary is a script that logs its arguments and environment to
+    /// `spawns.log`, exiting with `daemonize_exit` under `--daemonize`.
+    #[cfg(unix)]
+    fn stopped_daemon(
+        root: &Path,
+        supervisor: &str,
+        daemonize_exit: i32,
+    ) -> (Target, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let paths = PortablePaths::rooted(root);
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(
+            InstallReceipt::path(&paths.state_dir()),
+            format!(r#"{{"supervisor":"{supervisor}"}}"#),
+        )
+        .unwrap();
+        let (bin, log) = (root.join("agentchatd"), root.join("spawns.log"));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n{{ echo \"start ${{1:-plain}}\"; env; }} >> '{}'\n[ $# -eq 0 ] || exit {daemonize_exit}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = Target {
+            endpoint: paths.daemon_socket_name(),
+            paths,
+            cookie: Some("00".repeat(32)),
+            explicit_endpoint: false,
+        };
+        (target, bin, log)
+    }
+
+    #[cfg(unix)]
+    fn starts(log: &Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("start "))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_starts_a_stopped_daemon_only_where_it_runs_on_demand() {
+        let started = async |supervisor: &str, prepare: &dyn Fn(&mut Target)| {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut target, bin, log) = stopped_daemon(dir.path(), supervisor, 0);
+            prepare(&mut target);
+            connect_with(&target, None, false, &bin).await.unwrap_err();
+            starts(&log)
+        };
+        let nothing = |_: &mut Target| {};
+        let disabled = |t: &mut Target| {
+            std::fs::write(t.paths.state_dir().join(DAEMON_DISABLED_FILE), "").unwrap();
+        };
+        let explicit = |t: &mut Target| t.explicit_endpoint = true;
+        let (on_demand, standard, disabled, explicit) = tokio::join!(
+            started(SUPERVISOR_ON_DEMAND, &nothing),
+            started("systemd-user", &nothing),
+            started(SUPERVISOR_ON_DEMAND, &disabled),
+            started(SUPERVISOR_ON_DEMAND, &explicit),
+        );
+        assert_eq!((on_demand, standard, disabled, explicit), (1, 0, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_waits_while_an_update_or_another_process_starts_the_daemon() {
+        for name in ["self-update.lock", "daemon-start.lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (target, bin, log) = stopped_daemon(dir.path(), SUPERVISOR_ON_DEMAND, 0);
+            let locks = target.paths.state_dir().join("locks");
+            std::fs::create_dir_all(&locks).unwrap();
+            let lock = std::fs::File::create(locks.join(name)).unwrap();
+            lock.try_lock().unwrap();
+            connect_with(&target, None, false, &bin).await.unwrap_err();
+            assert_eq!(starts(&log), 0, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_on_demand_daemon_never_sees_the_callers_other_variables() {
+        // Cargo sets this for every test, so it stands in for a session's own key.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let (_, bin, log) = stopped_daemon(dir.path(), SUPERVISOR_ON_DEMAND, 2);
+        for (clean, want) in [(true, 0), (false, 2)] {
+            let _ = std::fs::remove_file(&log);
+            spawn_daemon(&bin, clean).await;
+            // `env` prints after the start line, so wait for the plain start's whole block.
+            let mut seen = String::new();
+            for _ in 0..200 {
+                seen = std::fs::read_to_string(&log).unwrap_or_default();
+                if seen.matches("\nPATH=").count() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            seen = std::fs::read_to_string(&log).unwrap_or(seen);
+            assert_eq!(starts(&log), 2, "--daemonize, then the plain fallback");
+            assert_eq!(seen.matches("CARGO_MANIFEST_DIR=").count(), want, "{seen}");
+        }
     }
 
     #[cfg(unix)]

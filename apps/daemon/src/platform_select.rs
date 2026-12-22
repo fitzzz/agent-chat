@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use agentchat_brand::Brand;
+use agentchat_platform_api::daemon_env::{CLEAN_ENV_REQUEST, RUNTIME_DIR_HANDOFF, daemon_env};
 use agentchat_platform_api::{DaemonPlatform, PlatformError};
 
 #[cfg(target_os = "linux")]
@@ -202,97 +203,20 @@ pub async fn terminate_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Set by the CLI and the MCP shim when they start the daemon on demand: give it only
-/// [`DAEMON_ENV_ALLOWLIST`] instead of everything their own session carries.
-const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
+/// Per-user runtime directory; the platform layer reads the socket location and systemd from it.
+const RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
 
-/// Environment an on-demand daemon starts with. It outlives the session that starts it and
-/// serves every other session of this user, so that session's keys and tokens stay behind.
-/// The install scripts carry the same list for the start they do themselves.
-const DAEMON_ENV_ALLOWLIST: &[&str] = &[
-    // Where the daemon keeps its files and finds the desktop.
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    "XDG_CURRENT_DESKTOP",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "XAUTHORITY",
-    "TERMINAL",
-    // Windows equivalents.
-    "SystemRoot",
-    "USERPROFILE",
-    "USERNAME",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "TEMP",
-    "TMP",
-    // Where the host apps it talks to live.
-    "CODEX_HOME",
-    "PASEO_HOME",
-    // TLS roots.
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    // Our own settings that hold no credentials.
-    "AGENTCHAT_HOME",
-    "AGENTCHAT_PROFILE",
-    "AGENTCHAT_RUNTIME_PROFILE",
-    "AGENTCHAT_SECRET_STORE",
-    "AGENTCHAT_SERVER",
-    "AGENTCHAT_ALLOW_INSECURE_HTTP",
-    "AGENTCHAT_DEVICE_NAME",
-    "AGENTCHAT_LOG",
-    "AGENTCHAT_RELAY_ONLY",
-];
-
-/// Proxy settings, passed on only when they carry no `user:password@`.
-const DAEMON_PROXY_ENV: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
-
-/// Host markers the platform layer only tests for presence; their values are never passed on.
-const DAEMON_PRESENCE_ENV: &[&str] = &["GROKBOT_SANDBOX", "GROKBOT_BOX_ID", "XAI_BOT_ID"];
-
-/// Replaces `cmd`'s environment with the allowlisted part of the one `lookup` reads.
+/// Replaces `cmd`'s environment with the part of the one `lookup` reads that a daemon may keep.
 fn scrub_daemon_env(
     cmd: &mut std::process::Command,
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    let get = |name: &str| lookup(name).filter(|v| !v.is_empty());
-    cmd.env_clear();
-    for name in DAEMON_ENV_ALLOWLIST {
-        if let Some(value) = get(name) {
-            cmd.env(name, value);
-        }
-    }
-    for name in DAEMON_PROXY_ENV {
-        if let Some(value) = get(name).filter(|v| !v.to_string_lossy().contains('@')) {
-            cmd.env(name, value);
-        }
-    }
-    for name in DAEMON_PRESENCE_ENV {
-        if get(name).is_some() {
-            cmd.env(name, "1");
-        }
+    let runtime = [RUNTIME_DIR, RUNTIME_DIR_HANDOFF]
+        .into_iter()
+        .find_map(|name| lookup(name).filter(|v| !v.is_empty()));
+    cmd.env_clear().envs(daemon_env(lookup));
+    if let Some(dir) = runtime {
+        cmd.env(RUNTIME_DIR, dir);
     }
 }
 
@@ -489,6 +413,7 @@ mod tests {
                 "HTTPS_PROXY" => "http://user:secret@proxy:8080",
                 "HTTP_PROXY" => "http://proxy:8080",
                 "XAI_BOT_ID" => "bot-secret",
+                "AGENTCHAT_DAEMON_RUNTIME_DIR" => "/run/user/7",
                 _ => return None,
             };
             Some(value.into())
@@ -503,6 +428,7 @@ mod tests {
             ("HTTP_PROXY", "http://proxy:8080"),
             ("PATH", "/usr/bin"),
             ("XAI_BOT_ID", "1"),
+            ("XDG_RUNTIME_DIR", "/run/user/7"),
         ];
         assert_eq!(
             env,

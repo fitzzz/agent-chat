@@ -115,6 +115,9 @@ function checkCore({ dynamic, versions, symbols }, floor) {
 }
 
 function checkStatic({ dynamic }) {
+  if (!/There is no dynamic section|Dynamic section at offset/i.test(dynamic)) {
+    return ['could not read its dynamic section from readelf'];
+  }
   return parseNeeded(dynamic).map((lib) => `links ${lib} but must be static (build it with CGO_ENABLED=0)`);
 }
 
@@ -197,7 +200,12 @@ function selfTest() {
     ['unreadable output', core({ versions: '' }), /could not read/],
     ['unreadable symbols', core({ symbols: '' }), /could not read/],
     ['a static installer', checkStatic({ dynamic: 'There is no dynamic section in this file.' }), null],
-    ['a dynamic installer', checkStatic({ dynamic: dynamic('libc.so.6') }), /must be static/],
+    [
+      'a dynamic installer',
+      checkStatic({ dynamic: `Dynamic section at offset 0x2df0 contains 1 entry:\n${dynamic('libc.so.6')}` }),
+      /must be static/,
+    ],
+    ['unreadable static output', checkStatic({ dynamic: '' }), /could not read/],
     ['a missing file', checkFile('agentchat', join(ROOT, 'no-such-binary'), floor), /is missing/],
     ['a file that is not a program', checkFile('agentchat', FLOOR_FILE, floor), /could not be read/],
     ['2.4 against 2.36', isNewer('2.4', '2.36') ? ['newer'] : [], null],

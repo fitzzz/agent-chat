@@ -121,7 +121,7 @@ if [ "${AGENTCHAT_RELEASE_SMOKE_DEBIAN:-0}" = "1" ]; then
     sh -euc 'ver="$1"; shift
       for bin in "$@"; do
         got="$("/release/$bin" --version)"
-        case "$got" in "$bin $ver"*) ;; *) echo "build-release: $bin on Debian 12 reported: $got" >&2; exit 1 ;; esac
+        case "$got" in "$bin $ver" | "$bin $ver "*) ;; *) echo "build-release: $bin on Debian 12 reported: $got" >&2; exit 1 ;; esac
       done' smoke "$VER" agentchat agentchatd agentchat-mcp agentchat-install
 fi
 

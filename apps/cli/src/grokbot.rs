@@ -69,16 +69,20 @@ pub fn is_managed_report(report: &Value) -> bool {
     report.get("runtime_profile").and_then(Value::as_str) == Some("grokbot")
 }
 
-/// The daemon's verdict when it is running, the hint otherwise.
-async fn require_managed(target: &Target) -> Result<(), CliError> {
-    let managed = match connect(target, None).await {
+/// The daemon's verdict when it is running, the hint otherwise. The daemon also recognizes a
+/// container that no installer has pinned.
+pub async fn is_managed(target: &Target) -> bool {
+    match connect(target, None).await {
         Ok(client) => client
             .request::<_, Value>("daemon.doctor", &json!({}))
             .await
             .is_ok_and(|report| is_managed_report(&report)),
         Err(_) => is_hinted(&target.paths),
-    };
-    if managed {
+    }
+}
+
+async fn require_managed(target: &Target) -> Result<(), CliError> {
+    if is_managed(target).await {
         Ok(())
     } else {
         Err(CliError::Usage(
@@ -87,30 +91,30 @@ async fn require_managed(target: &Target) -> Result<(), CliError> {
     }
 }
 
-fn wake_label(registry: &BotRegistry, bot: &str) -> &'static str {
+/// How a bot is woken, and whether that works.
+fn wake_label(registry: &BotRegistry, bot: &str) -> (bool, &'static str) {
     match registry.webhook(bot) {
-        Ok(Some(_)) => "woken by its webhook",
-        Ok(None) => "reads messages on its next turn or while listening",
-        Err(_) => "has a damaged webhook; set it again",
+        Ok(None) => (true, "reads messages on its next turn or while listening"),
+        Ok(Some(hook)) if hook.validate().is_ok() => (true, "woken by its webhook"),
+        Ok(Some(_)) | Err(_) => (false, "has a damaged webhook; set it again"),
     }
 }
 
-/// Extra `doctor` lines for a managed container: `(code, line)`.
+/// Extra `doctor` lines for a managed container: `(ok, code, line)`.
 #[must_use]
-pub fn doctor_lines(paths: &PortablePaths) -> Vec<(&'static str, String)> {
+pub fn doctor_lines(paths: &PortablePaths) -> Vec<(bool, &'static str, String)> {
     let registry = BotRegistry::new(&paths.state_dir());
     let mut lines = vec![(
+        true,
         "grokbot_container",
         "Grokbot container: tool permissions are handled by the bot's own host".to_string(),
     )];
     match registry.list() {
         Ok(bots) => lines.extend(bots.iter().map(|bot| {
-            (
-                "grokbot_bot",
-                format!("bot {bot}: {}", wake_label(&registry, bot)),
-            )
+            let (ok, label) = wake_label(&registry, bot);
+            (ok, "grokbot_bot", format!("bot {bot}: {label}"))
         })),
-        Err(e) => lines.push(("grokbot_bots", e.to_string())),
+        Err(e) => lines.push((false, "grokbot_bots", e.to_string())),
     }
     lines
 }
@@ -141,11 +145,14 @@ fn read_webhook(input: &mut dyn std::io::Read) -> Result<BotWebhook, CliError> {
     parse_webhook(&raw)
 }
 
+/// `allow_change` runs right before anything is written, after all input was read: a turn may start
+/// while `set-webhook` waits for its input.
 fn apply(
     registry: &BotRegistry,
     command: &GrokbotCommand,
     input: &mut dyn std::io::Read,
     out: &mut dyn std::io::Write,
+    allow_change: &dyn Fn() -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let text = match command {
         GrokbotCommand::Status | GrokbotCommand::List => {
@@ -154,7 +161,7 @@ fn apply(
                 .iter()
                 .map(|bot| match command {
                     GrokbotCommand::List => bot.clone(),
-                    _ => format!("{bot}: {}", wake_label(registry, bot)),
+                    _ => format!("{bot}: {}", wake_label(registry, bot).1),
                 })
                 .collect();
             if lines.is_empty() {
@@ -164,6 +171,7 @@ fn apply(
             }
         }
         GrokbotCommand::Add { bot } => {
+            allow_change()?;
             let added = registry.add(bot).map_err(bot_err)?;
             format!(
                 "{} {bot}. Its MCP server command is:\n  {} --grokbot={bot}",
@@ -172,6 +180,7 @@ fn apply(
             )
         }
         GrokbotCommand::Remove { bot } => {
+            allow_change()?;
             if !registry.remove(bot).map_err(bot_err)? {
                 return Err(CliError::Usage(format!("no bot named {bot}")));
             }
@@ -179,10 +188,12 @@ fn apply(
         }
         GrokbotCommand::SetWebhook { bot, .. } => {
             let webhook = read_webhook(input)?;
+            allow_change()?;
             registry.set_webhook(bot, &webhook).map_err(bot_err)?;
             format!("{bot} is now woken by its webhook.")
         }
         GrokbotCommand::ClearWebhook { bot } => {
+            allow_change()?;
             if registry.clear_webhook(bot).map_err(bot_err)? {
                 format!("{bot} is no longer woken by a webhook.")
             } else {
@@ -195,19 +206,22 @@ fn apply(
 
 pub async fn run(target: &Target, command: GrokbotCommand) -> Result<(), CliError> {
     require_managed(target).await?;
-    let changes = !matches!(command, GrokbotCommand::Status | GrokbotCommand::List);
-    if changes && refuse_if_confined(target, wall_clock_ms()).is_err() {
-        // A teammate's message must not be able to redirect a bot's wake-ups.
-        return Err(CliError::Daemon(
-            "a bot is handling a connected message; try again when it finishes".to_string(),
-        ));
-    }
     apply(
         &BotRegistry::new(&target.paths.state_dir()),
         &command,
         &mut std::io::stdin().lock(),
         &mut std::io::stdout(),
+        &|| refuse_during_a_turn(target),
     )
+}
+
+/// A teammate's message must not be able to redirect a bot's wake-ups.
+fn refuse_during_a_turn(target: &Target) -> Result<(), CliError> {
+    refuse_if_confined(target, wall_clock_ms()).map_err(|_| {
+        CliError::Daemon(
+            "a bot is handling a connected message; try again when it finishes".to_string(),
+        )
+    })
 }
 
 /// First-time sign-in without a terminal. Prints a link and a code for a person to confirm in
@@ -219,6 +233,16 @@ pub async fn setup_without_terminal(
 ) -> Result<(), CliError> {
     let client = connect_or_start(target, None).await?;
     sign_in(&client, server, json_out, &mut std::io::stdout()).await
+}
+
+/// Whether two server addresses are the same apart from letter case in the scheme and host, and
+/// a slash at the end.
+fn same_server(a: &str, b: &str) -> bool {
+    let normal = |raw: &str| {
+        let raw = raw.trim().trim_end_matches('/');
+        url::Url::parse(raw).map_or_else(|_| raw.to_string(), String::from)
+    };
+    normal(a) == normal(b)
 }
 
 async fn sign_in(
@@ -245,8 +269,10 @@ async fn sign_in(
     };
 
     let before = status().await?;
-    if before.connected && server.is_none() {
-        let url = before.server_url.unwrap_or_default();
+    let current = before.server_url.as_deref().unwrap_or_default();
+    // The installer prints a command that names the server, and running it again must be harmless.
+    if before.connected && server.as_deref().is_none_or(|s| same_server(s, current)) {
+        let url = current;
         return say(
             json!({ "event": "already_signed_in", "server": url }),
             format!("Already connected to {url}."),
@@ -311,6 +337,7 @@ mod tests {
             &command,
             &mut input.as_bytes(),
             &mut out,
+            &|| Ok(()),
         )?;
         Ok(String::from_utf8(out).unwrap())
     }
@@ -339,10 +366,11 @@ mod tests {
         set("https://hooks.example.com/SECRET\n").unwrap();
         let status = call(&paths, GrokbotCommand::Status, "").unwrap();
         assert_eq!(status, "it-bot: woken by its webhook\n");
-        set(r#"{"url":"https://hooks.example.com/SECRET","bearer":"SECRET","hmac_secret":"SECRET"}"#)
+        set(r#"{"url":"https://hooks.example.com/SECRET","bearer":"SECRET_TOKEN_01","hmac_secret":"SECRET_HMAC_001"}"#)
             .unwrap();
         for bad in [
             "",
+            r#"{"url":"https://hooks.example.com/SECRET","bearer":"SECRET"}"#,
             "http://hooks.example.com/SECRET",
             "https://10.0.0.1/SECRET",
             r#"{"link":"SECRET"}"#,
@@ -353,7 +381,7 @@ mod tests {
         }
         let lines = doctor_lines(&paths);
         assert_eq!(lines.len(), 2);
-        assert!(lines.iter().all(|(_, l)| !l.contains("SECRET")));
+        assert!(lines.iter().all(|(ok, _, l)| *ok && !l.contains("SECRET")));
 
         let clear = || GrokbotCommand::ClearWebhook { bot: bot("it-bot") };
         assert!(call(&paths, clear(), "").unwrap().contains("no longer"));
@@ -362,8 +390,93 @@ mod tests {
         assert!(call(&paths, GrokbotCommand::Remove { bot: bot("it-bot") }, "").is_err());
     }
 
+    #[test]
+    fn doctor_reports_a_damaged_list_or_webhook() {
+        let (_dir, paths) = paths();
+        call(&paths, GrokbotCommand::Add { bot: bot("it-bot") }, "").unwrap();
+        let dir = paths.state_dir().join("grokbot");
+        std::fs::create_dir_all(dir.join("webhooks")).unwrap();
+        for damaged in [r#"{"url":"http://hooks.example.com/SECRET"}"#, "{"] {
+            std::fs::write(dir.join("webhooks/it-bot.json"), damaged).unwrap();
+            let lines = doctor_lines(&paths);
+            let (ok, code, line) = &lines[1];
+            assert_eq!((*ok, *code), (false, "grokbot_bot"));
+            assert!(
+                line.contains("damaged") && !line.contains("SECRET"),
+                "{line}"
+            );
+        }
+        std::fs::write(dir.join("bots.json"), "[]").unwrap();
+        let lines = doctor_lines(&paths);
+        assert_eq!((lines[1].0, lines[1].1), (false, "grokbot_bots"));
+    }
+
+    #[test]
+    fn a_turn_that_starts_while_set_webhook_reads_its_input_blocks_it() {
+        /// Input whose arrival coincides with the start of a turn.
+        struct TurnStarts<'a>(&'a std::path::Path, &'a [u8]);
+        impl std::io::Read for TurnStarts<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::fs::create_dir_all(self.0)?;
+                let marker = json!({ "expires_at": wall_clock_ms() + 60_000 }).to_string();
+                std::fs::write(self.0.join("turn.json"), marker)?;
+                self.1.read(buf)
+            }
+        }
+        let (dir, paths) = paths();
+        call(&paths, GrokbotCommand::Add { bot: bot("it-bot") }, "").unwrap();
+        // The daemon listens somewhere the portable paths do not know, and the caller names an
+        // endpoint of its own.
+        let live = dir.path().join("live");
+        std::fs::write(
+            paths.state_dir().join("daemon.endpoint"),
+            live.join("daemon.sock").to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let target = Target {
+            endpoint: dir
+                .path()
+                .join("fake/daemon.sock")
+                .to_string_lossy()
+                .into_owned(),
+            paths: paths.clone(),
+            cookie: None,
+            explicit_endpoint: true,
+        };
+        let registry = BotRegistry::new(&paths.state_dir());
+        let set = |input: &mut dyn std::io::Read| {
+            apply(
+                &registry,
+                &GrokbotCommand::SetWebhook {
+                    bot: bot("it-bot"),
+                    stdin: true,
+                },
+                input,
+                &mut Vec::new(),
+                &|| refuse_during_a_turn(&target),
+            )
+        };
+        let url = b"https://hooks.example.com/x";
+        let err = set(&mut TurnStarts(&live.join("confine"), url)).unwrap_err();
+        assert!(
+            err.to_string().contains("handling a connected message"),
+            "{err}"
+        );
+        assert_eq!(registry.webhook("it-bot").unwrap(), None);
+        std::fs::remove_dir_all(&live).unwrap();
+        set(&mut &url[..]).unwrap();
+        assert!(registry.webhook("it-bot").unwrap().is_some());
+    }
+
     /// Answers the calls a first sign-in makes; `connected` turns true on the third status.
     async fn fake_daemon(endpoint: String) -> tokio::task::JoinHandle<Vec<String>> {
+        fake_daemon_connected_after(endpoint, 2).await
+    }
+
+    async fn fake_daemon_connected_after(
+        endpoint: String,
+        waits: usize,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
         use agentchat_ipc_contract::{JsonRpcRequest, JsonRpcResponse};
         use agentchat_platform_api::LocalIpc as _;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -382,7 +495,8 @@ mod tests {
                     "daemon.status" => {
                         statuses += 1;
                         json!({
-                            "running": true, "connected": statuses > 2, "server_url": null,
+                            "running": true, "connected": statuses > waits,
+                            "server_url": (statuses > waits).then_some("https://chat.example.com"),
                             "active_sessions": 0, "pending_holds": 0, "paused": false,
                         })
                     }
@@ -395,9 +509,11 @@ mod tests {
                         "verification_uri": "https://chat.example.com/link",
                         "expires_in_s": 60, "interval_s": 1,
                     }),
+                    "daemon.hello" => json!({ "ipc_version": 1, "view_contract": 1 }),
+                    "daemon.doctor" => json!({ "runtime_profile": "grokbot" }),
                     other => panic!("unexpected call {other}"),
                 };
-                let done = statuses > 2;
+                let done = statuses > waits;
                 seen.push(req.method);
                 let mut reply = serde_json::to_vec(&JsonRpcResponse {
                     jsonrpc: "2.0".into(),
@@ -445,6 +561,54 @@ mod tests {
                 ["daemon.status", "setup.set_server", "setup.start_login"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_to_the_same_server_changes_nothing() {
+        for server in [
+            None,
+            Some("https://chat.example.com/"),
+            Some("HTTPS://Chat.Example.com"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = dir.path().join("d.sock").to_string_lossy().into_owned();
+            let daemon = fake_daemon_connected_after(endpoint.clone(), 0).await;
+            let client =
+                DaemonClient::connect(&agentchat_platform_portable::PortableIpc, &endpoint)
+                    .await
+                    .unwrap();
+            let mut out = Vec::new();
+            sign_in(&client, server.map(Into::into), false, &mut out)
+                .await
+                .unwrap();
+            let shown = String::from_utf8(out).unwrap();
+            assert_eq!(shown, "Already connected to https://chat.example.com.\n");
+            assert_eq!(daemon.await.unwrap(), ["daemon.status"]);
+        }
+        assert!(!same_server(
+            "https://chat.example.com",
+            "https://chat.example.com:8443"
+        ));
+        assert!(!same_server(
+            "https://chat.example.com/a",
+            "https://chat.example.com/A"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_running_daemon_can_vouch_for_a_container_nobody_pinned() {
+        let (dir, paths) = paths();
+        let endpoint = dir.path().join("d.sock").to_string_lossy().into_owned();
+        let target = Target {
+            endpoint: endpoint.clone(),
+            paths,
+            cookie: Some("00".repeat(32)),
+            explicit_endpoint: true,
+        };
+        assert!(!is_managed(&target).await);
+        let _daemon = fake_daemon(endpoint).await;
+        assert!(!is_hinted(&target.paths));
+        assert!(is_managed(&target).await);
     }
 
     #[test]

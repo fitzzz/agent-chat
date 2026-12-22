@@ -94,19 +94,27 @@ impl FsOps for RealFsOps {
     }
 }
 
-/// Exclusive advisory lock guard over `<state_dir>/locks/self-update.lock`.
+/// Exclusive advisory lock guard over `<state_dir>/locks/self-update.lock` and, where it exists,
+/// the binary directory.
 #[derive(Debug)]
 pub struct UpdateLockGuard {
-    _file: File,
+    _state: File,
+    _bin_dir: Option<File>,
 }
 
-/// Acquires `<state_dir>/locks/self-update.lock` exclusively via portable `File::try_lock()`,
-/// retrying briefly (`<= 500ms`) so transient shared hook lock probes never cause spurious
-/// failures (`fable-23`).
+/// Held while binaries in a directory change. Profiles keep their state apart but share binaries.
+const BIN_DIR_LOCK_FILE: &str = ".agentchat-update.lock";
+
+/// Acquires `<state_dir>/locks/self-update.lock` and `<bin_dir>/.agentchat-update.lock`
+/// exclusively via portable `File::try_lock()`, retrying briefly (`<= 500ms`) so transient shared
+/// hook lock probes never cause spurious failures (`fable-23`).
+///
+/// A binary directory that does not exist or that we may not write to is not locked: this update
+/// cannot change anything in it.
 ///
 /// # Errors
-/// Returns `CliError::Io` when another update process holds the lock or the lockfile cannot be opened.
-pub fn acquire_update_lock(state_dir: &Path) -> Result<UpdateLockGuard, CliError> {
+/// Returns `CliError::Io` when another update process holds a lock or a lockfile cannot be opened.
+pub fn acquire_update_lock(state_dir: &Path, bin_dir: &Path) -> Result<UpdateLockGuard, CliError> {
     let locks_dir = state_dir.join("locks");
     fs::create_dir_all(&locks_dir).map_err(|e| {
         CliError::Io(format!(
@@ -114,30 +122,61 @@ pub fn acquire_update_lock(state_dir: &Path) -> Result<UpdateLockGuard, CliError
             locks_dir.display()
         ))
     })?;
-    let lock_path = locks_dir.join("self-update.lock");
-    let file = OpenOptions::new()
+    let state_lock = locks_dir.join("self-update.lock");
+    let state = open_lock_file(&state_lock)
+        .map_err(|e| CliError::Io(format!("open {}: {e}", state_lock.display())))?;
+    lock_or_refuse(&state, &state_lock)?;
+
+    let bin_lock = bin_dir.join(BIN_DIR_LOCK_FILE);
+    let bin_dir = match open_lock_file(&bin_lock) {
+        Ok(file) => {
+            lock_or_refuse(&file, &bin_lock)?;
+            Some(file)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(CliError::Io(format!("open {}: {e}", bin_lock.display()))),
+    };
+    Ok(UpdateLockGuard {
+        _state: state,
+        _bin_dir: bin_dir,
+    })
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| CliError::Io(format!("open {}: {e}", lock_path.display())))?;
+        .open(path)
+}
+
+fn lock_or_refuse(file: &File, path: &Path) -> Result<(), CliError> {
     let mut attempts = 0u32;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(UpdateLockGuard { _file: file }),
+            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 attempts += 1;
                 if attempts >= UPDATE_LOCK_MAX_ATTEMPTS {
                     return Err(CliError::Io(format!(
                         "another `agentchat update` is already running (lock held on {})",
-                        lock_path.display()
+                        path.display()
                     )));
                 }
                 std::thread::sleep(UPDATE_LOCK_RETRY_STEP);
             }
             Err(TryLockError::Error(err)) => {
-                return Err(CliError::Io(format!("lock {}: {err}", lock_path.display())));
+                return Err(CliError::Io(format!("lock {}: {err}", path.display())));
             }
         }
     }

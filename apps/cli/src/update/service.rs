@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::CliError;
-use crate::ipc::{Target, connect};
+use crate::ipc::{Target, connect_existing};
 use crate::update::manifest::{InstallReceipt, ReleaseVersion, SUPERVISOR_ON_DEMAND};
 use crate::update::report::{ConnectedShimReport, RestartAdvisory};
 use crate::update::swap::canonicalize_install_path;
@@ -75,7 +75,7 @@ impl CommandRunner for RealCommandRunner {
         // to a legacy `<= v0.120` daemon that rejects `--daemonize`.
         let command = || {
             let mut cmd = std::process::Command::new(program);
-            crate::ipc::request_clean_env_if_on_demand(&mut cmd);
+            crate::ipc::clean_env_if_on_demand(&mut cmd);
             cmd
         };
         if let Ok(status) = command()
@@ -209,7 +209,7 @@ pub trait DaemonRpc: Send + Sync {
     fn shutdown(&self, reason: &str, drain_ms: u32) -> BoxFuture<'_, Result<Value, RpcError>>;
 }
 
-/// Real `DaemonRpc` backed by `crate::ipc::connect` (strictly read-only on `status`: never spawns).
+/// Real `DaemonRpc` backed by `crate::ipc::connect_existing`: it never starts a daemon.
 #[derive(Clone, Debug)]
 pub struct IpcDaemonRpc {
     target: Target,
@@ -227,7 +227,7 @@ impl IpcDaemonRpc {
         // Re-read `state_dir/daemon.endpoint` on every call so restarts with rotated endpoints
         // are picked up seamlessly (`carbon-06`).
         let refreshed = self.target.refreshed_endpoint();
-        let client = connect(&refreshed, None)
+        let client = connect_existing(&refreshed)
             .await
             .map_err(|e| RpcError::Unavailable(e.to_string()))?;
         client
@@ -639,6 +639,7 @@ pub async fn check_split_install_supervisor(
     platform: PlatformTarget,
     brand: &Brand,
     runner: &dyn CommandRunner,
+    state_dir: &Path,
 ) -> Result<(), CliError> {
     let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
     let daemon_path = bin_dir.join(&daemon_exe);
@@ -647,7 +648,7 @@ pub async fn check_split_install_supervisor(
     match platform.os {
         "linux" => {
             let daemon_unit = format!("{}.service", brand.bin_daemon);
-            if systemd_user_available(runner, None).await {
+            if systemd_user_available(runner, Some(&state_dir.join("daemon.lock"))).await {
                 let unit_cat = runner
                     .run(
                         "systemctl",
@@ -1491,6 +1492,15 @@ mod tests {
             Some(&state.path().join("daemon.lock")),
         )
         .await;
+        check_split_install_supervisor(
+            Path::new("/opt/bin"),
+            LINUX,
+            &Brand::CURRENT,
+            &runner,
+            state.path(),
+        )
+        .await
+        .unwrap();
         assert!(runner.ran.lock().unwrap().is_empty());
     }
 

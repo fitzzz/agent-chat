@@ -132,6 +132,12 @@ impl CliOptions {
                         opts.park_background = false;
                     }
                 },
+                "--grokbot" => {
+                    return Err(
+                        "--grokbot needs a bot name in the same argument, as in --grokbot=it-bot"
+                            .into(),
+                    );
+                }
                 s if s.starts_with("--grokbot=") => {
                     let slug = &s["--grokbot=".len()..];
                     if !is_bot_slug(slug) {
@@ -268,10 +274,9 @@ mod tests {
         }
         assert!(parse(&["--grokbot=a", "--grokbot=a"]).is_ok());
         assert!(parse(&["--grokbot=a", "--grokbot=b"]).is_err());
-        // Only the single-token form exists, so a bare flag never eats the next argument.
-        let bare = parse(&["--grokbot", "--claude-channel"]).unwrap();
-        assert_eq!(bare.grokbot_slug, None);
-        assert!(bare.claude_channel);
+        // Only the single-token form exists. Ignoring a separate name would run this bot unnamed.
+        let err = parse(&["agentchat-mcp", "--grokbot", "it-bot"]).unwrap_err();
+        assert!(err.contains("--grokbot=it-bot"), "{err}");
     }
 
     #[test]

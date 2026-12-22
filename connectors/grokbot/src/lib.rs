@@ -38,6 +38,8 @@ pub const DOORBELL_SCHEMA: &str = "agentchat.doorbell.v1";
 
 const MANIFEST_TOML: &str = include_str!("../connector.toml");
 const MAX_HTTP_TIMEOUT_MS: u64 = 5_000;
+/// Pause before the one retry of a ring that nobody is waiting for.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Mirrors `agentchat_connector_host::graph::META_WAKE_SUPPRESSED`.
 const META_WAKE_SUPPRESSED: &str = "wake_suppressed";
 
@@ -98,7 +100,7 @@ impl Door for LocalDoor {
                     .into_iter()
                     .map(|slug| {
                         // A damaged webhook costs that bot its door, not its identity.
-                        let webhook = matches!(self.registry.webhook(&slug), Ok(Some(_)));
+                        let webhook = matches!(self.registry.webhook(&slug), Ok(Some(hook)) if hook.validate().is_ok());
                         json!({ "slug": slug, "webhook": webhook })
                     })
                     .collect::<Vec<_>>();
@@ -135,6 +137,19 @@ fn map_err(e: DoorError) -> ConnectorError {
         DoorError::Timeout => ConnectorError::Timeout,
         DoorError::Uncertain(m) | DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
         DoorError::Drift(m) => ConnectorError::Drift(m),
+    }
+}
+
+impl DoorError {
+    /// The bot was certainly not woken.
+    fn not_woken(&self) -> bool {
+        matches!(self, Self::Unreachable(_) | Self::Rejected { .. })
+    }
+
+    /// Not woken, for a reason that may pass within seconds.
+    fn may_pass(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+            || matches!(self, Self::Rejected { code, .. } if *code >= 500)
     }
 }
 
@@ -231,20 +246,40 @@ impl GrokbotConnector {
         }
         burst.pending = true;
         let (at, window) = (burst.until, self.window);
-        let (bursts, door) = (Arc::clone(&self.bursts), Arc::clone(&self.door));
-        let (bot, body) = (bot.to_string(), body.clone());
+        // The connector alone keeps the windows alive. Once it was dropped, because the compat feed
+        // disabled or replaced it, the late ring is dropped too.
+        let (bursts, door) = (Arc::downgrade(&self.bursts), Arc::clone(&self.door));
+        let (bot, params) = (bot.to_string(), json!({ "bot": bot, "body": body }));
         tokio::spawn(async move {
             tokio::time::sleep_until(at).await;
-            lock(&bursts).insert(
-                bot.clone(),
-                Burst {
-                    until: Instant::now() + window,
-                    pending: false,
-                },
-            );
-            let params = json!({ "bot": bot, "body": body });
-            if let Err(e) = door.call("webhook.post", params).await {
-                tracing::debug!(%bot, error = ?e, "coalesced webhook ring failed");
+            {
+                let Some(bursts) = bursts.upgrade() else {
+                    return;
+                };
+                lock(&bursts).insert(
+                    bot.clone(),
+                    Burst {
+                        until: Instant::now() + window,
+                        pending: false,
+                    },
+                );
+            }
+            let mut result = door.call("webhook.post", params.clone()).await;
+            if result.as_ref().is_err_and(DoorError::may_pass) {
+                tokio::time::sleep(RETRY_DELAY).await;
+                if bursts.strong_count() == 0 {
+                    return;
+                }
+                result = door.call("webhook.post", params).await;
+            }
+            if let Err(e) = result {
+                tracing::warn!(%bot, error = ?e, "coalesced webhook ring failed");
+                // As for a direct ring: the next message must not wait behind this one.
+                if e.not_woken()
+                    && let Some(bursts) = bursts.upgrade()
+                {
+                    lock(&bursts).remove(&bot);
+                }
             }
         });
         true
@@ -274,7 +309,7 @@ impl GrokbotConnector {
         let params = json!({ "bot": bot, "body": body });
         match self.door.call("webhook.post", params).await {
             Ok(_) => Ok(DeliveryOutcome::Delivered { native_turn: None }),
-            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
+            Err(e) if !e.not_woken() => Ok(DeliveryOutcome::Uncertain),
             Err(e) => {
                 // The bot was not woken, so the next message must not wait behind this one.
                 lock(&self.bursts).remove(bot);
@@ -627,6 +662,72 @@ mod tests {
         assert_eq!(door.posts.lock().unwrap().len(), 3);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_late_ring_is_retried_once_and_then_opens_the_way_for_the_next() {
+        for (error, late_posts) in [
+            (DoorError::Unreachable("down".into()), 2),
+            (
+                DoorError::Rejected {
+                    code: 503,
+                    message: "busy".into(),
+                },
+                2,
+            ),
+            (
+                DoorError::Rejected {
+                    code: 410,
+                    message: "gone".into(),
+                },
+                1,
+            ),
+        ] {
+            let (door, connector) = counting();
+            ring(&connector, "it-bot").await.unwrap();
+            ring(&connector, "it-bot").await.unwrap();
+            *door.fail.lock().unwrap() = Some(error);
+            tokio::time::sleep(connector.window + RETRY_DELAY * 2).await;
+            assert_eq!(door.posts.lock().unwrap().len(), 1 + late_posts);
+
+            *door.fail.lock().unwrap() = None;
+            assert_eq!(
+                ring(&connector, "it-bot").await,
+                Ok(DeliveryOutcome::Delivered { native_turn: None })
+            );
+        }
+        // A ring that may have arrived is not repeated, and keeps its window.
+        let (door, connector) = counting();
+        ring(&connector, "it-bot").await.unwrap();
+        ring(&connector, "it-bot").await.unwrap();
+        *door.fail.lock().unwrap() = Some(DoorError::Timeout);
+        tokio::time::sleep(connector.window + RETRY_DELAY * 2).await;
+        assert_eq!(door.posts.lock().unwrap().len(), 2);
+        assert_eq!(
+            ring(&connector, "it-bot").await,
+            Ok(DeliveryOutcome::Queued)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_connector_never_sends_its_late_ring() {
+        let (door, connector) = counting();
+        let window = connector.window;
+        ring(&connector, "it-bot").await.unwrap();
+        ring(&connector, "it-bot").await.unwrap();
+        drop(connector);
+        tokio::time::sleep(window * 2).await;
+        assert_eq!(door.posts.lock().unwrap().len(), 1);
+
+        // Nor does it retry one that was already under way.
+        let (door, connector) = counting();
+        ring(&connector, "it-bot").await.unwrap();
+        ring(&connector, "it-bot").await.unwrap();
+        *door.fail.lock().unwrap() = Some(DoorError::Unreachable("down".into()));
+        tokio::time::sleep(window + RETRY_DELAY / 2).await;
+        drop(connector);
+        tokio::time::sleep(window).await;
+        assert_eq!(door.posts.lock().unwrap().len(), 2);
+    }
+
     fn real(
         profile: RuntimeProfile,
         manifest: ConnectorManifest,
@@ -684,6 +785,19 @@ mod tests {
         assert_eq!(
             connector.state(&NativeSessionId("lead".into())).await,
             Ok(SessionState::Idle)
+        );
+
+        // A stored webhook that no longer passes the rules is no door at all.
+        std::fs::write(
+            env.state_dir.join("grokbot/webhooks/lead.json"),
+            r#"{"url":"http://hooks.example.com/x"}"#,
+        )
+        .unwrap();
+        let sessions = connector.discover().await.unwrap();
+        assert!(
+            sessions
+                .iter()
+                .all(|s| s.metadata.contains_key(META_WAKE_SUPPRESSED))
         );
 
         std::fs::write(env.state_dir.join("grokbot/bots.json"), "[]").unwrap();

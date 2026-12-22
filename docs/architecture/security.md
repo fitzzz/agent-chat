@@ -154,9 +154,9 @@ The first failure wins, and every stage appends a `StageOutcome`. Stage notes ar
 
 ### Host-delegated turns (`GuardStatus::HostDelegated`, ICR [GROKBOT-001](icr/GROKBOT-001.md))
 
-A managed Grokbot container runs and sandboxes its bots' tools itself and has no hook to call. For its registered bots only, `HostDelegated` admits live delivery (`g13:auto_live_host_delegated`) without tool confinement. `authorize_action` still requires `Enforced`, so no `ActGrant` exists there and `AutoLiveAct` is unreachable. An explicit clamp or `Handoff` holds the message (`g13:host_delegated_cannot_clamp_read_only`), because nothing could enforce a read-only turn. All other stages are unchanged.
+A managed Grokbot container runs and sandboxes its bots' tools itself and has no hook to call. For its registered bots only, `HostDelegated` admits live delivery (`g13:auto_live_host_delegated`) without tool confinement. `authorize_action` still requires `Enforced`, so no `ActGrant` exists there and `AutoLiveAct` is unreachable. An explicit clamp, workspace-only reads, or `Handoff` holds the message (`g13:host_delegated_cannot_clamp_read_only`), because nothing could enforce a read-only turn. All other stages are unchanged.
 
-The daemon's keys are files owned by the same user as the agent there, so in that container the Outbound Scanner also fingerprints the store, transport, device, clearance, view, and encryption keys (raw, base64, and hex), `ipc.cookie`, and every bot's webhook URL and secrets (`crates/engine/src/managed.rs`). `**/agent-chat/{secrets,state,grokbot,profiles}/**` are denied to peers and to answering workers on every machine.
+The daemon's keys are files owned by the same user as the agent there, so in that container the Outbound Scanner also fingerprints the store, transport, device, clearance, view, and encryption keys (raw, base64, and hex), `ipc.cookie`, and every bot's webhook URL and secrets (`crates/engine/src/managed.rs`). The engine reads them again before every outbound scan. `**/agent-chat/{secrets,state,data,config,run,cache,grokbot,profiles}/**` are denied to peers and to answering workers on every machine.
 
 Bots in one container share a user. `--grokbot=<name>` tells cooperating bots apart; it does not protect one bot from another process of the same user.
 

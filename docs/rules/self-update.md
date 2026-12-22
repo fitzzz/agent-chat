@@ -61,7 +61,7 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
    - `--check` is strictly read-only: zero child process spawns, zero file writes, zero restarts.
    - Mutating runs refuse if any live or unreadable confine marker exists under `<runtime_dir>/confine/`.
    - Overrides (`--server`, `--releases`, `--from`, `--bin-dir`) require an interactive TTY (or explicit `--yes` in non-confined automation); changing release origin away from pinned `<state_dir>/install.json` always requires explicit confirmation or `--releases`.
-   - Acquire exclusive `<state_dir>/locks/self-update.lock` (`File::try_lock()`).
+   - Acquire exclusive `<state_dir>/locks/self-update.lock` and `<bin_dir>/.agentchat-update.lock` (`File::try_lock()`). The second one serializes profiles that keep their state apart but share binaries.
    - Refuse package-managed, read-only, or cargo `target/` install directories (`/usr/bin`, `/nix/store`, Homebrew Cellar, `channel != script`) unless `--bin-dir` explicitly overrides.
    - Inspect `<state_dir>/update.journal` and recover any prior incomplete swap before starting a new transaction.
 2. **Discovery & Origin-Hardened Manifest Fetch:**
@@ -92,9 +92,10 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
 ### Hosts without a service manager
 
 - `install.json` may carry `"supervisor": "systemd-user"` or `"on_demand"`. Old receipts have no such key and old binaries keep it untouched.
-- With `on_demand`, or when `host-profile.json` pins a managed container, `agentchat-mcp` and `agentchat` start the sibling `agentchatd --daemonize` when it is not running. They never do so while `self-update.lock` is held, while `<state_dir>/daemon.disabled` exists, with an explicit `--endpoint`, or after the daemon rejected them. A shim makes at most one attempt every 10 s.
-- An on-demand daemon gets an allowlisted environment, so one session's keys never reach a process that serves every session. It runs in its own session and appends stderr to `<state_dir>/daemon.log` (`0600`, emptied at start once it exceeds 2 MiB).
-- `agentchat update` restarts such a daemon the same way and does not look for systemd units.
+- With `on_demand`, or when `host-profile.json` pins a managed container, `agentchat-mcp` and every `agentchat` command that needs the daemon start the sibling `agentchatd --daemonize` when it is not running. `agentchat update` and `agentchat hook` never start it. `<state_dir>/locks/daemon-start.lock` lets one process start it while the others wait. They never do so while `self-update.lock` is held, while `<state_dir>/daemon.disabled` exists, with an explicit `--endpoint`, or after the daemon rejected them. A shim makes at most one attempt every 10 s.
+- An on-demand daemon gets an allowlisted environment (`agentchat_platform_api::daemon_env`), so one session's keys never reach a process that serves every session. Whoever starts it applies the list, and the daemon applies it again when it detaches. A test keeps the lists in both install scripts equal to it. It runs in its own session and appends stderr to `<state_dir>/daemon.log` (`0600`, emptied at start once it exceeds 2 MiB).
+- `agentchat update` restarts such a daemon the same way and does not look for systemd units. It does not add `agentchat-tray` where the installer left it out.
+- A trial install with `--bin-dir` beside a live one touches neither the live daemon nor `host-profile.json`.
 - `systemctl` on disk proves nothing: the installers and the updater require `systemctl --user show-environment` to succeed.
 
 ### Release ABI gate
