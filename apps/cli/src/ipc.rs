@@ -14,6 +14,7 @@ use agentchat_shell::client::{DaemonClient, read_cookie};
 use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
+use crate::update::manifest::{InstallReceipt, SUPERVISOR_ON_DEMAND};
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
@@ -254,6 +255,79 @@ fn resolve_daemon_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(bin_name)
 }
 
+/// While this file exists in `state_dir`, nothing starts `agentchatd` automatically.
+const DAEMON_DISABLED_FILE: &str = "daemon.disabled";
+
+/// Written to `config_dir` by the installer on hosts that manage their own sessions.
+const HOST_PROFILE_FILE: &str = "host-profile.json";
+
+/// How long `agentchatd --daemonize` may take to hand over to the detached daemon.
+const DAEMONIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asks `agentchatd --daemonize` to start the daemon with only the environment it needs, so this
+/// session's keys and tokens never reach a process that serves every session of this user. The
+/// list of what it needs lives in `apps/daemon/src/platform_select.rs`.
+const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
+
+/// Whether this install has no service manager and starts `agentchatd` when it is needed.
+fn starts_on_demand(paths: &PortablePaths) -> bool {
+    InstallReceipt::supervisor(&paths.state_dir()).is_some_and(|s| s == SUPERVISOR_ON_DEMAND)
+        || paths.config_dir().join(HOST_PROFILE_FILE).is_file()
+}
+
+/// Requests a clean daemon environment when this install starts `agentchatd` on demand.
+/// Elsewhere the daemon keeps inheriting the caller's environment, as it always has.
+pub fn request_clean_env_if_on_demand(cmd: &mut std::process::Command) {
+    if PortablePaths::for_brand(&Brand::CURRENT).is_ok_and(|paths| starts_on_demand(&paths)) {
+        cmd.env(CLEAN_ENV_REQUEST, "1");
+    }
+}
+
+/// What to do about a daemon that is not running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartDecision {
+    Spawn,
+    /// `agentchat update` is swapping binaries and restarts the daemon itself.
+    WaitForUpdate,
+    /// The user turned automatic starts off.
+    Disabled,
+}
+
+fn start_decision(state_dir: &Path) -> StartDecision {
+    if state_dir.join(DAEMON_DISABLED_FILE).exists() {
+        StartDecision::Disabled
+    } else if self_update_lock_active(state_dir) {
+        StartDecision::WaitForUpdate
+    } else {
+        StartDecision::Spawn
+    }
+}
+
+/// Starts `daemon_bin` detached through `--daemonize`, falling back to a plain spawn for
+/// daemons older than v0.121, which reject that flag.
+async fn spawn_daemon(daemon_bin: &Path, clean_env: bool) {
+    let command = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(daemon_bin);
+        if clean_env {
+            cmd.env(CLEAN_ENV_REQUEST, "1");
+        }
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd
+    };
+    let mut daemonize = tokio::process::Command::from(command(&["--daemonize"]));
+    let detached = match tokio::time::timeout(DAEMONIZE_TIMEOUT, daemonize.status()).await {
+        Ok(status) => status.is_ok_and(|s| s.success()),
+        // Still running after all this time: it is a daemon already.
+        Err(_) => true,
+    };
+    if !detached {
+        let _ = command(&[]).spawn();
+    }
+}
+
 /// Connects to `agentchatd`, automatically spawning a sibling `agentchatd` binary in the
 /// background if the daemon is not running yet (used by `setup` and `open-url`/`connect`).
 ///
@@ -269,8 +343,9 @@ pub async fn connect_or_start(
 /// Like [`connect_or_start`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
 ///
 /// When `target.explicit_endpoint` is set, never spawns a default daemon or switches away from the
-/// explicitly requested endpoint. When a live daemon rejects handshake/auth, surfaces that error
-/// immediately instead of spawning a second daemon.
+/// explicitly requested endpoint. Never spawns while `agentchat update` holds its lock (that
+/// restarts the daemon itself) or while `<state_dir>/daemon.disabled` exists. When a live daemon
+/// rejects handshake/auth, surfaces that error immediately instead of spawning a second daemon.
 ///
 /// # Errors
 /// Daemon could not be started or remained unreachable after startup backoff.
@@ -290,11 +365,18 @@ pub async fn connect_or_start_with_json_tty(
     }
 
     let daemon_bin = resolve_daemon_bin();
-    let _ = std::process::Command::new(&daemon_bin)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let state_dir = target.paths.state_dir();
+    match start_decision(&state_dir) {
+        StartDecision::Spawn => spawn_daemon(&daemon_bin, starts_on_demand(&target.paths)).await,
+        StartDecision::WaitForUpdate => {}
+        StartDecision::Disabled => {
+            return Err(CliError::Daemon(format!(
+                "{} is not running and automatic start is turned off (delete {} to turn it back on)",
+                Brand::CURRENT.bin_daemon,
+                state_dir.join(DAEMON_DISABLED_FILE).display()
+            )));
+        }
+    }
 
     let mut last_err = None;
     for _ in 0..30 {
@@ -694,6 +776,90 @@ mod tests {
         drop(held);
         assert!(!self_update_lock_active(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_decision_respects_opt_out_and_running_update() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(start_decision(dir.path()), StartDecision::Spawn);
+
+        std::fs::create_dir_all(dir.path().join("locks")).unwrap();
+        let lock = std::fs::File::create(dir.path().join("locks/self-update.lock")).unwrap();
+        assert_eq!(start_decision(dir.path()), StartDecision::Spawn);
+        lock.try_lock().unwrap();
+        assert_eq!(start_decision(dir.path()), StartDecision::WaitForUpdate);
+
+        std::fs::write(dir.path().join(DAEMON_DISABLED_FILE), "").unwrap();
+        assert_eq!(start_decision(dir.path()), StartDecision::Disabled);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_daemon_is_reported_at_once_instead_of_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::rooted(dir.path());
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(paths.state_dir().join(DAEMON_DISABLED_FILE), "").unwrap();
+        let target = Target {
+            endpoint: paths.daemon_socket_name(),
+            paths,
+            cookie: Some("00".repeat(32)),
+            explicit_endpoint: false,
+        };
+        let started = tokio::time::Instant::now();
+        let err = connect_or_start(&target, None).await.unwrap_err();
+        assert!(err.to_string().contains("daemon.disabled"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn on_demand_is_recognized_from_receipt_or_host_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::rooted(dir.path());
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        assert!(!starts_on_demand(&paths));
+        let receipt = InstallReceipt::path(&paths.state_dir());
+        std::fs::write(&receipt, r#"{"supervisor":"systemd-user"}"#).unwrap();
+        assert!(!starts_on_demand(&paths));
+        std::fs::write(&receipt, r#"{"supervisor":"on_demand"}"#).unwrap();
+        assert!(starts_on_demand(&paths));
+        std::fs::write(&receipt, "{}").unwrap();
+        std::fs::write(paths.config_dir().join(HOST_PROFILE_FILE), "{}").unwrap();
+        assert!(starts_on_demand(&paths));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemonize_is_preferred_with_a_legacy_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, daemonize_exit, want) in [
+            ("new", 0, "--daemonize\n"),
+            ("legacy", 2, "--daemonize\nplain\n"),
+        ] {
+            let bin = dir.path().join(name);
+            let log = dir.path().join(format!("{name}.log"));
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho \"${{1:-plain}}\" >> '{}'\n[ $# -eq 0 ] || exit {daemonize_exit}\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            spawn_daemon(&bin, false).await;
+            let mut got = String::new();
+            for _ in 0..200 {
+                got = std::fs::read_to_string(&log).unwrap_or_default();
+                if got == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(got, want, "{name}");
+        }
     }
 
     #[tokio::test]

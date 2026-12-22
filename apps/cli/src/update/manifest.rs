@@ -261,7 +261,37 @@ pub struct PreviousInstallMeta {
     pub binaries: Vec<String>,
 }
 
+/// `supervisor` value for installs with no service manager: `agentchatd` is started when needed.
+pub const SUPERVISOR_ON_DEMAND: &str = "on_demand";
+
+/// On-disk form of a receipt: its own fields plus the installer-owned supervisor.
+#[derive(Serialize)]
+struct StoredReceipt<'a> {
+    #[serde(flatten)]
+    receipt: &'a InstallReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supervisor: Option<String>,
+}
+
 impl InstallReceipt {
+    /// What keeps `agentchatd` running, as recorded by the install script: `"systemd-user"`,
+    /// [`SUPERVISOR_ON_DEMAND`], or `None` for receipts written before the key existed.
+    ///
+    /// The installer owns this key, so it is read straight from `<state_dir>/install.json`
+    /// rather than carried through update transactions; [`InstallReceipt::save`] keeps it.
+    #[must_use]
+    pub fn supervisor(state_dir: &Path) -> Option<String> {
+        let raw = fs::read_to_string(Self::path(state_dir)).ok()?;
+        let receipt: serde_json::Value =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        receipt
+            .get("supervisor")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     #[must_use]
     pub fn path(state_dir: &Path) -> PathBuf {
         state_dir.join("install.json")
@@ -302,7 +332,8 @@ impl InstallReceipt {
         Self::load_strict(state_dir).ok().flatten()
     }
 
-    /// Atomically writes and fsyncs `<state_dir>/install.json` (`astra-09`).
+    /// Atomically writes and fsyncs `<state_dir>/install.json` (`astra-09`), keeping the
+    /// installer's recorded [`InstallReceipt::supervisor`].
     ///
     /// # Errors
     /// Returns `CliError::Io` on filesystem or encoding failures.
@@ -311,7 +342,11 @@ impl InstallReceipt {
             .map_err(|e| CliError::Io(format!("create state dir {}: {e}", state_dir.display())))?;
         let dest = Self::path(state_dir);
         let tmp = state_dir.join(format!(".install.json.tmp-{}", std::process::id()));
-        let mut body = serde_json::to_string_pretty(self)
+        let stored = StoredReceipt {
+            receipt: self,
+            supervisor: Self::supervisor(state_dir),
+        };
+        let mut body = serde_json::to_string_pretty(&stored)
             .map_err(|e| CliError::Io(format!("serialize install.json: {e}")))?;
         body.push('\n');
         let _ = fs::remove_file(&tmp);
@@ -841,4 +876,69 @@ pub fn wall_clock_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_without_a_supervisor_stay_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(InstallReceipt::supervisor(dir.path()), None);
+
+        fs::write(
+            InstallReceipt::path(dir.path()),
+            r#"{"receipt_version":1,"channel":"script","bin_dir":"/b"}"#,
+        )
+        .unwrap();
+        let old = InstallReceipt::load_strict(dir.path()).unwrap().unwrap();
+        assert_eq!(InstallReceipt::supervisor(dir.path()), None);
+        old.save(dir.path()).unwrap();
+        let saved = fs::read_to_string(InstallReceipt::path(dir.path())).unwrap();
+        assert!(!saved.contains("supervisor"), "{saved}");
+        assert_eq!(InstallReceipt::load(dir.path()), Some(old));
+    }
+
+    #[test]
+    fn a_recorded_supervisor_survives_later_receipt_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            InstallReceipt::path(dir.path()),
+            "\u{feff}{\"channel\":\"script\",\"bin_dir\":\"/b\",\"supervisor\":\"on_demand\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            InstallReceipt::supervisor(dir.path()).as_deref(),
+            Some(SUPERVISOR_ON_DEMAND)
+        );
+        // An update builds a fresh receipt; it must not lose what the installer recorded.
+        let next = InstallReceipt {
+            channel: "script".into(),
+            bin_dir: "/b2".into(),
+            ..Default::default()
+        };
+        next.save(dir.path()).unwrap();
+        next.save(dir.path()).unwrap();
+        assert_eq!(
+            InstallReceipt::supervisor(dir.path()).as_deref(),
+            Some(SUPERVISOR_ON_DEMAND)
+        );
+        assert_eq!(InstallReceipt::load(dir.path()), Some(next));
+    }
+
+    #[test]
+    fn unusable_supervisor_values_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            r#"{"supervisor":""}"#,
+            r#"{"supervisor":7}"#,
+            r#"{"supervisor":null}"#,
+            "[]",
+            "not json",
+        ] {
+            fs::write(InstallReceipt::path(dir.path()), body).unwrap();
+            assert_eq!(InstallReceipt::supervisor(dir.path()), None, "{body}");
+        }
+    }
 }

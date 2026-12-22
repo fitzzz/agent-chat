@@ -32,7 +32,13 @@ async fn serve(opts: CliOptions) -> Result<(), String> {
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let shim = shim_context(|k| std::env::var(k).ok(), cwd);
-    let target = DaemonTarget::local(Arc::new(PortableIpc), &paths, endpoint.as_deref(), shim);
+    let target = DaemonTarget::local(
+        Arc::new(PortableIpc),
+        &paths,
+        endpoint.as_deref(),
+        shim,
+        opts.grokbot_slug.is_some() || opts.auto_start_daemon,
+    );
     let server = AgentChatMcp::with_options(Arc::new(DaemonClient::new(target)), opts)
         .serve(rmcp::transport::stdio())
         .await

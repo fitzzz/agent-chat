@@ -39,13 +39,38 @@ pub struct CliOptions {
     pub show_version: bool,
     /// `--help` / `-h`: print usage text and exit.
     pub show_help: bool,
+    /// `--grokbot=<slug>`: the bot this shim serves. Hidden from [`USAGE`]; the daemon reads the
+    /// flag from the kernel's view of our command line, so here it only means "start the daemon
+    /// when it is not running".
+    pub grokbot_slug: Option<String>,
+    /// `--auto-start-daemon` or `AGENTCHAT_AUTO_START_DAEMON=1`: start the daemon when it is not
+    /// running, even if the install did not record that it should be.
+    pub auto_start_daemon: bool,
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,31}$`
+fn is_bot_slug(slug: &str) -> bool {
+    slug.len() <= 32
+        && !slug.starts_with('-')
+        && !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 impl CliOptions {
     /// Parse CLI arguments and environment variables.
     ///
     /// # Errors
-    /// Returns an error message on unknown flags or invalid `--park` values.
+    /// Returns an error message when `--park` has no value, or when `--grokbot=` names no valid
+    /// bot or two different ones: guessing would connect this shim as some other bot.
     pub fn parse<I, S>(args: I, env_lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -67,8 +92,10 @@ impl CliOptions {
             }
         }
         if let Some(ch) = env_lookup("AGENTCHAT_MCP_CLAUDE_CHANNEL") {
-            let trimmed = ch.trim().to_ascii_lowercase();
-            opts.claude_channel = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+            opts.claude_channel = is_truthy(&ch);
+        }
+        if let Some(auto) = env_lookup("AGENTCHAT_AUTO_START_DAEMON") {
+            opts.auto_start_daemon = is_truthy(&auto);
         }
 
         let mut iter = args.into_iter().peekable();
@@ -77,6 +104,7 @@ impl CliOptions {
             match a {
                 "--list-tools" => opts.list_tools = true,
                 "--claude-channel" => opts.claude_channel = true,
+                "--auto-start-daemon" => opts.auto_start_daemon = true,
                 "-V" | "--version" => opts.show_version = true,
                 "-h" | "--help" => opts.show_help = true,
                 "--park" => {
@@ -104,6 +132,22 @@ impl CliOptions {
                         opts.park_background = false;
                     }
                 },
+                s if s.starts_with("--grokbot=") => {
+                    let slug = &s["--grokbot=".len()..];
+                    if !is_bot_slug(slug) {
+                        return Err(format!(
+                            "--grokbot={slug} is not a valid bot name (use 1 to 32 lowercase letters, digits or hyphens, not starting with a hyphen)"
+                        ));
+                    }
+                    if opts
+                        .grokbot_slug
+                        .as_deref()
+                        .is_some_and(|seen| seen != slug)
+                    {
+                        return Err("--grokbot= was given twice with different names".into());
+                    }
+                    opts.grokbot_slug = Some(slug.to_string());
+                }
                 other => {
                     // Rollback tolerance (`fable-25`, Invariant U11): warn to stderr and ignore
                     // unknown future flags without consuming a following argument (future flags
@@ -146,6 +190,7 @@ mod tests {
                 list_tools: false,
                 show_version: false,
                 show_help: false,
+                ..CliOptions::default()
             }
         );
         assert_eq!(
@@ -161,6 +206,7 @@ mod tests {
                 list_tools: true,
                 show_version: false,
                 show_help: false,
+                ..CliOptions::default()
             }
         );
         for flag in ["--version", "-V"] {
@@ -202,5 +248,50 @@ mod tests {
 
         // Missing value for `--park` itself is still a syntax error.
         assert!(CliOptions::parse(["--park"], none).is_err());
+    }
+
+    #[test]
+    fn grokbot_flag_takes_one_strict_name() {
+        let none = |_k: &str| None;
+        let parse = |args: &[&str]| CliOptions::parse(args.iter().copied(), none);
+        let longest = "a".repeat(32);
+        for slug in ["it-bot", "0", "lead-reassignment", longest.as_str()] {
+            let opts = parse(&[&format!("--grokbot={slug}")]).unwrap();
+            assert_eq!(opts.grokbot_slug.as_deref(), Some(slug));
+            assert!(!opts.auto_start_daemon);
+        }
+        let too_long = "a".repeat(33);
+        for slug in [
+            "", "-bot", "It-Bot", "it_bot", "it bot", "../x", "b\u{f6}t", &too_long,
+        ] {
+            assert!(parse(&[&format!("--grokbot={slug}")]).is_err(), "{slug:?}");
+        }
+        assert!(parse(&["--grokbot=a", "--grokbot=a"]).is_ok());
+        assert!(parse(&["--grokbot=a", "--grokbot=b"]).is_err());
+        // Only the single-token form exists, so a bare flag never eats the next argument.
+        let bare = parse(&["--grokbot", "--claude-channel"]).unwrap();
+        assert_eq!(bare.grokbot_slug, None);
+        assert!(bare.claude_channel);
+    }
+
+    #[test]
+    fn auto_start_is_opt_in_and_neither_flag_is_advertised() {
+        let none = |_k: &str| None;
+        assert_eq!(
+            CliOptions::parse(Vec::<String>::new(), none).unwrap(),
+            CliOptions::default()
+        );
+        let flag = CliOptions::parse(["--auto-start-daemon"], none).unwrap();
+        assert!(flag.auto_start_daemon);
+        for (value, want) in [("1", true), ("true", true), ("0", false), ("", false)] {
+            let env = CliOptions::parse(Vec::<String>::new(), |k| {
+                (k == "AGENTCHAT_AUTO_START_DAEMON").then(|| value.to_string())
+            })
+            .unwrap();
+            assert_eq!(env.auto_start_daemon, want, "{value:?}");
+        }
+        assert!(!USAGE.to_ascii_lowercase().contains("grokbot"));
+        assert!(!USAGE.contains("auto-start"));
+        assert!(!USAGE.contains(['\u{2013}', '\u{2014}']));
     }
 }
