@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +31,7 @@ var installBins = []string{"agentchat", "agentchatd", "agentchat-mcp", "agentcha
 type shEnv struct {
 	t                         *testing.T
 	home, bin, stubs, release string
+	extra                     []string // more environment for the script, "NAME=value"
 }
 
 func newShEnv(t *testing.T) *shEnv {
@@ -77,9 +80,18 @@ func (e *shEnv) fakeBins(dir string) {
 // unsafe-path test).
 func (e *shEnv) archive(extra ...string) string {
 	e.t.Helper()
+	return e.archiveWith(nil, extra...)
+}
+
+// archiveWith is archive with some binaries' contents replaced.
+func (e *shEnv) archiveWith(bodies map[string]string, extra ...string) string {
+	e.t.Helper()
 	src := filepath.Join(e.release, "src")
 	_ = os.MkdirAll(src, 0o755)
 	e.fakeBins(src)
+	for name, body := range bodies {
+		e.write(filepath.Join(src, name), body, 0o755)
+	}
 	osName := map[string]string{"linux": "linux", "darwin": "darwin"}[runtime.GOOS]
 	arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
 	if osName == "" || arch == "" {
@@ -117,15 +129,19 @@ func (e *shEnv) archive(extra ...string) string {
 
 // run executes install.sh with no terminal, the way CI or a pipe would.
 func (e *shEnv) run(args ...string) (string, error) {
-	cmd := exec.Command("sh", append([]string{installScript, "--bin-dir", e.bin}, args...)...)
-	cmd.Env = []string{
+	return e.runScript(installScript, append([]string{"--bin-dir", e.bin}, args...)...)
+}
+
+func (e *shEnv) runScript(script string, args ...string) (string, error) {
+	cmd := exec.Command("sh", append([]string{script}, args...)...)
+	cmd.Env = append([]string{
 		"HOME=" + e.home,
 		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
 		"XDG_DATA_HOME=" + filepath.Join(e.home, ".local", "share"),
 		"XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
 		"PATH=" + e.stubs + ":/usr/bin:/bin",
 		"NO_COLOR=1",
-	}
+	}, e.extra...)
 	cmd.Stdin = strings.NewReader("")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -567,6 +583,427 @@ func TestInstallScriptSurfacesServiceAndXdgMimeFailures(t *testing.T) {
 	for _, want := range []string{"Could not reload systemd user units", "The background service did not start", "Could not register the agentchat:// link handler"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected warning %q in output:\n%s", want, out)
+		}
+	}
+}
+
+const hostedScript = "../server/resources/install/install.sh"
+
+// fakeHost builds a stand-in for the parts of a machine the scripts look at
+// to tell what kind of host they are on, and points e at it.
+type fakeHost struct {
+	init    string   // name of process 1
+	systemd bool     // systemd booted this machine
+	homeBox bool     // the user's home is /home/box
+	dirs    []string // more directories that exist
+}
+
+func (e *shEnv) onHost(h fakeHost) string {
+	e.t.Helper()
+	if runtime.GOOS != "linux" {
+		e.t.Skip("host detection is Linux-only")
+	}
+	probe := filepath.Join(filepath.Dir(e.stubs), "probe")
+	dirs := append([]string{"proc/1"}, h.dirs...)
+	if h.systemd {
+		dirs = append(dirs, "run/systemd/system")
+	}
+	if h.homeBox {
+		dirs = append(dirs, "home/box")
+		e.home = filepath.Join(probe, "home", "box")
+		e.bin = filepath.Join(e.home, ".local", "bin")
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(probe, d), 0o755); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	e.write(filepath.Join(probe, "proc", "1", "comm"), h.init+"\n", 0o644)
+	e.extra = append(e.extra, "AGENTCHAT_INSTALL_PROBE_ROOT="+probe)
+	return probe
+}
+
+func (e *shEnv) write(path, body string, mode os.FileMode) {
+	e.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// deadSystemctl leaves systemctl on PATH with no user manager behind it.
+func (e *shEnv) deadSystemctl() {
+	log := filepath.Join(filepath.Dir(e.stubs), "systemctl.log")
+	e.write(filepath.Join(e.stubs, "systemctl"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+log+"'\nexit 1\n", 0o755)
+}
+
+// localBins puts binaries in a folder. The daemon writes its arguments and
+// environment to daemon.log beside that folder.
+func (e *shEnv) localBins() string {
+	from := filepath.Join(e.release, "local")
+	_ = os.MkdirAll(from, 0o755)
+	e.fakeBins(from)
+	e.write(filepath.Join(from, "agentchatd"), e.daemonScript(), 0o755)
+	return from
+}
+
+func (e *shEnv) daemonScript() string {
+	return "#!/bin/sh\n{ echo \"args: $*\"; env; } > '" + filepath.Join(filepath.Dir(e.stubs), "daemon.log") + "'\n"
+}
+
+func (e *shEnv) daemonLog() string {
+	raw, _ := os.ReadFile(filepath.Join(filepath.Dir(e.stubs), "daemon.log"))
+	return string(raw)
+}
+
+// hostedRelease serves the hosted script's release over loopback and returns
+// the script with its template tokens filled in, as the server would.
+func (e *shEnv) hostedRelease() string {
+	e.t.Helper()
+	if _, err := exec.LookPath("curl"); err != nil {
+		e.t.Skip("no curl on this machine")
+	}
+	path := e.archiveWith(map[string]string{"agentchatd": e.daemonScript()})
+	e.write(filepath.Join(filepath.Dir(path), "version.txt"), "0.200\n", 0o644)
+	srv := httptest.NewServer(http.FileServer(http.Dir(e.release)))
+	e.t.Cleanup(srv.Close)
+	raw, err := os.ReadFile(hostedScript)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	script := strings.NewReplacer(
+		"__SERVER_URL__", "https://chat.acme.test", "__RELEASES_URL__", srv.URL,
+		"__DISPLAY_NAME__", "Agent Chat", "__CLI_BIN__", "agentchat", "__DAEMON_BIN__", "agentchatd",
+		"__MCP_BIN__", "agentchat-mcp", "__TRAY_BIN__", "agentchat-tray",
+		"__INSTALLER_BIN__", "agentchat-install", "__UPDATER_BIN__", "agentchat-update",
+		"__URL_SCHEME__", "agentchat", "__SLUG__", "agentchat").Replace(string(raw))
+	if strings.Contains(script, "__") {
+		e.t.Fatal("the hosted script has a template token this test does not know, or a stray __")
+	}
+	out := filepath.Join(filepath.Dir(e.stubs), "hosted.sh")
+	e.write(out, script, 0o755)
+	return out
+}
+
+type receiptFile struct {
+	BinDir     string   `json:"bin_dir"`
+	Supervisor string   `json:"supervisor"`
+	Binaries   []string `json:"binaries"`
+}
+
+func (e *shEnv) receipt() receiptFile {
+	e.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(e.home, ".local", "state", "agent-chat", "install.json"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var r receiptFile
+	if err := json.Unmarshal(raw, &r); err != nil {
+		e.t.Fatalf("invalid install.json: %v\n%s", err, raw)
+	}
+	return r
+}
+
+func (e *shEnv) hostProfile() string {
+	return filepath.Join(e.home, ".config", "agent-chat", "host-profile.json")
+}
+
+// eachScript runs a test against both install scripts. install runs the
+// script under test with the default install folder.
+func eachScript(t *testing.T, test func(t *testing.T, e *shEnv, install func(args ...string) (string, error))) {
+	t.Run("packaging", func(t *testing.T) {
+		e := newShEnv(t)
+		test(t, e, func(args ...string) (string, error) {
+			return e.runScript(installScript, append([]string{"--from", e.localBins()}, args...)...)
+		})
+	})
+	t.Run("hosted", func(t *testing.T) {
+		e := newShEnv(t)
+		test(t, e, func(args ...string) (string, error) {
+			return e.runScript(e.hostedRelease(), args...)
+		})
+	})
+}
+
+func TestManagedContainerInstall(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "tini", homeBox: true})
+		e.deadSystemctl()
+		e.extra = append(e.extra, "DISPLAY=:0", "XAI_API_KEY=sk-secret", "AGENTCHAT_MODEL_API_KEY=sk-secret",
+			"HTTPS_PROXY=http://user:sk-secret@proxy.test", "NO_PROXY=chat.acme.test")
+		out, err := install("--grokbot", "--server", "https://chat.acme.test")
+		if err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+
+		st, err := os.Stat(e.hostProfile())
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("host-profile.json should exist with mode 0600: %v %v", st, err)
+		}
+		raw, _ := os.ReadFile(e.hostProfile())
+		var profile struct {
+			RuntimeProfile string `json:"runtime_profile"`
+		}
+		if err := json.Unmarshal(raw, &profile); err != nil || profile.RuntimeProfile != "grokbot" {
+			t.Errorf("unexpected host profile: %v\n%s", err, raw)
+		}
+
+		r := e.receipt()
+		if r.Supervisor != "on_demand" {
+			t.Errorf("supervisor is %q, want on_demand", r.Supervisor)
+		}
+		e.bin = filepath.Join(e.home, ".local", "bin")
+		if files := strings.Join(append(e.installed(), r.Binaries...), " "); strings.Contains(files, "tray") {
+			t.Errorf("the tray should not be installed: %s", files)
+		}
+		if log := e.systemctlLog(); log != "" {
+			t.Errorf("no desktop service tool should run:\n%s", log)
+		}
+		if _, err := os.Stat(filepath.Join(e.home, ".config", "systemd")); err == nil {
+			t.Error("no systemd unit should be written")
+		}
+
+		log := e.daemonLog()
+		if !strings.HasPrefix(log, "args: --daemonize\n") {
+			t.Errorf("the daemon should be started with --daemonize:\n%s", log)
+		}
+		for _, want := range []string{"HOME=" + e.home + "\n", "DISPLAY=:0\n", "NO_PROXY=chat.acme.test\n"} {
+			if !strings.Contains(log, want) {
+				t.Errorf("the daemon should get %q:\n%s", want, log)
+			}
+		}
+		if strings.Contains(log, "sk-secret") {
+			t.Errorf("credentials reached the daemon:\n%s", log)
+		}
+
+		for _, want := range []string{"Two steps finish the setup:", "agentchat setup --no-browser --server", "agentchat-mcp --grokbot=<bot-name>"} {
+			// The hosted script quotes paths, so compare without quotes.
+			if !strings.Contains(strings.ReplaceAll(out, "'", ""), want) {
+				t.Errorf("output is missing %q:\n%s", want, out)
+			}
+		}
+		for _, bad := range []string{"\u2014", "\u2013", "headless", "unhooked", "! Service", "agentchat-install"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("output should not contain %q:\n%s", bad, out)
+			}
+		}
+	})
+}
+
+func TestManagedContainerRespectsDisabledDaemon(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "tini", homeBox: true})
+		e.deadSystemctl()
+		e.write(filepath.Join(e.home, ".local", "state", "agent-chat", "daemon.disabled"), "", 0o600)
+		if out, err := install("--grokbot"); err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+		if log := e.daemonLog(); log != "" {
+			t.Errorf("a disabled daemon must not be started:\n%s", log)
+		}
+	})
+}
+
+// Everyone else sees the same installer as before, on every kind of host.
+func TestStandardInstallNeverMentionsManagedHosts(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "systemd", systemd: true})
+		out, err := install()
+		if err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+		if strings.Contains(strings.ToLower(out), "grokbot") {
+			t.Errorf("a standard install mentions grokbot:\n%s", out)
+		}
+		if !strings.Contains(out, "Run this in a terminal window to finish setup:") {
+			t.Errorf("the regular next step is missing:\n%s", out)
+		}
+		if r := e.receipt(); r.Supervisor != "systemd-user" || len(r.Binaries) != len(installBins) {
+			t.Errorf("unexpected receipt: %+v", r)
+		}
+		if _, err := os.Stat(e.hostProfile()); err == nil {
+			t.Error("a standard install must not write a host profile")
+		}
+		if e.daemonLog() != "" {
+			t.Error("systemd starts the daemon here, not the script")
+		}
+		if log := e.systemctlLog(); !strings.Contains(log, "restart agentchatd.service") {
+			t.Errorf("the service should be started:\n%s", log)
+		}
+	})
+	out, err := newShEnv(t).run("--help")
+	if err != nil || strings.Contains(strings.ToLower(out), "grokbot") {
+		t.Errorf("--help should work and not list the hidden option: %v\n%s", err, out)
+	}
+}
+
+// systemctl can be installed with no user manager behind it. Then no units
+// are written, and the receipt says the daemon is started when needed.
+func TestDeadSystemctlMeansOnDemand(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "bash"})
+		e.deadSystemctl()
+		out, err := install()
+		if err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+		if r := e.receipt(); r.Supervisor != "on_demand" || len(r.Binaries) != len(installBins) {
+			t.Errorf("unexpected receipt: %+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(e.home, ".config", "systemd", "user", "agentchatd.service")); err == nil {
+			t.Error("no unit should be written without a user manager")
+		}
+		if log := e.systemctlLog(); strings.Contains(log, "enable") || strings.Contains(log, "restart") {
+			t.Errorf("a dead systemctl should only be asked whether it works:\n%s", log)
+		}
+		if strings.Contains(strings.ToLower(out), "grokbot") {
+			t.Errorf("a standard install mentions grokbot:\n%s", out)
+		}
+	})
+}
+
+// On a systemd computer whose user bus is out of reach (over sudo, say), a
+// unit from an earlier install still means systemd runs the daemon.
+func TestExistingUnitKeepsSystemdSupervisor(t *testing.T) {
+	eachScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.onHost(fakeHost{init: "systemd", systemd: true})
+		e.deadSystemctl()
+		e.write(filepath.Join(e.home, ".config", "systemd", "user", "agentchatd.service"), "[Service]\n", 0o644)
+		if out, err := install(); err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+		if r := e.receipt(); r.Supervisor != "systemd-user" {
+			t.Errorf("supervisor is %q, want systemd-user", r.Supervisor)
+		}
+	})
+}
+
+// Which machines count as a managed bot container. The two scripts carry the
+// same detection code, so its text must be identical and one of them is run.
+func TestManagedHostDetection(t *testing.T) {
+	detection := func(path string) string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, ok1 := strings.Cut(string(raw), "\nis_managed_host() {\n")
+		body, _, ok2 := strings.Cut(rest, "\n}\n")
+		if !ok1 || !ok2 {
+			t.Fatalf("%s has no is_managed_host", path)
+		}
+		return body
+	}
+	if detection(installScript) != detection(hostedScript) {
+		t.Error("is_managed_host differs between the two install scripts")
+	}
+
+	pin := `{"version": 1, "runtime_profile": "grokbot"}`
+	box := fakeHost{init: "tini", homeBox: true, dirs: []string{"workspace/screenshots"}}
+	with := func(h fakeHost, change func(*fakeHost)) fakeHost { change(&h); return h }
+	for _, c := range []struct {
+		name string
+		host fakeHost
+		pin  bool
+		env  []string
+		args []string
+		want bool
+	}{
+		{"bot container", box, false, nil, nil, true},
+		{"bot container with a desktop session", box, false, []string{"DISPLAY=:0", "DBUS_SESSION_BUS_ADDRESS=unix:path=/x"}, nil, true},
+		{"home and vendor variable, no workspace", fakeHost{init: "docker-init", homeBox: true}, false, []string{"XAI_BOT_ID=b1"}, nil, true},
+		{"home alone", fakeHost{init: "tini", homeBox: true}, false, nil, nil, false},
+		{"devcontainer", fakeHost{init: "tini", dirs: []string{"workspaces/app"}}, false, nil, nil, false},
+		{"devcontainer with /workspace", fakeHost{init: "tini", dirs: []string{"workspace"}}, false, nil, nil, false},
+		{"other init", with(box, func(h *fakeHost) { h.init = "bash" }), false, nil, nil, false},
+		{"unknown init", with(box, func(h *fakeHost) { h.init = "" }), false, nil, []string{"--grokbot"}, false},
+		{"opted out", box, true, []string{"AGENTCHAT_RUNTIME_PROFILE=standard"}, []string{"--grokbot"}, false},
+		{"flag", fakeHost{init: "bash"}, false, nil, []string{"--grokbot"}, true},
+		{"variable", fakeHost{init: "bash"}, false, []string{"AGENTCHAT_RUNTIME_PROFILE=grokbot"}, nil, true},
+		{"pinned earlier", fakeHost{init: "bash"}, true, nil, nil, true},
+		{"systemd wins over everything", with(box, func(h *fakeHost) { h.systemd = true }), true, []string{"AGENTCHAT_RUNTIME_PROFILE=grokbot"}, []string{"--grokbot"}, false},
+		{"systemd as process 1", with(box, func(h *fakeHost) { h.init = "systemd" }), true, nil, []string{"--grokbot"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e := newShEnv(t)
+			e.onHost(c.host)
+			e.extra = append(e.extra, c.env...)
+			if c.pin {
+				e.write(e.hostProfile(), pin, 0o600)
+			}
+			out, err := e.runScript(installScript, append([]string{"--from", e.localBins()}, c.args...)...)
+			if err != nil {
+				t.Fatalf("install failed: %v\n%s", err, out)
+			}
+			if got := strings.Contains(out, "Two steps finish the setup:"); got != c.want {
+				t.Errorf("managed = %v, want %v:\n%s", got, c.want, out)
+			}
+			if !c.want && strings.Contains(strings.ToLower(out), "grokbot") {
+				t.Errorf("a standard install mentions grokbot:\n%s", out)
+			}
+		})
+	}
+}
+
+// An upgrade hands over to the new CLI, which writes its own receipt. The
+// supervisor is added to that receipt whichever JSON tool is around, and an
+// older value is replaced.
+func TestUpgradeRecordsSupervisorWithAnyJSONTool(t *testing.T) {
+	for _, script := range []string{installScript, hostedScript} {
+		raw, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut := func(name string) string {
+			_, rest, ok1 := strings.Cut(string(raw), "\n"+name+"() {\n")
+			body, _, ok2 := strings.Cut(rest, "\n}\n")
+			if !ok1 || !ok2 {
+				t.Fatalf("%s has no %s", script, name)
+			}
+			return name + "() {\n" + body + "\n}\n"
+		}
+		funcs := cut("json_escape") + cut("merge_receipt_metadata")
+		for _, tool := range []string{"python3", "node", "jq", "awk"} {
+			t.Run(filepath.Base(filepath.Dir(script))+"/"+tool, func(t *testing.T) {
+				if _, err := exec.LookPath(tool); err != nil {
+					t.Skipf("no %s on this machine", tool)
+				}
+				receipt := filepath.Join(t.TempDir(), "install.json")
+				body := "{\n  \"receipt_version\": 1,\n  \"channel\": \"local\",\n  \"supervisor\": \"systemd-user\",\n  \"previous\": {\n    \"version\": \"0.1\"\n  }\n}\n"
+				merge := func(supervisor string) map[string]any {
+					// Hide every JSON tool but the one under test.
+					sh := "have() { command -v \"$1\" >/dev/null 2>&1; }\n" +
+						"command() { if [ \"$1\" = -v ]; then [ \"$2\" = " + tool + " ]; else \"$@\"; fi; }\n" + funcs +
+						"merge_receipt_metadata \"$1\" script https://s.test https://r.test https://r.test \"$2\"\n"
+					out, err := exec.Command("sh", "-c", sh, "sh", receipt, supervisor).CombinedOutput()
+					if err != nil {
+						t.Fatalf("merge failed: %v\n%s", err, out)
+					}
+					raw, _ := os.ReadFile(receipt)
+					var got map[string]any
+					if err := json.Unmarshal(raw, &got); err != nil {
+						t.Fatalf("invalid receipt: %v\n%s", err, raw)
+					}
+					if got["previous"] == nil || got["channel"] != "script" {
+						t.Errorf("the rest of the receipt was not kept:\n%s", raw)
+					}
+					if n := strings.Count(string(raw), "supervisor"); n > 1 {
+						t.Errorf("supervisor appears %d times:\n%s", n, raw)
+					}
+					return got
+				}
+				if err := os.WriteFile(receipt, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := merge("on_demand")["supervisor"]; got != "on_demand" {
+					t.Errorf("supervisor is %v, want on_demand", got)
+				}
+				if got := merge("")["supervisor"]; got != "on_demand" {
+					t.Errorf("an unknown supervisor should leave the old one, got %v", got)
+				}
+			})
 		}
 	}
 }

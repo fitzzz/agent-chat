@@ -38,6 +38,9 @@ FROM=""
 SERVER=""
 SETUP=1
 ALLOW_ORIGIN_CHANGE=0
+WANT_MANAGED=0
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-chat"
+PROBE_ROOT="${AGENTCHAT_INSTALL_PROBE_ROOT:-}"
 
 usage() {
   cat <<'USAGE'
@@ -72,6 +75,7 @@ while [ $# -gt 0 ]; do
     --releases=*) RELEASES="${1#--releases=}"; shift ;;
     --allow-origin-change) ALLOW_ORIGIN_CHANGE=1; shift ;;
     --no-setup) SETUP=0; shift ;;
+    --grokbot) WANT_MANAGED=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -279,12 +283,13 @@ merge_receipt_metadata() {
   r_server="$3"
   r_releases="$4"
   r_origin="$5"
+  r_supervisor="$6"
   tmp_out="${receipt_path}.new.$$"
   [ -f "$receipt_path" ] || return 0
   if have python3; then
-    if python3 - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'PY'
+    if python3 - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" "$r_supervisor" <<'PY'
 import json, sys
-src, dst, ch, srv, rel, orig = sys.argv[1:7]
+src, dst, ch, srv, rel, orig, sup = sys.argv[1:8]
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
 if not isinstance(data, dict):
@@ -296,6 +301,8 @@ if rel:
     data["releases_url"] = rel
 if orig:
     data["releases_origin"] = orig
+if sup:
+    data["supervisor"] = sup
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
@@ -307,15 +314,16 @@ PY
     fi
     rm -f "$tmp_out" 2>/dev/null || true
   elif have node; then
-    if node - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'JS'
+    if node - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" "$r_supervisor" <<'JS'
 const fs = require("node:fs");
-const [src, dst, ch, srv, rel, orig] = process.argv.slice(2);
+const [src, dst, ch, srv, rel, orig, sup] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(src, "utf8"));
 if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
 data.channel = ch;
 if (srv) data.server_url = srv;
 if (rel) data.releases_url = rel;
 if (orig) data.releases_origin = orig;
+if (sup) data.supervisor = sup;
 fs.writeFileSync(dst, JSON.stringify(data, null, 2) + "\n", "utf8");
 JS
     then
@@ -325,8 +333,8 @@ JS
     fi
     rm -f "$tmp_out" 2>/dev/null || true
   elif have jq; then
-    if jq --arg ch "$r_channel" --arg srv "$r_server" --arg rel "$r_releases" --arg orig "$r_origin" \
-      '.channel = $ch | (if $srv != "" then .server_url = $srv else . end) | (if $rel != "" then .releases_url = $rel else . end) | (if $orig != "" then .releases_origin = $orig else . end)' \
+    if jq --arg ch "$r_channel" --arg srv "$r_server" --arg rel "$r_releases" --arg orig "$r_origin" --arg sup "$r_supervisor" \
+      '.channel = $ch | (if $srv != "" then .server_url = $srv else . end) | (if $rel != "" then .releases_url = $rel else . end) | (if $orig != "" then .releases_origin = $orig else . end) | (if $sup != "" then .supervisor = $sup else . end)' \
       "$receipt_path" > "$tmp_out" 2>/dev/null; then
       chmod 0600 "$tmp_out"
       mv -f "$tmp_out" "$receipt_path"
@@ -338,7 +346,7 @@ JS
   j_srv=$(json_escape "$r_server")
   j_rel=$(json_escape "$r_releases")
   j_orig=$(json_escape "$r_origin")
-  if awk -v ch="$j_ch" -v srv="$j_srv" -v rel="$j_rel" -v orig="$j_orig" '
+  if awk -v ch="$j_ch" -v srv="$j_srv" -v rel="$j_rel" -v orig="$j_orig" -v sup="$r_supervisor" '
     BEGIN { depth = 0; n = 0 }
     {
       line = $0
@@ -353,6 +361,9 @@ JS
       if (depth == 1 && line ~ /^  "(channel|server_url|releases_url|releases_origin)"[ \t]*:/) {
         next
       }
+      if (depth == 1 && sup != "" && line ~ /^  "supervisor"[ \t]*:/) {
+        next
+      }
       kept[++n] = line
     }
     END {
@@ -363,6 +374,7 @@ JS
       if (srv != "") printf "  \"server_url\": \"%s\",\n", srv
       if (rel != "") printf "  \"releases_url\": \"%s\",\n", rel
       if (orig != "") printf "  \"releases_origin\": \"%s\",\n", orig
+      if (sup != "") printf "  \"supervisor\": \"%s\",\n", sup
       for (i = 1; i <= n; i++) print kept[i]
       print "}"
     }
@@ -373,6 +385,96 @@ JS
   fi
   rm -f "$tmp_out" 2>/dev/null || true
   return 1
+}
+
+# A managed bot container has no systemd and keeps its home and workspace on a
+# volume of their own. A computer that runs systemd is never treated as one,
+# whatever a flag, variable or copied file says. PROBE_ROOT is empty except in tests.
+MANAGED_HOST=0
+is_managed_host() {
+  [ "$os" = "linux" ] || return 1
+  [ "${AGENTCHAT_RUNTIME_PROFILE:-}" != "standard" ] || return 1
+  [ ! -e "$PROBE_ROOT/run/systemd/system" ] || return 1
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "$XDG_RUNTIME_DIR/systemd/private" ]; then return 1; fi
+  init=$(cat "$PROBE_ROOT/proc/1/comm" 2>/dev/null || true)
+  case "$init" in ""|systemd) return 1 ;; esac
+
+  if [ "$WANT_MANAGED" -eq 1 ] || [ "${AGENTCHAT_RUNTIME_PROFILE:-}" = "grokbot" ]; then return 0; fi
+  if grep -q '"runtime_profile" *: *"grokbot"' "$CONFIG_DIR/host-profile.json" 2>/dev/null; then return 0; fi
+
+  case "$init" in tini|docker-init|dumb-init) ;; *) return 1 ;; esac
+  box="$PROBE_ROOT/home/box"
+  work="$PROBE_ROOT/workspace"
+  marks=0
+  if [ "$HOME" = "$box" ] || { [ "$(id -un 2>/dev/null)" = "box" ] && [ -d "$box" ]; }; then
+    marks=$(( marks + 1 ))
+  fi
+  seen=0
+  if [ -e "$work/browser-cdp" ] || [ -e "$work/screenshots" ]; then seen=1; fi
+  if [ -d "$work" ]; then
+    work_dev=$(stat -c %d "$work" 2>/dev/null || true)
+    if [ "$seen" -eq 1 ] || { [ -n "$work_dev" ] &&
+      [ "$work_dev" = "$(stat -c %d "$box" 2>/dev/null)" ] &&
+      [ "$work_dev" != "$(stat -c %d "$PROBE_ROOT/" 2>/dev/null)" ]; }; then
+      marks=$(( marks + 1 ))
+    fi
+  fi
+  if [ "$seen" -eq 1 ] || [ -n "${GROKBOT_SANDBOX:-}${GROKBOT_BOX_ID:-}${XAI_BOT_ID:-}" ]; then
+    marks=$(( marks + 1 ))
+  fi
+  [ "$marks" -ge 2 ]
+}
+
+# What keeps the daemon running: "systemd-user", "on_demand" (started when it
+# is needed) or nothing on macOS. systemctl can be on disk with no user manager
+# behind it, so only a manager that answers counts. An existing unit on a
+# systemd computer still counts when its bus is out of reach, as over sudo.
+has_user_systemd() {
+  [ "$MANAGED_HOST" -eq 0 ] && command -v systemctl >/dev/null 2>&1 &&
+    systemctl --user show-environment >/dev/null 2>&1
+}
+detect_supervisor() {
+  if [ "$os" != "linux" ]; then
+    :
+  elif has_user_systemd; then
+    printf 'systemd-user'
+  elif [ "$MANAGED_HOST" -eq 0 ] && [ -d "$PROBE_ROOT/run/systemd/system" ] && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agentchatd.service" ]; then
+    printf 'systemd-user'
+  else
+    printf 'on_demand'
+  fi
+}
+
+write_host_profile() {
+  (
+    umask 077
+    mkdir -p "$CONFIG_DIR" &&
+      printf '{\n  "version": 1,\n  "runtime_profile": "grokbot"\n}\n' > "$CONFIG_DIR/.host-profile.json.new.$$" &&
+      chmod 0600 "$CONFIG_DIR/.host-profile.json.new.$$" &&
+      mv -f "$CONFIG_DIR/.host-profile.json.new.$$" "$CONFIG_DIR/host-profile.json"
+  ) 2>/dev/null
+}
+
+# Start the daemon detached, with only the settings it needs: it outlives this
+# shell and serves every bot here, so this shell's keys and tokens stay out.
+start_daemon_detached() {
+  daemon_bin="$1"
+  set -- env -i
+  for name in HOME USER LOGNAME SHELL PATH LANG LC_ALL TZ TMPDIR \
+    XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
+    DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY \
+    SSL_CERT_FILE SSL_CERT_DIR \
+    AGENTCHAT_HOME AGENTCHAT_PROFILE AGENTCHAT_RUNTIME_PROFILE AGENTCHAT_SECRET_STORE \
+    AGENTCHAT_SERVER AGENTCHAT_ALLOW_INSECURE_HTTP AGENTCHAT_DEVICE_NAME AGENTCHAT_LOG \
+    CODEX_HOME PASEO_HOME; do
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then set -- "$@" "$name=$value"; fi
+  done
+  for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+    eval "value=\${$name:-}"
+    case "$value" in ""|*@*) ;; *) set -- "$@" "$name=$value" ;; esac
+  done
+  "$@" "$daemon_bin" --daemonize </dev/null >/dev/null 2>&1
 }
 
 validate_releases_url() {
@@ -446,6 +548,12 @@ case "$ARCH" in
   *) fail "System" "$ARCH processors are not supported yet." ;;
 esac
 row "System" "$OS_NAME $ARCH"
+if is_managed_host; then
+  MANAGED_HOST=1
+  OPTIONAL=""
+elif [ "$WANT_MANAGED" -eq 1 ]; then
+  note "Service" "This computer manages its own services, so the regular setup is used."
+fi
 pause 0.3
 
 # 2. Get the binaries: the release archive, or a folder already on this PC.
@@ -671,7 +779,7 @@ if [ -x "$BIN_DIR/agentchat" ] && [ -x "$STAGED/agentchat" ]; then
           rm -f "$STATE_DIR/.server_url.new.$$"
       fi
       if [ -f "$STATE_DIR/install.json" ]; then
-        merge_receipt_metadata "$STATE_DIR/install.json" "$CHANNEL" "$SERVER" "$RECEIPT_RELEASES" "$RECEIPT_ORIGIN" || true
+        merge_receipt_metadata "$STATE_DIR/install.json" "$CHANNEL" "$SERVER" "$RECEIPT_RELEASES" "$RECEIPT_ORIGIN" "$(detect_supervisor)" || true
       fi
     fi
     if [ -s "$TMP/update.stdout" ]; then
@@ -780,6 +888,7 @@ if [ -d "$STATE_DIR" ]; then
   J_RELEASES=$(json_escape "$RECEIPT_RELEASES")
   J_ORIGIN=$(json_escape "$RECEIPT_ORIGIN")
   J_VER=$(json_escape "$VERSION_STR")
+  SUPERVISOR=$(detect_supervisor)
   {
     printf '{\n'
     printf '  "receipt_version": 1,\n'
@@ -793,6 +902,9 @@ if [ -d "$STATE_DIR" ]; then
     fi
     if [ -n "$RECEIPT_ORIGIN" ]; then
       printf '  "releases_origin": "%s",\n' "$J_ORIGIN"
+    fi
+    if [ -n "$SUPERVISOR" ]; then
+      printf '  "supervisor": "%s",\n' "$SUPERVISOR"
     fi
     printf '  "installed_at_ms": %s,\n' "$INSTALLED_AT_MS"
     if [ -n "$VERSION_STR" ] || [ -n "$ARCHIVE_SHA" ]; then
@@ -818,7 +930,19 @@ fi
 # 4. Background service. On Linux with a systemd user session the daemon gets
 # a user unit and is started now. Anywhere else the agentchat CLI starts
 # agentchatd by itself the first time it is needed.
-if [ "$os" = "linux" ] && have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+if [ "$MANAGED_HOST" -eq 1 ]; then
+  if ! write_host_profile; then
+    warn "Service" "Could not write $CONFIG_DIR/host-profile.json."
+  fi
+  if [ "$DELEGATED_UPGRADE" -eq 0 ] && [ ! -e "$STATE_DIR/daemon.disabled" ]; then
+    if start_daemon_detached "$BIN_DIR/agentchatd"; then
+      row "Service" "Running in the background"
+    else
+      warn "Service" "The background service did not start."
+      more "Start it with: $(sh_quote "$BIN_DIR/agentchatd") --daemonize"
+    fi
+  fi
+elif [ "$os" = "linux" ] && has_user_systemd; then
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   SKIP_UNITS=0
@@ -926,6 +1050,20 @@ case ":$PATH:" in
     ;;
   *) warn "PATH" "Add $BIN_DIR to your PATH." ;;
 esac
+
+# No interactive setup here: a bot runs commands without a terminal, and the
+# owner approves the sign-in from their own browser.
+if [ "$MANAGED_HOST" -eq 1 ]; then
+  setup_cmd="$(sh_quote "$BIN_DIR/agentchat") setup --no-browser"
+  if [ -n "$SERVER" ]; then setup_cmd="$setup_cmd --server $(sh_quote "$SERVER")"; fi
+  printf '\n  %s→%s %s%-10s%s %s\n' "$V" "$R" "$M" "Next step" "$R" "Two steps finish the setup:"
+  more "1. Run this, then open the link it prints in your own browser:"
+  more "   $setup_cmd"
+  more "2. Add this as a stdio MCP server, with each bot's own name:"
+  more "   $(sh_quote "$BIN_DIR/agentchat-mcp") --grokbot=<bot-name>"
+  printf '\n'
+  exit 0
+fi
 
 # 5. Hand over to the interactive setup. Piped through sh, stdin is the
 # script itself, so the setup reads the terminal directly. With no terminal
