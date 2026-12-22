@@ -337,6 +337,7 @@ impl Engine {
         }
 
         // Branch B: endpoint-wide live listener.
+        self.settle_delegated_endpoint(&ep).await;
         // In-place upgrade: a listening session pairs accepted links back (bidirectional).
         self.upgrade_unpaired_shares(&ep, None).await;
         if let Some(turn) = self.confined_turn(&ep)
@@ -504,7 +505,7 @@ impl Engine {
     ) -> bool {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
-        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(ep).admits_live();
         let me = self.me();
         let st = self.state();
         let mut batch = LiveBatchState::default();
@@ -512,7 +513,7 @@ impl Engine {
             entry.endpoint.as_ref() == Some(ep)
                 && entry.lease.is_none()
                 && !entry.human_only
-                && (!entry.awaiting_hook_proof || guard_enforced)
+                && (!entry.awaiting_hook_proof || guard_admits_live)
                 && !entry.quiet_ride_along
                 && (include_notes || !entry.is_note)
                 && (kind == ListenerKind::ToolResult || !entry.nudged)
@@ -573,7 +574,7 @@ impl Engine {
         // Law L6: Prompt-authority doors (`Channel` / `HookRewake`) receive ZERO peer items.
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
-        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(ep).admits_live();
         let me = self.me();
         let mut notices = Vec::new();
         let mut batch = LiveBatchState::default();
@@ -589,7 +590,7 @@ impl Engine {
                 if entry.endpoint.as_ref() != Some(ep)
                     || entry.lease.is_some()
                     || entry.human_only
-                    || (entry.awaiting_hook_proof && !guard_enforced)
+                    || (entry.awaiting_hook_proof && !guard_admits_live)
                     || entry.quiet_ride_along
                 {
                     continue;

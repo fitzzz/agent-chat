@@ -48,6 +48,58 @@ pub enum PlatformError {
     NotImplemented(&'static str),
 }
 
+/// Host environment profile. Everything except a verified managed Grokbot container is
+/// [`RuntimeProfile::Standard`]; only the platform crate's detector ever sets anything else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeProfile {
+    #[default]
+    Standard,
+    Grokbot,
+}
+
+/// Longest accepted bot or profile slug.
+pub const MAX_SLUG_LEN: usize = 32;
+
+fn valid_slug(raw: &str, extra: &[u8]) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() <= MAX_SLUG_LEN
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(b))
+}
+
+/// Accepts `^[a-z0-9][a-z0-9-]{0,31}$`.
+///
+/// # Errors
+/// Returns a static explanation when `raw` is not a valid bot slug.
+pub fn validate_bot_slug(raw: &str) -> Result<&str, &'static str> {
+    if valid_slug(raw, b"-") {
+        Ok(raw)
+    } else {
+        Err(
+            "bot name must be 1-32 lowercase letters, digits, or hyphens, starting with a letter or digit",
+        )
+    }
+}
+
+/// Accepts `^[a-z0-9][a-z0-9_-]{0,31}$`.
+///
+/// # Errors
+/// Returns a static explanation when `raw` is not a valid profile slug.
+pub fn validate_profile_slug(raw: &str) -> Result<&str, &'static str> {
+    if valid_slug(raw, b"-_") {
+        Ok(raw)
+    } else {
+        Err(
+            "profile name must be 1-32 lowercase letters, digits, hyphens, or underscores, starting with a letter or digit",
+        )
+    }
+}
+
 /// Cross-platform capability flags driving OS-agnostic branching without target-OS conditionals.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlatformCapabilities {
@@ -62,6 +114,8 @@ pub struct PlatformCapabilities {
     pub supports_codex_control_socket: bool,
     /// 108 Linux, 104 macOS, 256 Windows.
     pub max_local_socket_path_bytes: usize,
+    #[serde(default)]
+    pub runtime_profile: RuntimeProfile,
 }
 
 // --- 1. AppPaths ---

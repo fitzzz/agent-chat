@@ -1,7 +1,7 @@
 //! `doctor` self-check: audit hash-chain integrity, unresolved ring attempts, tampered holds,
 //! secret-store health, sandbox strength, and answerer readiness — content-free.
 
-use agentchat_platform_api::{SandboxStrength, SecretStoreStatus};
+use agentchat_platform_api::{RuntimeProfile, SandboxStrength, SecretStoreStatus};
 use agentchat_ports::{Readiness, StoreError};
 use agentchat_protocol::AnsweringMode;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,9 @@ pub struct DoctorReport {
     /// Cumulative hub auto-streak breaker trips during this boot.
     #[serde(default)]
     pub group_breaker_trips: u64,
+    /// Present only in a managed container, so ordinary reports keep their exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_profile: Option<String>,
 }
 
 impl Engine {
@@ -148,6 +151,10 @@ impl Engine {
             group_legacy_members,
             group_seq_gaps,
             group_breaker_trips,
+            runtime_profile: match self.inner.platform.caps.runtime_profile {
+                RuntimeProfile::Standard => None,
+                RuntimeProfile::Grokbot => Some("grokbot".to_string()),
+            },
         }
     }
 }

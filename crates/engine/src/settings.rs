@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use agentchat_ipc_contract::ClientKind;
 use agentchat_platform_api::PlatformError;
+use agentchat_policy::OwnerDecision;
 use agentchat_ports::DirectoryError;
 use agentchat_protocol::{AnsweringMode, Intent, SharedSessionId};
 use agentchat_server_contract::{
@@ -289,6 +290,9 @@ impl Engine {
                 "widening needs a local human surface".to_string(),
             ));
         }
+        if widening {
+            self.refuse_widening_during_delegated_turn()?;
+        }
         if widening && origin == ChangeOrigin::Web {
             return Err(EngineError::Forbidden(
                 "web widening must go through a setting request".to_string(),
@@ -379,6 +383,7 @@ impl Engine {
                 "allowing new intents needs a local human surface".to_string(),
             ));
         }
+        self.refuse_widening_during_delegated_turn()?;
         let grants = self.grants_for_session(session_id).await;
         let mut changed = 0;
         for id in grants {
@@ -1015,6 +1020,9 @@ impl Engine {
                 "setting requests need a local human confirmation".to_string(),
             ));
         }
+        if accept {
+            self.refuse_widening_during_delegated_turn()?;
+        }
         let pending = self
             .state()
             .settings
@@ -1237,6 +1245,9 @@ impl Engine {
                 decision,
                 edited_reply,
             } => {
+                if decision != OwnerDecision::Decline {
+                    self.refuse_widening_during_delegated_turn()?;
+                }
                 let code = self.hold_confirm_code(&hold);
                 let out = self
                     .decide(
@@ -1332,6 +1343,7 @@ impl Engine {
                 "plugin trust needs a local human".to_string(),
             ));
         }
+        self.refuse_widening_during_delegated_turn()?;
         let digest = crate::rng::from_hex(sha256_hex)
             .filter(|d| d.len() == 32)
             .ok_or_else(|| {
@@ -1348,14 +1360,25 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(e.to_string()))
     }
 
+    /// Setup needs a local human, or a first-time managed container
+    /// ([`Engine::allows_non_tty_grokbot_setup`]) driven through the CLI.
+    fn authorize_setup(&self, caller: &Caller) -> Result<(), EngineError> {
+        self.refuse_widening_during_delegated_turn()?;
+        if caller.is_local_human()
+            || (caller.kind == ClientKind::Cli && self.allows_non_tty_grokbot_setup())
+        {
+            Ok(())
+        } else {
+            Err(EngineError::Forbidden(
+                "setup needs a local human".to_string(),
+            ))
+        }
+    }
+
     /// `setup.set_server`: validates strictly, clears prior-origin credentials when switching
     /// servers, reconfigures `Directory` live, and persists to `SecretStore`.
     pub async fn set_server(&self, caller: &Caller, url: &str) -> Result<(), EngineError> {
-        if !caller.is_local_human() {
-            return Err(EngineError::Forbidden(
-                "setup needs a local human".to_string(),
-            ));
-        }
+        self.authorize_setup(caller)?;
         let (normalized, is_loopback_http) = validate_server_url(url)?;
         let prev_origin = self
             .state()
@@ -1478,11 +1501,7 @@ impl Engine {
         &self,
         caller: &Caller,
     ) -> Result<DeviceLoginStartResponse, EngineError> {
-        if !caller.is_local_human() {
-            return Err(EngineError::Forbidden(
-                "setup needs a local human".to_string(),
-            ));
-        }
+        self.authorize_setup(caller)?;
         // Register cancellation token and bump generation BEFORE awaiting start_device_login
         // so a concurrent sign_out or set_server cancels this login attempt deterministically.
         let poll_cancel = CancellationToken::new();

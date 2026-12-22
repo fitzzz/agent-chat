@@ -31,6 +31,10 @@ pub const HARD_DENIED_GLOBS: &[&str] = &[
     "**/.npmrc",
     "**/secrets/**",
     "**/.git/**",
+    "**/agent-chat/secrets/**",
+    "**/agent-chat/state/**",
+    "**/agent-chat/grokbot/**",
+    "**/agent-chat/profiles/**",
 ];
 
 /// Largest single file the reader will open (bytes).

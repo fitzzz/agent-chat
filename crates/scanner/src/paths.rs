@@ -36,6 +36,10 @@ pub const DEFAULT_DENY_GLOBS: &[&str] = &[
     "**/*.tfstate",
     "**/*.tfstate.*",
     "**/.htpasswd",
+    "**/agent-chat/secrets/**",
+    "**/agent-chat/state/**",
+    "**/agent-chat/grokbot/**",
+    "**/agent-chat/profiles/**",
 ];
 
 /// Why a path was refused. Deliberately coarse: callers surface only `PolicyDenied`.
@@ -391,6 +395,24 @@ mod tests {
             ..ok("src/link")
         };
         assert_eq!(f.check(&link_root), Err(PathDenied::SymlinkEscape));
+    }
+
+    #[test]
+    fn agent_chat_private_directories_are_always_denied() {
+        let f = PathFence::new(&[".".to_string()], &[]).unwrap();
+        for dir in ["secrets", "state", "grokbot", "profiles"] {
+            for path in [
+                format!("agent-chat/{dir}"),
+                format!("agent-chat/{dir}/x.json"),
+                format!("nested/Agent-Chat/{dir}/deep/x.json"),
+            ] {
+                assert_eq!(f.check(&ok(&path)), Err(PathDenied::DeniedGlob), "{path}");
+            }
+        }
+        // Only the product's own directories are fenced, not look-alikes in a normal repo.
+        for path in ["connectors/grokbot/src/lib.rs", "src/state/mod.rs"] {
+            assert!(f.check(&ok(path)).is_ok(), "{path}");
+        }
     }
 
     #[test]

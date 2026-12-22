@@ -1,10 +1,10 @@
 //! Per-user application directories (`etcetera`), with an optional endpoint override for OSes
 //! whose socket naming differs from `runtime_dir/daemon.sock`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use agentchat_brand::Brand;
-use agentchat_platform_api::{AppPaths, PlatformError};
+use agentchat_platform_api::{AppPaths, PlatformError, RuntimeProfile, validate_profile_slug};
 use etcetera::app_strategy::{AppStrategy as _, AppStrategyArgs, choose_app_strategy};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,15 +15,121 @@ pub struct PortablePaths {
     cache: PathBuf,
     runtime: PathBuf,
     socket_name: Option<String>,
+    /// Unprofiled config directory: `host-profile.json` describes the machine, not one profile.
+    host_config: PathBuf,
+    instance_suffix: Option<String>,
+}
+
+/// Directory names that build tools, caches, or sandbox snapshots routinely wipe. Relocating
+/// durable identity and state below one of them would silently lose it.
+const VOLATILE_SEGMENTS: &[&str] = &[
+    "dist", "build", "out", "coverage", "target", ".cache", ".next",
+];
+
+/// File in the config directory pinning the machine's [`RuntimeProfile`].
+pub const HOST_PROFILE_FILE: &str = "host-profile.json";
+const MAX_HOST_PROFILE_BYTES: u64 = 4_096;
+
+/// Stable, non-cryptographic 32-bit FNV-1a digest naming a relocated instance's socket directory.
+fn short_digest(raw: &str) -> String {
+    let hash = raw.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{hash:08x}")
+}
+
+fn validate_home_override(raw: &str, product: &str) -> Result<PathBuf, PlatformError> {
+    let path = Path::new(raw);
+    let refuse = |why: &str| Err(PlatformError::PermissionDenied(format!("{why}: {raw}")));
+    if !path.is_absolute() {
+        return refuse("the Agent Chat home override must be an absolute path");
+    }
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                return refuse("the Agent Chat home override must not contain `..`");
+            }
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().to_lowercase();
+                if VOLATILE_SEGMENTS.contains(&name.as_str()) {
+                    return refuse(
+                        "the Agent Chat home override is inside a directory that gets cleaned up",
+                    );
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+        }
+    }
+    // Always end in the product directory so the read/write fences keep recognizing it.
+    Ok(if path.file_name().is_some_and(|n| n == product) {
+        path.components().collect()
+    } else {
+        path.components().collect::<PathBuf>().join(product)
+    })
 }
 
 impl PortablePaths {
     /// Native per-user directories for `brand` (XDG on Linux, Apple and Windows conventions
-    /// elsewhere). Platforms without a runtime directory use `state_dir/run`.
+    /// elsewhere), honoring the optional `<PREFIX>HOME` and `<PREFIX>PROFILE` overrides.
+    /// Platforms without a runtime directory use `state_dir/run`.
     ///
     /// # Errors
-    /// Fails when the home directory cannot be determined.
+    /// Fails when the home directory cannot be determined or an override is invalid.
     pub fn for_brand(brand: &Brand) -> Result<Self, PlatformError> {
+        let var = |name: &str| {
+            std::env::var(brand.env_var(name))
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self::with_overrides(brand, var("HOME").as_deref(), var("PROFILE").as_deref())
+    }
+
+    /// [`PortablePaths::for_brand`] with explicit overrides: `home` relocates every directory
+    /// under one root, `profile` namespaces a separate device enrollment. With neither, the
+    /// native layout is returned unchanged.
+    ///
+    /// # Errors
+    /// Fails when the home directory cannot be determined, `home` is not an absolute durable
+    /// path, or `profile` is not a valid slug.
+    pub fn with_overrides(
+        brand: &Brand,
+        home: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Self, PlatformError> {
+        let (mut paths, digest) = match home {
+            Some(raw) => {
+                let root = validate_home_override(raw, brand.product_name)?;
+                let digest = short_digest(&root.to_string_lossy());
+                (Self::rooted(&root), Some(digest))
+            }
+            None => (Self::native(brand)?, None),
+        };
+        let profile = profile
+            .map(validate_profile_slug)
+            .transpose()
+            .map_err(|why| PlatformError::PermissionDenied(why.to_string()))?;
+        if let Some(slug) = profile {
+            for dir in [
+                &mut paths.config,
+                &mut paths.data,
+                &mut paths.state,
+                &mut paths.cache,
+                &mut paths.runtime,
+            ] {
+                *dir = dir.join("profiles").join(slug);
+            }
+        }
+        paths.instance_suffix = match (profile, digest) {
+            (None, None) => None,
+            (Some(slug), None) => Some(format!("-p-{slug}")),
+            (None, Some(digest)) => Some(format!("-{digest}")),
+            (Some(slug), Some(digest)) => Some(format!("-p-{slug}-{digest}")),
+        };
+        Ok(paths)
+    }
+
+    fn native(brand: &Brand) -> Result<Self, PlatformError> {
         let (tld, author) = brand
             .reverse_dns
             .split_once('.')
@@ -38,6 +144,8 @@ impl PortablePaths {
         let state = strategy.state_dir().unwrap_or_else(|| data.join("state"));
         let runtime = strategy.runtime_dir().unwrap_or_else(|| state.join("run"));
         Ok(Self {
+            host_config: strategy.config_dir(),
+            instance_suffix: None,
             config: strategy.config_dir(),
             data,
             cache: strategy.cache_dir(),
@@ -51,6 +159,8 @@ impl PortablePaths {
     #[must_use]
     pub fn rooted(root: &Path) -> Self {
         Self {
+            host_config: root.join("config"),
+            instance_suffix: None,
             config: root.join("config"),
             data: root.join("data"),
             state: root.join("state"),
@@ -67,11 +177,65 @@ impl PortablePaths {
         self
     }
 
+    /// Replaces the cache directory (for example when the native one is not durable).
+    #[must_use]
+    pub fn with_cache_dir(mut self, cache: PathBuf) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Suffix keeping a relocated or profiled instance's socket apart from the default daemon's
+    /// (`None` for the native layout).
+    #[must_use]
+    pub fn instance_suffix(&self) -> Option<&str> {
+        self.instance_suffix.as_deref()
+    }
+
+    /// Location of the machine-wide [`HOST_PROFILE_FILE`] (shared by every profile).
+    #[must_use]
+    pub fn host_profile_path(&self) -> PathBuf {
+        self.host_config.join(HOST_PROFILE_FILE)
+    }
+
+    /// The runtime profile pinned in [`HOST_PROFILE_FILE`], or `None` when the file is absent,
+    /// oversized, not a regular file, or unrecognized. A pin is only a hint: the platform
+    /// detector still vetoes it on ordinary machines.
+    #[must_use]
+    pub fn read_host_profile_pin(&self) -> Option<RuntimeProfile> {
+        let path = self.host_profile_path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_HOST_PROFILE_BYTES {
+            return None;
+        }
+        parse_host_profile_pin(&std::fs::read_to_string(&path).ok()?)
+    }
+
     /// Replaces the daemon endpoint name (macOS short socket path, Windows pipe name).
     #[must_use]
     pub fn with_socket_name(mut self, name: impl Into<String>) -> Self {
         self.socket_name = Some(name.into());
         self
+    }
+}
+
+/// Reads the single `"runtime_profile"` member of the small flat JSON object the installer
+/// writes. Anything ambiguous (missing, repeated, or unknown value) is `None`.
+fn parse_host_profile_pin(raw: &str) -> Option<RuntimeProfile> {
+    let body = raw.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut values = body.split("\"runtime_profile\"").skip(1);
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    match value.split('"').next()? {
+        "grokbot" => Some(RuntimeProfile::Grokbot),
+        "standard" => Some(RuntimeProfile::Standard),
+        _ => None,
     }
 }
 
@@ -142,6 +306,93 @@ mod tests {
         assert!(p.daemon_socket_name().ends_with("daemon.sock"));
         let p = p.with_socket_name("pipe-name");
         assert_eq!(p.daemon_socket_name(), "pipe-name");
+    }
+
+    #[test]
+    fn home_override_relocates_everything_under_the_product_directory() {
+        let brand = &Brand::CURRENT;
+        for raw in [
+            "/workspace",
+            "/workspace/agent-chat",
+            "/workspace/agent-chat/",
+        ] {
+            let p = PortablePaths::with_overrides(brand, Some(raw), None).unwrap();
+            assert_eq!(p.state_dir(), PathBuf::from("/workspace/agent-chat/state"));
+            assert_eq!(
+                p.host_profile_path(),
+                PathBuf::from("/workspace/agent-chat/config/host-profile.json")
+            );
+            assert_eq!(p.instance_suffix().unwrap().len(), 9, "{raw}");
+        }
+        for bad in [
+            "relative/dir",
+            "/workspace/../etc",
+            "/workspace/dist/x",
+            "/workspace/Target",
+            "/home/box/.cache/agent-chat",
+            "/srv/.next",
+        ] {
+            assert!(
+                PortablePaths::with_overrides(brand, Some(bad), None).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_override_namespaces_state_but_shares_the_host_profile() {
+        let brand = &Brand::CURRENT;
+        let base = PortablePaths::with_overrides(brand, None, None).unwrap();
+        let p = PortablePaths::with_overrides(brand, None, Some("it_bot-1")).unwrap();
+        assert_eq!(base.instance_suffix(), None);
+        assert_eq!(p.instance_suffix(), Some("-p-it_bot-1"));
+        assert_eq!(p.state_dir(), base.state_dir().join("profiles/it_bot-1"));
+        assert_eq!(p.config_dir(), base.config_dir().join("profiles/it_bot-1"));
+        assert_eq!(p.host_profile_path(), base.host_profile_path());
+        for bad in ["", "-x", "Upper", "a/b", "..", &"a".repeat(33)] {
+            assert!(
+                PortablePaths::with_overrides(brand, None, Some(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let both = PortablePaths::with_overrides(brand, Some("/workspace"), Some("a")).unwrap();
+        assert!(both.instance_suffix().unwrap().starts_with("-p-a-"));
+    }
+
+    #[test]
+    fn host_profile_pin_is_strict_and_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PortablePaths::rooted(dir.path());
+        assert_eq!(p.read_host_profile_pin(), None);
+        std::fs::create_dir_all(p.config_dir()).unwrap();
+        for (raw, want) in [
+            (
+                "{\n  \"version\": 1,\n  \"runtime_profile\": \"grokbot\"\n}\n",
+                Some(RuntimeProfile::Grokbot),
+            ),
+            (
+                "{\"runtime_profile\":\"standard\"}",
+                Some(RuntimeProfile::Standard),
+            ),
+            ("{\"runtime_profile\":\"other\"}", None),
+            ("{\"runtime_profile\":true}", None),
+            (
+                "{\"runtime_profile\":\"standard\",\"runtime_profile\":\"grokbot\"}",
+                None,
+            ),
+            ("{\"note\":\"grokbot\"}", None),
+            ("grokbot", None),
+            ("", None),
+        ] {
+            std::fs::write(p.host_profile_path(), raw).unwrap();
+            assert_eq!(p.read_host_profile_pin(), want, "{raw}");
+        }
+        std::fs::write(
+            p.host_profile_path(),
+            format!("{{\"runtime_profile\":\"grokbot\"{}}}", " ".repeat(5_000)),
+        )
+        .unwrap();
+        assert_eq!(p.read_host_profile_pin(), None, "oversized pin");
     }
 
     #[test]

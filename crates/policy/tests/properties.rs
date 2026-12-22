@@ -194,6 +194,16 @@ fn random_body(rng: &mut Rng, w: &World) -> EnvelopeBody {
     b
 }
 
+fn guard_of(c: &Ctx) -> GuardStatus {
+    if c.live_confinement_active {
+        GuardStatus::Enforced
+    } else if c.host_delegated {
+        GuardStatus::HostDelegated
+    } else {
+        GuardStatus::Unverified
+    }
+}
+
 fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
     let mut c = Ctx::new(w);
     c.already_seen = rng.below(10) == 0;
@@ -204,8 +214,13 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
     c.budget_exceeded = rng.below(5) == 0;
     c.thread_auto_turns = [0, 19, 20][rng.below(3)];
     c.live_confinement_active = rng.coin();
+    c.host_delegated = !c.live_confinement_active && rng.coin();
     c.act_grant = authorize_action(
-        [GuardStatus::Unverified, GuardStatus::Enforced][rng.below(2)],
+        [
+            GuardStatus::Unverified,
+            GuardStatus::Enforced,
+            GuardStatus::HostDelegated,
+        ][rng.below(3)],
         [
             ActionPolicy::AskBeforeActions,
             ActionPolicy::AllowOwnComputers,
@@ -278,11 +293,7 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
             }
         });
     c.act_grant = authorize_action(
-        if c.live_confinement_active {
-            GuardStatus::Enforced
-        } else {
-            GuardStatus::Unverified
-        },
+        guard_of(&c),
         effective_policy,
         rng.coin(),
         c.repo_policy.as_ref(),
@@ -403,6 +414,7 @@ fn live_ctx(rng: &mut Rng, w: &World) -> Ctx {
     if rng.coin() {
         let mut friendly = Ctx::new(w);
         friendly.live_confinement_active = c.live_confinement_active;
+        friendly.host_delegated = c.host_delegated;
         friendly.repo_policy = match rng.below(4) {
             0 => Some(RepoPolicy {
                 max_action_policy: Some(ActionPolicy::AskBeforeActions),
@@ -432,11 +444,7 @@ fn live_ctx(rng: &mut Rng, w: &World) -> Ctx {
             }
         });
         friendly.act_grant = authorize_action(
-            if friendly.live_confinement_active {
-                GuardStatus::Enforced
-            } else {
-                GuardStatus::Unverified
-            },
+            guard_of(&friendly),
             eff_policy,
             rng.coin(),
             friendly.repo_policy.as_ref(),
@@ -480,6 +488,10 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
             if h.get().reason == HoldReason::LiveConfinementUnavailable {
                 unavailable += 1;
                 assert!(!ctx.live_confinement_active, "case {case}");
+                assert!(
+                    !ctx.host_delegated || clamped,
+                    "case {case}: unclamped delegated session held as unconfined"
+                );
             }
             if clamped
                 && ctx.live_confinement_active
@@ -504,7 +516,10 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
             continue;
         }
         produced += 1;
-        assert!(ctx.live_confinement_active, "case {case}: no confinement");
+        assert!(
+            ctx.live_confinement_active || (ctx.host_delegated && !clamped),
+            "case {case}: neither confined nor unclamped host-delegated"
+        );
         let BodyKind::Request(req) = &b.kind else {
             panic!("case {case}: non-request routed live");
         };
@@ -699,7 +714,11 @@ fn live_session_stays_unreachable_from_evaluate_inbound_with_live_contexts() {
 #[test]
 fn authorize_action_mints_only_for_enforced_guard_and_allowing_policy() {
     use ActionPolicy::{AllowEveryoneHere, AllowOwnComputers, AskBeforeActions};
-    for guard in [GuardStatus::Unverified, GuardStatus::Enforced] {
+    for guard in [
+        GuardStatus::Unverified,
+        GuardStatus::Enforced,
+        GuardStatus::HostDelegated,
+    ] {
         for policy in [AskBeforeActions, AllowOwnComputers, AllowEveryoneHere] {
             for own in [false, true] {
                 let minted = authorize_action(guard, policy, own, None).is_some();
@@ -748,6 +767,77 @@ fn authorize_action_mints_only_for_enforced_guard_and_allowing_policy() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn host_delegated_never_acts_never_hands_off_and_never_overrides_a_clamp() {
+    let w = World::new();
+    let mut rng = Rng(0x6B07);
+    let pool = live_pool(&mut rng, &w);
+    let (mut delivered, mut clamp_held, mut handoff_held) = (0usize, 0usize, 0usize);
+    for case in 0..4_000 {
+        let (b, opened) = &pool[rng.below(pool.len())];
+        let mut ctx = live_ctx(&mut rng, &w);
+        ctx.live_confinement_active = false;
+        ctx.host_delegated = true;
+        ctx.act_grant = authorize_action(
+            GuardStatus::HostDelegated,
+            ActionPolicy::AllowEveryoneHere,
+            true,
+            None,
+        );
+        assert!(ctx.act_grant.is_none(), "case {case}: delegated ActGrant");
+        // Even a grant minted elsewhere must not turn into an action route here.
+        if rng.coin() {
+            ctx.act_grant = authorize_action(
+                GuardStatus::Enforced,
+                ActionPolicy::AllowEveryoneHere,
+                true,
+                None,
+            );
+        }
+        let clamped = ctx.repo_policy.as_ref().is_some_and(|r| {
+            r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
+        }) || ctx
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
+        let intent = match &b.kind {
+            BodyKind::Request(r) => Some(r.intent),
+            _ => None,
+        };
+        match evaluate_inbound(opened, b, &ctx.ctx()) {
+            InboundVerdict::Deliver(d) => {
+                let route = d.get().route;
+                assert_ne!(route, Route::LiveSession, "case {case}");
+                assert_ne!(route, Route::AutoLiveAct, "case {case}");
+                assert_ne!(intent, Some(Intent::Handoff), "case {case}");
+                if route == Route::AutoLiveReadOnly {
+                    delivered += 1;
+                    assert!(!clamped, "case {case}: clamp ignored");
+                    assert_eq!(
+                        d.receipt().stages.last().unwrap().note.as_deref(),
+                        Some("g13:auto_live_host_delegated"),
+                        "case {case}"
+                    );
+                }
+            }
+            InboundVerdict::Hold(h) => {
+                if h.get().reason == HoldReason::LiveConfinementUnavailable {
+                    clamp_held += 1;
+                    // An action grant without confinement also fails closed.
+                    assert!(clamped || ctx.act_grant.is_some(), "case {case}");
+                }
+                if intent == Some(Intent::Handoff) {
+                    handoff_held += 1;
+                }
+            }
+            InboundVerdict::Reject { .. } | InboundVerdict::Drop { .. } => {}
+        }
+    }
+    assert!(delivered > 20, "never delivered ({delivered})");
+    assert!(clamp_held > 20, "never held a clamp ({clamp_held})");
+    assert!(handoff_held > 20, "never held a handoff ({handoff_held})");
 }
 
 #[test]

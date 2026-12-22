@@ -1,6 +1,7 @@
 //! Explicit opt-in plain-file secret store for headless boxes without an OS keychain.
 //!
-//! It always reports [`SecretStoreStatus::PlainFileWarning`] so `doctor`, the tray, and the web
+//! Opened with [`FileSecretStore::new`] or [`FileSecretStore::with_private_writer`] it always
+//! reports [`SecretStoreStatus::PlainFileWarning`] so `doctor`, the tray, and the web
 //! dashboard can keep the weaker storage visible. OS platform crates inject a [`PrivateFileWriter`]
 //! so secret directories (`0700`) and secret files (`0600`) are created with owner-only
 //! permissions while keeping `platform-portable` free of OS conditionals (Rule A6).
@@ -24,10 +25,15 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// (`0700` parent directory and `0600` file on Unix/macOS).
 pub type PrivateFileWriter = Arc<dyn Fn(&Path, &[u8]) -> Result<(), PlatformError> + Send + Sync>;
 
+/// Callback injected by an OS crate that verifies a secret directory and everything in it is
+/// private to the current user (owner, modes, no symlinks) without repairing anything.
+pub type SecretDirAuditor = Arc<dyn Fn(&Path) -> Result<(), PlatformError> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct FileSecretStore {
     dir: PathBuf,
     writer: Option<PrivateFileWriter>,
+    auditor: Option<SecretDirAuditor>,
 }
 
 impl fmt::Debug for FileSecretStore {
@@ -35,6 +41,7 @@ impl fmt::Debug for FileSecretStore {
         f.debug_struct("FileSecretStore")
             .field("dir", &self.dir)
             .field("has_private_writer", &self.writer.is_some())
+            .field("audited", &self.auditor.is_some())
             .finish()
     }
 }
@@ -42,7 +49,11 @@ impl fmt::Debug for FileSecretStore {
 impl FileSecretStore {
     #[must_use]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, writer: None }
+        Self {
+            dir,
+            writer: None,
+            auditor: None,
+        }
     }
 
     /// Creates a file secret store that delegates every write to an OS-specific owner-only file
@@ -52,7 +63,30 @@ impl FileSecretStore {
         Self {
             dir,
             writer: Some(writer),
+            auditor: None,
         }
+    }
+
+    /// File store for a managed single-user container that has no OS keychain by design. The
+    /// directory is audited before every use: `Ready` while the audit passes, otherwise
+    /// `Unavailable`, and every read, write, and delete is refused until it is fixed.
+    #[must_use]
+    pub fn for_managed_container(
+        dir: PathBuf,
+        writer: PrivateFileWriter,
+        auditor: SecretDirAuditor,
+    ) -> Self {
+        Self {
+            dir,
+            writer: Some(writer),
+            auditor: Some(auditor),
+        }
+    }
+
+    fn audit(&self) -> Result<(), PlatformError> {
+        self.auditor
+            .as_ref()
+            .map_or(Ok(()), |audit| audit(&self.dir))
     }
 
     #[must_use]
@@ -78,6 +112,14 @@ fn io(context: &str, e: &std::io::Error) -> PlatformError {
 #[async_trait]
 impl SecretStore for FileSecretStore {
     async fn status(&self) -> SecretStoreStatus {
+        if self.auditor.is_some() {
+            return match self.audit() {
+                Ok(()) => SecretStoreStatus::Ready,
+                Err(e) => SecretStoreStatus::Unavailable {
+                    reason: e.to_string(),
+                },
+            };
+        }
         SecretStoreStatus::PlainFileWarning {
             path: self.dir.to_string_lossy().into_owned(),
         }
@@ -85,6 +127,7 @@ impl SecretStore for FileSecretStore {
 
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
         let path = self.path_for(key)?;
+        self.audit()?;
         match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
                 return Err(PlatformError::PermissionDenied(format!(
@@ -105,6 +148,7 @@ impl SecretStore for FileSecretStore {
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
         let path = self.path_for(key)?;
+        self.audit()?;
         if let Some(writer) = &self.writer {
             return writer(&path, value);
         }
@@ -143,6 +187,7 @@ impl SecretStore for FileSecretStore {
 
     async fn delete(&self, key: &str) -> Result<(), PlatformError> {
         let path = self.path_for(key)?;
+        self.audit()?;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -191,6 +236,41 @@ mod tests {
         store.delete("../../escape").await.unwrap();
         assert_eq!(store.get("../../escape").await.unwrap(), None);
         assert!(store.put("", b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_container_store_is_ready_only_while_the_audit_passes() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&healthy);
+        let store = FileSecretStore::for_managed_container(
+            dir.path().to_path_buf(),
+            Arc::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| io("write", &e))),
+            Arc::new(move |_| {
+                if flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(PlatformError::PermissionDenied("tampered".to_string()))
+                }
+            }),
+        );
+        assert_eq!(store.status().await, SecretStoreStatus::Ready);
+        store.put("k", b"v").await.unwrap();
+        healthy.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            store.status().await,
+            SecretStoreStatus::Unavailable { .. }
+        ));
+        assert!(store.get("k").await.is_err());
+        assert!(store.put("k", b"w").await.is_err());
+        assert!(store.delete("k").await.is_err());
+        healthy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            store.get("k").await.unwrap().as_deref().map(Vec::as_slice),
+            Some(b"v".as_slice())
+        );
     }
 
     #[tokio::test]

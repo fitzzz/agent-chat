@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{
-    GuardStatus, InboxItemKind, PeerOrigin, ROOM_HISTORY_WITHHELD_TEXT, Receipt, SafeLabel, Stage,
-    StageOutcome, build_room_catchup_delivery, build_room_catchup_doorbell, sanitize,
+    InboxItemKind, PeerOrigin, ROOM_HISTORY_WITHHELD_TEXT, Receipt, SafeLabel, Stage, StageOutcome,
+    build_room_catchup_delivery, build_room_catchup_doorbell, sanitize,
 };
 use agentchat_protocol::{
     AnsweringMode, BodyKind, CAP_ROOM_HISTORY_V1, Control, EnvelopeBody, EnvelopeHeader,
@@ -38,6 +38,7 @@ use crate::engine::{
     Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, Ticket,
     sanitize_label,
 };
+use crate::live::delegated_cannot_clamp;
 use crate::origin::PeerRouteKey;
 
 /// Per-entry stored text cap (bytes) so host history stays bounded in memory/SecretStore while
@@ -925,10 +926,12 @@ impl Engine {
             }
         }
         let live_cap = self.turn_base_capability(Some(&local_session), true);
+        let guard = self.guard_status(&local_endpoint);
         let live_mode_eligible = !paused
+            && !delegated_cannot_clamp(guard, live_cap)
             && effective_mode == AnsweringMode::LiveReadOnly
             && (live_cap != ConfineCapability::ReadOnly || risk_chips.is_empty());
-        let guard_enforced = self.guard_status(&local_endpoint) == GuardStatus::Enforced;
+        let guard_admits_live = guard.admits_live();
 
         let catchup_room_tag = RoomTag {
             session: guest_room.host_session.clone(),
@@ -958,8 +961,8 @@ impl Engine {
             None
         };
         let store_as_live = live_mode_eligible && catchup_delivery.is_some();
-        let live_enforced = store_as_live && guard_enforced;
-        let awaiting_hook_proof = store_as_live && !guard_enforced;
+        let live_enforced = store_as_live && guard_admits_live;
+        let awaiting_hook_proof = store_as_live && !guard_admits_live;
 
         let item = InboxItem {
             ticket: task.clone(),

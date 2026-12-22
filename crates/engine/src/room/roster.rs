@@ -473,7 +473,7 @@ impl Engine {
         if self.confined_turn(ep).is_none() {
             let ep_lock = self.endpoint_ring_lock(ep);
             let _ep_guard = ep_lock.lock().await;
-            let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
+            let guard_admits_live = self.guard_status(ep).admits_live();
             let ring_now = self.now();
             let should_ring = {
                 let st = self.state();
@@ -483,7 +483,7 @@ impl Engine {
                         ep,
                         &ticket,
                         agentchat_policy::DoorbellKind::NoteAvailable,
-                        guard_enforced,
+                        guard_admits_live,
                         ring_now,
                     )
             };

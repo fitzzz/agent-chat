@@ -199,6 +199,7 @@ fn harness_with(panel: RecordingPanel) -> Harness {
             requires_daemon_claude_hold: false,
             supports_codex_control_socket: true,
             max_local_socket_path_bytes: 108,
+            runtime_profile: agentchat_platform_api::RuntimeProfile::Standard,
         },
         paths: Arc::new(FakePaths { root: root.clone() }),
         ipc: Arc::new(ipc.clone()),

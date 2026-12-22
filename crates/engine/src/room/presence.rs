@@ -223,7 +223,7 @@ impl Engine {
         self.persist_rooms().await;
         self.persist_inbox().await;
         let _ = self.persist_pending_hook_proof().await;
-        if self.guard_status(new_endpoint) == agentchat_policy::GuardStatus::Enforced {
+        if self.guard_status(new_endpoint).admits_live() {
             self.replay_pending_hook_proof_for_endpoint(new_endpoint)
                 .await;
         }
