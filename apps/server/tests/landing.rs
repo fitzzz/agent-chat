@@ -902,6 +902,9 @@ async fn packaging_install_sh_enforces_isolation_tofu_validation_backup_and_lock
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_RUNTIME_DIR", home.join(".runtime"))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("NO_COLOR", "1")
             .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
             .output()
@@ -914,6 +917,21 @@ async fn packaging_install_sh_enforces_isolation_tofu_validation_backup_and_lock
     let local_from = root.path().join("local_from");
     for d in [&home, &stub_bin, &local_from] {
         std::fs::create_dir_all(d).unwrap();
+    }
+    // `/usr/bin` stays on PATH, so every host-service tool needs a stub: without one the script
+    // reaches the real `systemctl --user` and restarts the developer's live daemon and tray.
+    let service_log = root.path().join("service.log");
+    for tool in ["systemctl", "loginctl", "xdg-mime"] {
+        let p = stub_bin.join(tool);
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"{tool} $*\" >> \"{}\"\n",
+                service_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     for bin in [
         "agentchat",
@@ -1100,6 +1118,9 @@ async fn packaging_install_sh_enforces_isolation_tofu_validation_backup_and_lock
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_RUNTIME_DIR", home.join(".runtime"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("NO_COLOR", "1")
         .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
         .stdout(std::process::Stdio::null())
