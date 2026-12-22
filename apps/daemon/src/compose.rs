@@ -9,11 +9,12 @@ use agentchat_answering::{
     default_answerers_with_shared_scanner, default_scanner,
 };
 use agentchat_brand::Brand;
+use agentchat_connector_api::bots::BotRegistry;
 use agentchat_connector_api::{ConnectorEnv, ConnectorFactory};
 use agentchat_connector_host::ConnectorHost;
 use agentchat_crypto::DeviceSecret;
 use agentchat_engine::{Daemon, DaemonConfig, DaemonParts, LocalIdentity, NamedSecret, RepoAccess};
-use agentchat_platform_api::{DaemonPlatform, SecretStore};
+use agentchat_platform_api::{DaemonPlatform, RuntimeProfile, SecretStore};
 use agentchat_ports::{AnswerError, Clock, Entropy, Link, SharedSessionRecord, WorkerRuntime};
 use agentchat_server_client::{ServerClient, ServerClientConfig};
 use agentchat_store::SqliteStore;
@@ -170,10 +171,11 @@ fn restrict_pre_migration_snapshot_files(data_dir: &Path) {
     }
 }
 
-/// All seven isolated external connectors (the Live MCP plane is built into `ConnectorHost`).
+/// The isolated external connectors (the Live MCP plane is built into `ConnectorHost`). The bot
+/// connector exists only inside a managed container; everywhere else it is not even registered.
 #[must_use]
-pub fn connector_factories() -> Vec<Box<dyn ConnectorFactory>> {
-    vec![
+pub fn connector_factories_for(profile: RuntimeProfile) -> Vec<Box<dyn ConnectorFactory>> {
+    let mut factories = vec![
         agentchat_connector_herdr::factory(),
         agentchat_connector_paseo::factory(),
         agentchat_connector_t3code::factory(),
@@ -181,7 +183,70 @@ pub fn connector_factories() -> Vec<Box<dyn ConnectorFactory>> {
         agentchat_connector_codex::factory(),
         agentchat_connector_opencode::factory(),
         agentchat_connector_acp::factory(),
-    ]
+    ];
+    if profile == RuntimeProfile::Grokbot {
+        factories.push(agentchat_connector_grokbot::factory());
+    }
+    factories
+}
+
+/// Whether to skip the direct office-LAN link. A managed container has no inbound network, so the
+/// link could only advertise addresses nobody can reach.
+fn relay_only(profile: RuntimeProfile, requested: Option<&str>) -> bool {
+    profile == RuntimeProfile::Grokbot
+        || requested.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+/// Every secret in the bots' webhook files, for outbound fingerprinting.
+fn collect_webhook_secrets(registry: &BotRegistry) -> Vec<NamedSecret> {
+    let mut out = Vec::new();
+    for bot in registry.list().unwrap_or_default() {
+        let Ok(Some(hook)) = registry.webhook(&bot) else {
+            continue;
+        };
+        let values = [
+            ("url", Some(hook.url)),
+            ("bearer", hook.bearer),
+            ("hmac", hook.hmac_secret),
+        ];
+        for (what, value) in values {
+            if let Some(value) = value.filter(|v| v.len() >= MIN_SECRET_LEN) {
+                out.push(NamedSecret::new(
+                    format!("webhook:{bot}:{what}"),
+                    value.into_bytes(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Refuses to start over an existing database whose key is gone. A new key could never open that
+/// database, and in a managed container a new device identity would silently replace the one
+/// teammates verified.
+async fn refuse_orphaned_database(
+    secrets: &dyn SecretStore,
+    db_path: &Path,
+    profile: RuntimeProfile,
+) -> Result<(), String> {
+    // Startup creates the empty file before SQLite writes to it.
+    if !std::fs::metadata(db_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    let required: &[&str] = match profile {
+        RuntimeProfile::Standard => &[STORE_KEY],
+        RuntimeProfile::Grokbot => &[STORE_KEY, DEVICE_SECRET_KEY],
+    };
+    for key in required {
+        let stored = secrets.get(key).await.map_err(|e| format!("{key}: {e}"))?;
+        if stored.is_none() {
+            return Err(format!(
+                "{} exists but its key `{key}` is missing from the secret store; restore the key, or move the database away to start over",
+                db_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_loopback_http(raw: &str) -> bool {
@@ -516,6 +581,9 @@ pub async fn compose(
     platform_select::ensure_private_dir(&data_dir)
         .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
 
+    let profile = platform.caps.runtime_profile;
+    let db_path = data_dir.join(DB_FILE);
+    refuse_orphaned_database(platform.secrets.as_ref(), &db_path, profile).await?;
     let store_key =
         load_or_create_key(platform.secrets.as_ref(), STORE_KEY, entropy.as_ref()).await?;
     let device_secret = load_or_create_key(
@@ -525,7 +593,6 @@ pub async fn compose(
     )
     .await?;
     let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
-    let db_path = data_dir.join(DB_FILE);
     let store = open_daemon_store(&db_path, store_key, *audit_key)?;
     restrict_pre_migration_snapshot_files(&data_dir);
 
@@ -618,14 +685,18 @@ pub async fn compose(
     server.set_relay_prover(Arc::new(DeviceSecret::from_bytes(device_secret)));
     let relay = server.relay_link();
 
-    let transport_key =
-        load_or_create_key(platform.secrets.as_ref(), TRANSPORT_KEY, entropy.as_ref()).await?;
-    let allowlist = PeerAllowlist::new();
-    let direct_link: Option<Arc<IrohLink>> = match IrohLink::bind(transport_key, allowlist).await {
-        Ok(link) => Some(Arc::new(link)),
-        Err(e) => {
-            tracing::warn!(error = %e, "office-LAN direct link unavailable; relay only");
-            None
+    let relay_only_request = std::env::var(Brand::CURRENT.env_var("RELAY_ONLY")).ok();
+    let direct_link: Option<Arc<IrohLink>> = if relay_only(profile, relay_only_request.as_deref()) {
+        None
+    } else {
+        let transport_key =
+            load_or_create_key(platform.secrets.as_ref(), TRANSPORT_KEY, entropy.as_ref()).await?;
+        match IrohLink::bind(transport_key, PeerAllowlist::new()).await {
+            Ok(link) => Some(Arc::new(link)),
+            Err(e) => {
+                tracing::warn!(error = %e, "office-LAN direct link unavailable; relay only");
+                None
+            }
         }
     };
     let direct: Option<Arc<dyn Link>> =
@@ -645,7 +716,11 @@ pub async fn compose(
         state_dir: state_dir.clone(),
     };
     // No compat-feed signing keys are trusted until a signed release pins them (Law L8).
-    let endpoints = Arc::new(ConnectorHost::new(env, connector_factories(), Vec::new()));
+    let endpoints = Arc::new(ConnectorHost::new(
+        env,
+        connector_factories_for(profile),
+        Vec::new(),
+    ));
     let shared_scanner: SharedScanner = Arc::new(RwLock::new(default_scanner()));
     let (worker_runtime, model_secret) =
         build_worker_runtime(platform.secrets.as_ref(), Arc::clone(&shared_scanner)).await;
@@ -681,12 +756,16 @@ pub async fn compose(
 
 /// Picks a human-readable computer name for device enrollment (never `"Me"`).
 #[must_use]
-pub fn detect_device_name() -> String {
+pub fn detect_device_name(profile: RuntimeProfile) -> String {
     if let Ok(raw) = std::env::var(Brand::CURRENT.env_var("DEVICE_NAME")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+    }
+    if profile == RuntimeProfile::Grokbot {
+        // A container's host name is a random id that would tell teammates nothing.
+        return "Grokbot".to_string();
     }
     if let Some(name) = platform_select::os_hostname() {
         return name;
@@ -715,12 +794,13 @@ pub async fn run(
     let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
     let state_dir = platform.paths.state_dir();
     let socket_name = platform.paths.daemon_socket_name();
+    let profile = platform.caps.runtime_profile;
     let composed = compose(platform, server_url, allow_insecure_http).await?;
     record_endpoint(&state_dir, &socket_name)?;
     let cfg = DaemonConfig {
         brand,
         server_url: composed.configured_server_url,
-        display_name: detect_device_name(),
+        display_name: detect_device_name(profile),
         repo_opener: Some(Arc::new(open_session_repo)),
         write_private_file: Some(Arc::new(|path, contents| {
             platform_select::write_private_file(path, contents).map_err(|e| e.to_string())
@@ -733,6 +813,11 @@ pub async fn run(
                 .map(|(label, value)| NamedSecret::new(label, value))
                 .collect()
         })),
+        host_secret_collector: (profile == RuntimeProfile::Grokbot).then(|| {
+            let registry = BotRegistry::new(&state_dir);
+            Arc::new(move || collect_webhook_secrets(&registry))
+                as agentchat_engine::HostSecretCollector
+        }),
         ..DaemonConfig::default()
     };
     let direct_link = composed.direct_link;
@@ -752,9 +837,11 @@ mod tests {
 
     #[test]
     fn detected_device_name_is_non_empty_and_not_me() {
-        let name = detect_device_name();
+        let name = detect_device_name(RuntimeProfile::Standard);
         assert!(!name.trim().is_empty());
         assert_ne!(name, "Me");
+        assert_ne!(name, "Grokbot");
+        assert_eq!(detect_device_name(RuntimeProfile::Grokbot), "Grokbot");
     }
 
     #[test]
@@ -765,15 +852,97 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_connectors_are_wired_once() {
-        let mut ids: Vec<String> = connector_factories()
-            .iter()
-            .map(|f| f.default_manifest().id)
+    fn connectors_are_wired_once_and_bots_only_in_a_managed_container() {
+        let ids = |profile| {
+            let mut ids: Vec<String> = connector_factories_for(profile)
+                .iter()
+                .map(|f| f.default_manifest().id)
+                .collect();
+            let wired = ids.len();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), wired, "duplicate connector ids: {ids:?}");
+            ids
+        };
+        let standard = ids(RuntimeProfile::Standard);
+        assert_eq!(standard.len(), 7);
+        assert!(!standard.iter().any(|id| id.contains("grok")));
+        let managed = ids(RuntimeProfile::Grokbot);
+        assert_eq!(managed.len(), 8);
+        assert!(managed.iter().any(|id| id == "grokbot"));
+    }
+
+    #[test]
+    fn direct_link_is_skipped_in_a_managed_container_or_on_request() {
+        assert!(relay_only(RuntimeProfile::Grokbot, None));
+        assert!(relay_only(RuntimeProfile::Standard, Some("1")));
+        assert!(!relay_only(RuntimeProfile::Standard, None));
+        assert!(!relay_only(RuntimeProfile::Standard, Some("0")));
+    }
+
+    #[test]
+    fn webhook_secrets_are_collected_for_every_bot() {
+        let dir = std::env::temp_dir().join(format!("agentchatd-hooks-{}", std::process::id()));
+        let registry = BotRegistry::new(&dir);
+        registry.add("it-bot").unwrap();
+        registry.add("quiet").unwrap();
+        registry
+            .set_webhook(
+                "it-bot",
+                &agentchat_connector_api::bots::BotWebhook {
+                    url: "https://hooks.example.com/t/abc".into(),
+                    bearer: Some("bearer-value-1".into()),
+                    hmac_secret: Some("short".into()),
+                },
+            )
+            .unwrap();
+        let labels: Vec<String> = collect_webhook_secrets(&registry)
+            .into_iter()
+            .map(|s| s.label)
             .collect();
-        assert_eq!(ids.len(), 7);
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), 7, "duplicate connector ids: {ids:?}");
+        assert_eq!(labels, ["webhook:it-bot:url", "webhook:it-bot:bearer"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_database_without_its_key_is_never_given_a_new_identity() {
+        use RuntimeProfile::{Grokbot, Standard};
+        let root = std::env::temp_dir().join(format!("agentchatd-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join(DB_FILE);
+        let secrets = agentchat_testkit::FakeSecretStore::default();
+
+        // First start: no database, or the empty file startup leaves before SQLite writes.
+        refuse_orphaned_database(&secrets, &db, Grokbot)
+            .await
+            .unwrap();
+        std::fs::write(&db, b"").unwrap();
+        refuse_orphaned_database(&secrets, &db, Grokbot)
+            .await
+            .unwrap();
+
+        std::fs::write(&db, b"SQLite format 3").unwrap();
+        for profile in [Standard, Grokbot] {
+            let err = refuse_orphaned_database(&secrets, &db, profile)
+                .await
+                .unwrap_err();
+            assert!(err.contains(STORE_KEY), "{err}");
+        }
+        secrets.put(STORE_KEY, &[1; 32]).await.unwrap();
+        refuse_orphaned_database(&secrets, &db, Standard)
+            .await
+            .unwrap();
+        let err = refuse_orphaned_database(&secrets, &db, Grokbot)
+            .await
+            .unwrap_err();
+        assert!(err.contains(DEVICE_SECRET_KEY), "{err}");
+        secrets.put(DEVICE_SECRET_KEY, &[2; 32]).await.unwrap();
+        refuse_orphaned_database(&secrets, &db, Grokbot)
+            .await
+            .unwrap();
+        assert!(secrets.get(TRANSPORT_KEY).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -944,7 +1113,11 @@ mod tests {
             spawner: Arc::new(ScrubbedSpawner),
             state_dir,
         };
-        let host = Arc::new(ConnectorHost::new(env, connector_factories(), Vec::new()));
+        let host = Arc::new(ConnectorHost::new(
+            env,
+            connector_factories_for(RuntimeProfile::Standard),
+            Vec::new(),
+        ));
 
         let listed = host.list().await;
         let canon_target = std::fs::canonicalize(&target_cwd).unwrap_or(target_cwd);

@@ -1,0 +1,2 @@
+{"scenario":"uncertain_mid_call_timeout","op":"ring","session":"it-bot","expect":{"outcome":"uncertain"}}
+{"door":"grokbot","method":"webhook.post","params":{"bot":"it-bot","body":{"schema":"agentchat.doorbell.v1","bot":"it-bot","ticket":"tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","message":"You have a new Agent Chat message. Call the inbox tool to read it."}},"hang":true}

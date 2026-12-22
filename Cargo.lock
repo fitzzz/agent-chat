@@ -164,6 +164,7 @@ name = "agentchat-cli"
 version = "0.1.0"
 dependencies = [
  "agentchat-brand",
+ "agentchat-connector-api",
  "agentchat-ipc-contract",
  "agentchat-platform-api",
  "agentchat-platform-portable",
@@ -226,7 +227,9 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -257,6 +260,29 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "agentchat-connector-grokbot"
+version = "0.1.0"
+dependencies = [
+ "agentchat-connector-api",
+ "agentchat-platform-api",
+ "agentchat-policy",
+ "agentchat-testkit",
+ "async-trait",
+ "futures-util",
+ "hex",
+ "hmac",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -372,6 +398,7 @@ dependencies = [
  "agentchat-connector-api",
  "agentchat-connector-claude-code",
  "agentchat-connector-codex",
+ "agentchat-connector-grokbot",
  "agentchat-connector-herdr",
  "agentchat-connector-host",
  "agentchat-connector-opencode",
@@ -379,23 +406,29 @@ dependencies = [
  "agentchat-connector-t3code",
  "agentchat-crypto",
  "agentchat-engine",
+ "agentchat-ipc-contract",
  "agentchat-platform-api",
  "agentchat-platform-linux",
  "agentchat-platform-macos",
  "agentchat-platform-windows",
+ "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
  "agentchat-server-client",
+ "agentchat-server-contract",
  "agentchat-store",
+ "agentchat-testkit",
  "agentchat-transport",
  "agentchat-transport-iroh",
  "async-trait",
  "clap",
+ "futures-util",
  "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

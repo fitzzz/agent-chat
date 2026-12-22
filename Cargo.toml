@@ -33,6 +33,7 @@ members = [
     "connectors/codex",
     "connectors/opencode",
     "connectors/acp",
+    "connectors/grokbot",
     # Ring 3: Peer OS Platform Crates
     "crates/platform-portable",
     "crates/platform-linux",
@@ -105,6 +106,7 @@ agentchat-connector-claude-code  = { path = "connectors/claude-code" }
 agentchat-connector-codex        = { path = "connectors/codex" }
 agentchat-connector-opencode     = { path = "connectors/opencode" }
 agentchat-connector-acp          = { path = "connectors/acp" }
+agentchat-connector-grokbot      = { path = "connectors/grokbot" }
 
 # --- External dependencies ---
 serde              = { version = "1", features = ["derive"] }

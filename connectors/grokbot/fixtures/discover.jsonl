@@ -1,0 +1,3 @@
+{"scenario":"discover","op":"discover","expect":{"sessions":[{"native_id":"it-bot","title":"it-bot","role":"host","state":"idle","process":null,"metadata":{"wake_suppressed":"$ABSENT"}},{"native_id":"lead-reassignment","title":"lead-reassignment","role":"host","state":"idle","process":null,"metadata":{"wake_suppressed":true}}]}}
+# A bot without a webhook has no door of its own, so it must not claim that it wakes by itself.
+{"door":"grokbot","method":"bots.list","result":{"bots":[{"slug":"it-bot","webhook":true},{"slug":"lead-reassignment","webhook":false}]}}

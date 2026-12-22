@@ -9,6 +9,7 @@ pub mod compat;
 pub mod doors;
 pub mod graph;
 mod listeners;
+mod managed;
 pub mod manifest;
 pub mod markers;
 pub mod mcp;
@@ -24,13 +25,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use agentchat_connector_api::bots::{BOT_CONNECTOR_ID, BotRegistry};
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorFactory,
     ConnectorManifest, ConnectorRole, DeliveryOutcome, DoorKind, ProbeReport, ProcessRef, RingMode,
     RingOptions, Runtime, SessionContext, SessionState, VerifiedCompatFeed,
 };
 use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
-use agentchat_platform_api::{Os, Pid};
+use agentchat_platform_api::{Os, Pid, RuntimeProfile};
 use agentchat_policy::{Cleared, Doorbell, Limits, QuietNote};
 use agentchat_ports::{Clock, EndpointId, EndpointSummary, Endpoints, LiveListener};
 use agentchat_protocol::Timestamp;
@@ -48,6 +50,7 @@ pub use crate::plugin::{PluginTrust, ProcessPluginConnector, exe_fingerprint};
 pub use crate::spawn::ScrubbedSpawner;
 
 use crate::listeners::{Listeners, Offer};
+use crate::managed::BotClaim;
 use crate::mcp::{McpSessionConnector, RUNG_LIVE_CHANNEL, RUNG_LIVE_LISTEN};
 
 /// Resolves the nearest enclosing git repository root for `cwd`, supporting both standard
@@ -434,6 +437,26 @@ impl ConnectorHost {
             feed_apply_lock: tokio::sync::Mutex::new(()),
             changes,
         }
+    }
+
+    /// Whether this is a managed container whose built-in bot connector is active (a compat feed
+    /// can turn it off).
+    fn serves_managed_bots(&self) -> bool {
+        self.env.platform.runtime_profile == RuntimeProfile::Grokbot
+            && read(&self.slots)
+                .iter()
+                .any(|s| s.id == BOT_CONNECTOR_ID && !s.step_down.disable_connector)
+    }
+
+    /// The bot id belongs to the built-in connector: whoever holds it decides which sessions may
+    /// run without tool hooks.
+    fn refuse_reserved_id(id: &str) -> Result<(), ConnectorError> {
+        if id == BOT_CONNECTOR_ID {
+            return Err(ConnectorError::InvalidManifest(format!(
+                "connector id `{id}` is reserved"
+            )));
+        }
+        Ok(())
     }
 
     /// Replaces the wall clock (tests use `testkit::FakeClock`).
@@ -1072,6 +1095,7 @@ impl ConnectorHost {
             ConnectorError::InvalidManifest("plugin publisher signature invalid".to_string())
         })?;
         let m = manifest::parse_manifest(manifest_toml)?;
+        Self::refuse_reserved_id(&m.id)?;
         if !matches!(m.runtime, Runtime::Process { .. }) {
             return Err(ConnectorError::InvalidManifest(
                 "not a process plugin".to_string(),
@@ -1133,6 +1157,7 @@ impl ConnectorHost {
     /// Layer 2: registers a declarative descriptor connector from a local `connector.toml`.
     pub fn add_descriptor(&self, manifest_toml: &str) -> Result<(), ConnectorError> {
         let m = manifest::parse_manifest(manifest_toml)?;
+        Self::refuse_reserved_id(&m.id)?;
         let ceiling: BTreeSet<Capability> = DESCRIPTOR_CEILING.into_iter().collect();
         let doors: BTreeSet<DoorKind> = DESCRIPTOR_DOORS.into_iter().collect();
         manifest::check_ceiling(&m, &ceiling, &doors)?;
@@ -1376,6 +1401,28 @@ impl Endpoints for ConnectorHost {
     /// separates standalone/IDE windows cleanly.
     async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId> {
         let pid = peer?;
+        if self.serves_managed_bots() {
+            let claim = managed::resolve_bot(
+                self.env.processes.as_ref(),
+                pid,
+                self.self_process,
+                &BotRegistry::new(&self.env.state_dir),
+            );
+            match claim {
+                BotClaim::NotABot => {}
+                BotClaim::Refused(why) => {
+                    tracing::warn!(pid = pid.0, %why, "not binding this process to a bot");
+                    return None;
+                }
+                BotClaim::Bot(slug) => {
+                    let id = endpoint_id(BOT_CONNECTOR_ID, &slug);
+                    if self.endpoint(&id).is_none() {
+                        self.refresh().await;
+                    }
+                    return self.endpoint(&id).map(|ep| ep.id);
+                }
+            }
+        }
         let anchor =
             mcp::resolve_anchor(self.env.processes.as_ref(), pid, shim, self.self_process)?;
         let hook_recorded = mcp::record_codex_hook_session(
@@ -1595,6 +1642,19 @@ impl Endpoints for ConnectorHost {
         Ok(self
             .listeners
             .attach(endpoint.clone(), kind, self.change_emitter()))
+    }
+
+    /// Only a registered bot of this managed container, and only while no agent session with its
+    /// own tools is merged into it.
+    fn is_host_confined(&self, endpoint: &EndpointId) -> bool {
+        self.serves_managed_bots()
+            && read(&self.graph).get(endpoint).is_some_and(|ep| {
+                ep.agent.is_none()
+                    && ep.host.as_ref().is_some_and(|host| {
+                        host.connector_id == BOT_CONNECTOR_ID
+                            && *endpoint == endpoint_id(BOT_CONNECTOR_ID, &host.native_id.0)
+                    })
+            })
     }
 
     async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {

@@ -1,0 +1,2 @@
+{"scenario":"drift_unknown_shape","op":"discover","expect":{"error":"drift"}}
+{"door":"grokbot","method":"bots.list","result":{"bots":["it-bot"]}}

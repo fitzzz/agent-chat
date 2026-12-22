@@ -27,10 +27,10 @@ use crate::rng::{IdGen, SeedRng, from_hex, to_hex};
 /// Rotate when the active KEM certificate expires within this window.
 pub const KEM_ROTATE_AHEAD_S: u64 = KEM_ROTATION_LEAD_S;
 
-const KEY_IDENTITY: &str = "agentchat/identity";
-const KEY_DEVICE_SECRET: &str = "agentchat/device-secret";
-const KEY_CLEARANCE: &str = "agentchat/clearance-key";
-const KEY_VIEW: &str = "agentchat/view-key";
+pub(crate) const KEY_IDENTITY: &str = "agentchat/identity";
+pub(crate) const KEY_DEVICE_SECRET: &str = "agentchat/device-secret";
+pub(crate) const KEY_CLEARANCE: &str = "agentchat/clearance-key";
+pub(crate) const KEY_VIEW: &str = "agentchat/view-key";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredKem {

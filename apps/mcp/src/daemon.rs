@@ -17,7 +17,7 @@ use agentchat_ipc_contract::{
     IPC_VERSION, JsonRpcRequest, JsonRpcResponse, ShimContext,
 };
 use agentchat_platform_api::{AppPaths, IpcStream, LocalIpc};
-use agentchat_platform_portable::discover_endpoint;
+use agentchat_platform_portable::{PortablePaths, discover_endpoint};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{
@@ -392,7 +392,7 @@ const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
 /// Starts a missing daemon on machines where no service manager does it.
 struct DaemonAutostart {
     state_dir: PathBuf,
-    /// `<config_dir>/host-profile.json`, written by the installer on hosts that manage their own
+    /// The machine-wide `host-profile.json`, written by the installer on hosts that manage their own
     /// sessions.
     host_profile: PathBuf,
     /// Asked for on our command line or in our environment.
@@ -404,7 +404,7 @@ struct DaemonAutostart {
 }
 
 impl DaemonAutostart {
-    fn new(paths: &dyn AppPaths, requested: bool) -> Self {
+    fn new(paths: &PortablePaths, requested: bool) -> Self {
         let brand = agentchat_brand::Brand::CURRENT;
         let daemon_bin = std::env::current_exe().ok().map(|exe| {
             exe.with_file_name(format!(
@@ -415,7 +415,7 @@ impl DaemonAutostart {
         });
         Self {
             state_dir: paths.state_dir(),
-            host_profile: paths.config_dir().join("host-profile.json"),
+            host_profile: paths.host_profile_path(),
             requested,
             daemon_bin,
             last_attempt: tokio::sync::Mutex::new(None),
@@ -536,7 +536,7 @@ impl DaemonTarget {
     #[must_use]
     pub fn local(
         ipc: Arc<dyn LocalIpc>,
-        paths: &dyn AppPaths,
+        paths: &PortablePaths,
         endpoint: Option<&str>,
         shim: ShimContext,
         start_daemon: bool,

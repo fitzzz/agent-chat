@@ -15,6 +15,9 @@ use agentchat_platform_api::conformance::{Expectations, daemon_platform_conforms
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
+/// Stderr of a detached daemon, in `state_dir` (no service manager keeps a journal for it).
+const DAEMON_LOG_FILE: &str = "daemon.log";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "agentchatd",
@@ -110,7 +113,11 @@ async fn run(args: Args) -> Result<(), String> {
                 if args.allow_insecure_http {
                     fwd_args.push("--allow-insecure-http".to_string());
                 }
-                platform_select::spawn_detached(&exe, &fwd_args).map_err(|e| e.to_string())?;
+                let log = platform_select::select_daemon_platform(&brand)
+                    .map(|p| p.paths.state_dir().join(DAEMON_LOG_FILE))
+                    .ok();
+                platform_select::spawn_detached_with_log(&exe, &fwd_args, log.as_deref())
+                    .map_err(|e| e.to_string())?;
                 return Ok(());
             }
             let shutdown = CancellationToken::new();

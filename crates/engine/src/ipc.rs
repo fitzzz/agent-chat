@@ -954,6 +954,11 @@ impl IpcServer {
                 Err(EngineError::Invalid("already authenticated".to_string()))
             }
             IpcMethod::DaemonStatus => to_value(&engine.status().await),
+            // `{"unread": true}` answers only that, without reading or leasing a message. Daemons
+            // older than this ignore it and send the full report, which has no `unread` member.
+            IpcMethod::DaemonDoctor if raw.get("unread") == Some(&Value::Bool(true)) => {
+                Ok(json!({ "unread": engine.unread_count(&caller) }))
+            }
             IpcMethod::DaemonDoctor => to_value(&engine.doctor().await),
             IpcMethod::ViewSubscribe => {
                 let p: ViewSubscribeParams = params(raw)?;

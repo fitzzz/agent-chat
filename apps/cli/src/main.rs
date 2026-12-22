@@ -9,6 +9,7 @@ mod clients;
 mod commands;
 mod confirm;
 mod fixtures;
+mod grokbot;
 mod hookwire;
 mod ipc;
 mod jsonc;
@@ -33,7 +34,12 @@ pub enum CliError {
     NeedsTty(String),
     Daemon(String),
     Io(String),
-    HookBlocked { code: u8, reason: String },
+    HookBlocked {
+        code: u8,
+        reason: String,
+    },
+    /// The answer is the exit code itself; nothing is printed.
+    Exit(u8),
 }
 
 impl std::fmt::Display for CliError {
@@ -45,6 +51,7 @@ impl std::fmt::Display for CliError {
                 "`{what}` needs an interactive terminal: approvals and settings can't be scripted"
             ),
             Self::HookBlocked { reason, .. } => f.write_str(reason),
+            Self::Exit(code) => write!(f, "exit code {code}"),
         }
     }
 }
@@ -158,6 +165,12 @@ enum Command {
     Inbox {
         #[arg(long)]
         limit: Option<u32>,
+        /// Only report whether messages are waiting: exit code 0 if so, 1 if not, 2 on failure.
+        #[arg(long, conflicts_with = "limit")]
+        has_unread: bool,
+        /// Which bot is asking. agentchatd reads this from our command line, not from us.
+        #[arg(long, hide = true, require_equals = true, value_name = "BOT")]
+        grokbot: Option<String>,
     },
     /// Review requests waiting for your approval (interactive).
     Review {
@@ -243,6 +256,12 @@ enum Command {
     Devices {
         #[command(subcommand)]
         command: Option<DevicesCommand>,
+    },
+    /// Manage the bots in this container.
+    #[command(hide = true)]
+    Grokbot {
+        #[command(subcommand)]
+        command: grokbot::GrokbotCommand,
     },
     /// Developer tools.
     Dev {
@@ -459,7 +478,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::OpenUrl { url } => commands::open_link(&target()?, &url, true).await,
         Command::Connect { url } => commands::open_link(&target()?, &url, false).await,
         Command::Close { session, all } => commands::close(&target()?, session, all).await,
-        Command::Inbox { limit } => commands::inbox(&target()?, limit).await,
+        Command::Inbox {
+            has_unread: true, ..
+        } => commands::inbox_has_unread(&target()?).await,
+        Command::Inbox { limit, .. } => commands::inbox(&target()?, limit).await,
         Command::Review { hold, token_file } => {
             commands::review(
                 &target()?,
@@ -539,6 +561,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 commands::devices_forget(&target()?, &device).await
             }
         },
+        Command::Grokbot { command } => grokbot::run(&target()?, command).await,
         Command::Dev { command } => match command {
             DevCommand::Fixtures => {
                 for line in fixtures::index() {
@@ -598,6 +621,7 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Exit(code)) => ExitCode::from(code),
         Err(CliError::HookBlocked { code, reason }) => {
             eprintln!("{reason}");
             ExitCode::from(code)
@@ -606,9 +630,10 @@ fn main() -> ExitCode {
             eprintln!("agentchat: {e}");
             match e {
                 CliError::Usage(_) | CliError::NeedsTty(_) => ExitCode::from(2),
-                CliError::Daemon(_) | CliError::Io(_) | CliError::HookBlocked { .. } => {
-                    ExitCode::FAILURE
-                }
+                CliError::Daemon(_)
+                | CliError::Io(_)
+                | CliError::HookBlocked { .. }
+                | CliError::Exit(_) => ExitCode::FAILURE,
             }
         }
     }

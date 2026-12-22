@@ -1016,15 +1016,21 @@ impl Engine {
 
     /// Adds or replaces exact local secret fingerprints by label and swaps the shared scanner
     /// live (protecting both outbound DLP and shared-scanner answering workers immediately).
-    pub fn upsert_local_secrets(&self, updates: Vec<NamedSecret>) {
-        if updates.is_empty() {
-            return;
-        }
+    pub fn upsert_local_secrets(&self, mut updates: Vec<NamedSecret>) {
         let mut guard = self
             .inner
             .dynamic_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Rebuilding the scanner is costly, and periodic callers mostly bring what is known.
+        updates.retain(|u| {
+            !guard
+                .iter()
+                .any(|s| s.label == u.label && s.value == u.value)
+        });
+        if updates.is_empty() {
+            return;
+        }
         for secret in updates {
             if let Some(existing) = guard.iter_mut().find(|s| s.label == secret.label) {
                 *existing = secret;

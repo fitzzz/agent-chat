@@ -6,7 +6,7 @@ checks:
 ---
 # Architecture Guardrails
 
-The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (39 Cargo workspace members across Rings 0–4, Rust Edition 2024, `rustc 1.99.1`, Apache-2.0 open-core).
+The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (40 Cargo workspace members across Rings 0–4, Rust Edition 2024, `rustc 1.99.1`, Apache-2.0 open-core).
 
 ## Twelve Enforced Architecture Laws (L1–L12)
 
@@ -27,7 +27,7 @@ The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (39 Ca
 
 - **I1 — No Hidden Turns:** Never spawn a hidden second agent process (`session/resume`, `session/load`, `session/fork`, `thread/resume`, `--conversation`, `--resume`, `--continue`) against a user's live open conversation. Enforced statically by `cargo xtask arch-check` across `connectors/**` and `crates/connector-host/**` (narrow allowlist solely for Codex ephemeral read-only `thread/fork` in `connectors/codex/`).
 - **I2 — Unified Live Door:** Live cross-client MCP wakeup (`McpSessionConnector` `id = "mcp"`, `mcp.wait` / `mcp.ack` on dedicated IPC #2) is integrated directly into `ConnectorHost`'s single 6-step delivery ladder alongside native agent and host doors, with per-endpoint serialization and truthful `WakePath` reporting.
-- **I3 — Confined Live Turns (AUTO-LIVE-001):** A peer request reaches a live session without an owner click ONLY through `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`, which require verified proof-of-hook confinement (`GuardStatus::Enforced`) and fail closed to a hold otherwise. The confined turn starts at content release, never at doorbell time; every tool call goes through `policy::confine::evaluate_tool` (structured read allowlists, zero shell regexes in `ReadOnly`, immutable self-protection fences in every capability), and `agentchat hook` fails closed under a live `0600` confine marker when the daemon is unreachable.
+- **I3 — Confined Live Turns (AUTO-LIVE-001):** A peer request reaches a live session without an owner click ONLY through `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`, which require verified proof-of-hook confinement (`GuardStatus::Enforced`) and fail closed to a hold otherwise. The one narrow exception is a registered bot of a managed Grokbot container (`GuardStatus::HostDelegated`, ICR [GROKBOT-001](../architecture/icr/GROKBOT-001.md)): its host confines the tools, `Route::AutoLiveAct` stays unreachable, and explicit clamps still hold. The confined turn starts at content release, never at doorbell time; every tool call goes through `policy::confine::evaluate_tool` (structured read allowlists, zero shell regexes in `ReadOnly`, immutable self-protection fences in every capability), and `agentchat hook` fails closed under a live `0600` confine marker when the daemon is unreachable.
 
 ## Self-Update & Rolling Compatibility Invariants (U1–U12)
 
@@ -39,7 +39,7 @@ Dependencies point strictly inward (`R4 -> R3/R2 -> R1 -> R0`):
 
 - **Ring 0 (Pure, WASM32-verified):** `brand`, `protocol`, `viewmodel`, `ipc-contract`, `server-contract`, `crypto`, `scanner`, `policy`, `presenter`.
 - **Ring 1 (Traits & Ports):** `platform-api`, `connector-api`, `ports`.
-- **Ring 2 (Portable Core, Adapters & Connectors):** `testkit`, `store`, `transport`, `transport-iroh`, `server-client`, `engine`, `answering`, `connector-host` (including built-in Live MCP plane), `mock-model`, `shell`, `connectors/*` (7 isolated external crates with zero cross-connector deps).
+- **Ring 2 (Portable Core, Adapters & Connectors):** `testkit`, `store`, `transport`, `transport-iroh`, `server-client`, `engine`, `answering`, `connector-host` (including built-in Live MCP plane), `mock-model`, `shell`, `connectors/*` (8 isolated external crates with zero cross-connector deps).
 - **Ring 3 (Peer OS Platform Crates):** `platform-portable`, `platform-linux`, `platform-macos`, `platform-windows`.
 - **Ring 4 (Thin Composition Roots, Server & Tooling):** `apps/daemon` (`agentchatd`), `apps/tray` (`agentchat-tray`), `apps/cli` (`agentchat`), `apps/mcp` (`agentchat-mcp`), `apps/server` (`agentchat-server` / `[lib] name = "app"`), `xtask`.
 

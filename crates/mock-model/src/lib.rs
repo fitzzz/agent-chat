@@ -246,6 +246,7 @@ mod tests {
             "acp",
             "claude-code",
             "codex",
+            "grokbot",
             "herdr",
             "opencode",
             "paseo",

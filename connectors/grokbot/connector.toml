@@ -1,0 +1,27 @@
+# Grokbot host connector: the bots registered in one managed Grokbot container.
+# Registered by agentchatd only when the platform layer detects that container.
+schema = 1
+id = "grokbot"
+name = "Grokbot"
+version = "0.1.0"
+role = "host"
+max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]
+
+[runtime]
+kind = "builtin"
+
+[params]
+single_writer = false
+http_timeout_ms = 5000
+
+[used_surface]
+http_routes = ["POST <the bot's own webhook URL>"]
+
+# Optional, per bot: `agentchat grokbot set-webhook <bot> --stdin`. Bots without a webhook are woken
+# by a parked `listen` call, and otherwise read their inbox on their next turn.
+[[rungs]]
+id = "grokbot-webhook"
+door = "http_api"
+priority = 10
+preview = true
+capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]

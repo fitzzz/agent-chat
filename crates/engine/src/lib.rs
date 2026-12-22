@@ -28,6 +28,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod live;
 pub mod local;
+mod managed;
 pub mod origin;
 pub mod pipeline;
 pub mod rng;
@@ -121,6 +122,9 @@ pub type PrivateFileWriter = Arc<dyn Fn(&Path, &[u8]) -> Result<(), String> + Se
 /// so the portable Ring-2 engine can refresh DLP fingerprints without performing filesystem I/O.
 pub type WorkspaceSecretCollector = Arc<dyn Fn(&Path) -> Vec<NamedSecret> + Send + Sync>;
 
+/// Composition-root supplied reader of secrets that belong to the host environment.
+pub type HostSecretCollector = Arc<dyn Fn() -> Vec<NamedSecret> + Send + Sync>;
+
 /// Live-updatable Outbound Scanner handle shared between the engine and answering workers.
 pub type SharedScanner = Arc<RwLock<Arc<Scanner>>>;
 
@@ -167,6 +171,9 @@ pub struct DaemonConfig {
     pub shared_scanner: Option<SharedScanner>,
     /// Optional workspace `.env*` secret collector invoked when sessions share a repo root.
     pub workspace_secret_collector: Option<WorkspaceSecretCollector>,
+    /// Secrets the host environment keeps outside any workspace (a managed container's bot
+    /// webhooks). Read again on every discovery pass, because the command line can change them.
+    pub host_secret_collector: Option<HostSecretCollector>,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -184,6 +191,10 @@ impl fmt::Debug for DaemonConfig {
                 "workspace_secret_collector",
                 &self.workspace_secret_collector.is_some(),
             )
+            .field(
+                "host_secret_collector",
+                &self.host_secret_collector.is_some(),
+            )
             .finish()
     }
 }
@@ -200,6 +211,7 @@ impl Default for DaemonConfig {
             local_secrets: Vec::new(),
             shared_scanner: None,
             workspace_secret_collector: None,
+            host_secret_collector: None,
         }
     }
 }
@@ -272,6 +284,9 @@ impl Daemon {
             .await?;
             let engine = Engine::new(parts, cfg, identity);
             engine.set_daemon_shutdown(shutdown.clone());
+            // Before anything can be sent.
+            engine.fingerprint_ipc_cookie(&cookie);
+            engine.refresh_managed_secrets().await;
             engine.reconcile_on_start().await;
 
             // 4. Compute the previous-cookie grace deadline AFTER startup reconciliation finishes

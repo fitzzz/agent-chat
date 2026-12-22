@@ -1,0 +1,2 @@
+{"scenario":"blocked_refused_no_force","op":"ring","session":"it-bot","expect":{"error":"unavailable"}}
+{"door":"grokbot","method":"webhook.post","params":{"bot":"it-bot","body":{"schema":"agentchat.doorbell.v1","bot":"it-bot","ticket":"tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","message":"You have a new Agent Chat message. Call the inbox tool to read it."}},"error":{"code":423,"message":"webhook answered HTTP 423"}}

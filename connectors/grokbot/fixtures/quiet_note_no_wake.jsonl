@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"it-bot","expect":{"error":"unavailable"}}
+# A webhook always wakes; the note stays in the inbox digest (zero exchanges).

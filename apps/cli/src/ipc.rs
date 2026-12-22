@@ -258,9 +258,6 @@ fn resolve_daemon_bin() -> std::path::PathBuf {
 /// While this file exists in `state_dir`, nothing starts `agentchatd` automatically.
 const DAEMON_DISABLED_FILE: &str = "daemon.disabled";
 
-/// Written to `config_dir` by the installer on hosts that manage their own sessions.
-const HOST_PROFILE_FILE: &str = "host-profile.json";
-
 /// How long `agentchatd --daemonize` may take to hand over to the detached daemon.
 const DAEMONIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -272,7 +269,7 @@ const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
 /// Whether this install has no service manager and starts `agentchatd` when it is needed.
 fn starts_on_demand(paths: &PortablePaths) -> bool {
     InstallReceipt::supervisor(&paths.state_dir()).is_some_and(|s| s == SUPERVISOR_ON_DEMAND)
-        || paths.config_dir().join(HOST_PROFILE_FILE).is_file()
+        || paths.host_profile_path().is_file()
 }
 
 /// Requests a clean daemon environment when this install starts `agentchatd` on demand.
@@ -824,7 +821,7 @@ mod tests {
         std::fs::write(&receipt, r#"{"supervisor":"on_demand"}"#).unwrap();
         assert!(starts_on_demand(&paths));
         std::fs::write(&receipt, "{}").unwrap();
-        std::fs::write(paths.config_dir().join(HOST_PROFILE_FILE), "{}").unwrap();
+        std::fs::write(paths.host_profile_path(), "{}").unwrap();
         assert!(starts_on_demand(&paths));
     }
 

@@ -5,6 +5,7 @@
     "docs/architecture/icr/LIVE-001-live-mcp-wakeup.md": "record",
     "docs/architecture/icr/OWN-PROVENANCE-001.md": "record",
     "docs/architecture/icr/ROOM-HISTORY-001.md": "record",
+    "docs/architecture/icr/GROKBOT-001.md": "record",
     "docs/architecture/icr/ROOM-PRESENCE-001.md": "record",
     "docs/architecture/icr/SELF-UPDATE-001.md": "record"
   }

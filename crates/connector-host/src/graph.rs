@@ -18,8 +18,8 @@ pub const META_FOREGROUND_PID: &str = "foreground_pid";
 /// Metadata key an agent connector may set to a specific human-readable agent name (e.g.
 /// `"Antigravity"` instead of generic `"MCP"`).
 pub const META_AGENT_DISPLAY: &str = "agent_display";
-/// Metadata key an agent connector sets when its own wake door is suppressed
-/// (for example Codex `--no-daemon`, or a platform without a Codex control socket).
+/// Metadata key a connector sets when its own wake door is suppressed (for example Codex
+/// `--no-daemon`, a platform without a Codex control socket, or a managed bot without a webhook).
 pub const META_WAKE_SUPPRESSED: &str = "wake_suppressed";
 /// Metadata key an agent connector sets to the PID of a shared local daemon (such as
 /// `codex app-server`) that spawns MCP shims and hooks on behalf of separate TUI processes.
@@ -799,7 +799,13 @@ fn merge(
             context_order.push(member(h));
         }
         (Some(h), None) => {
-            ladder.push(member(h));
+            // A host session without a working door (a managed bot with no webhook) must not claim
+            // that it wakes by itself.
+            if meta_bool(&h.session, META_WAKE_SUPPRESSED) {
+                suppressed.push(format!("{} has no wake door configured", h.connector_id));
+            } else {
+                ladder.push(member(h));
+            }
             note_order.push(member(h));
             context_order.push(member(h));
         }

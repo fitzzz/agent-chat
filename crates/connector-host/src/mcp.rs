@@ -267,6 +267,9 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
             | "systemd"
             | "init"
             | "launchd"
+            | "tini"
+            | "docker-init"
+            | "dumb-init"
     )
 }
 
@@ -345,6 +348,11 @@ fn label_of_proc(proc: &ProcessInfo) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// `true` when a known coding harness or IDE is anywhere in `ancestry`.
+pub(crate) fn has_known_agent_ancestor(ancestry: &[ProcessInfo]) -> bool {
+    ancestry.iter().any(|p| label_of_proc(p).is_some())
 }
 
 pub(crate) fn detect_mcp_client_name(ancestry: &[ProcessInfo]) -> String {

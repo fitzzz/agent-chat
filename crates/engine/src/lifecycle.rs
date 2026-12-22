@@ -657,6 +657,7 @@ impl Engine {
                     if ticks_since_discovery >= discovery_every {
                         ticks_since_discovery = 0;
                         self.prune_stale_hook_proofs().await;
+                        self.refresh_managed_secrets().await;
                         let snapshot = self.inner.endpoints.list().await;
                         self.reap_dead_sessions_with_snapshot(&snapshot).await;
                         self.refresh_sessions_view_with_snapshot(&snapshot).await;

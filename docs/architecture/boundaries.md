@@ -6,7 +6,7 @@ checks: []
 ---
 # Mechanical Architecture Boundaries & Policy Lock (Rules A1–A14)
 
-`cargo xtask arch-check` and `tools/check-boundaries.mjs` enforce `arch.toml` and `deny.toml` across all 39 workspace members and all three target triples (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`).
+`cargo xtask arch-check` and `tools/check-boundaries.mjs` enforce `arch.toml` and `deny.toml` across all 40 workspace members and all three target triples (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`).
 
 ## Tamper-Proof Lock (Rule A13)
 

@@ -254,6 +254,7 @@ const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "AGENTCHAT_ALLOW_INSECURE_HTTP",
     "AGENTCHAT_DEVICE_NAME",
     "AGENTCHAT_LOG",
+    "AGENTCHAT_RELAY_ONLY",
 ];
 
 /// Proxy settings, passed on only when they carry no `user:password@`.
@@ -410,11 +411,6 @@ pub fn spawn_detached_with_log(
     spawn_detached_command(cmd, program, log_path)
 }
 
-/// [`spawn_detached_with_log`] without a log file.
-pub fn spawn_detached(program: &Path, args: &[String]) -> Result<u32, PlatformError> {
-    spawn_detached_with_log(program, args, None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,7 +539,8 @@ mod tests {
     fn spawning_spawn_detached_makes_child_a_process_group_and_session_leader() {
         let dir = TestDir::new("session");
         let ids_file = dir.path().join("ids.txt");
-        let child_pid = spawn_detached(Path::new("/bin/sh"), &ids_script(&ids_file)).unwrap();
+        let child_pid =
+            spawn_detached_with_log(Path::new("/bin/sh"), &ids_script(&ids_file), None).unwrap();
         let ids = wait_for_ids(&ids_file);
         assert_eq!(ids[0], child_pid, "the reported PID must be the program's");
         assert_eq!(ids[1], child_pid, "child must lead its own process group");
@@ -568,7 +565,7 @@ mod tests {
     #[test]
     fn spawn_detached_reports_a_missing_program() {
         let dir = TestDir::new("missing");
-        assert!(spawn_detached(&dir.path().join("missing"), &[]).is_err());
+        assert!(spawn_detached_with_log(&dir.path().join("missing"), &[], None).is_err());
     }
 
     #[cfg(unix)]

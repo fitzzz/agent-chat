@@ -23,6 +23,7 @@ agentchat-connector-acp.workspace = true
 agentchat-connector-api.workspace = true
 agentchat-connector-claude-code.workspace = true
 agentchat-connector-codex.workspace = true
+agentchat-connector-grokbot.workspace = true
 agentchat-connector-herdr.workspace = true
 agentchat-connector-host.workspace = true
 agentchat-connector-opencode.workspace = true
@@ -44,6 +45,14 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "r
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+agentchat-ipc-contract.workspace = true
+agentchat-policy.workspace = true
+agentchat-server-contract.workspace = true
+agentchat-testkit.workspace = true
+futures-util.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 agentchat-platform-linux = { workspace = true, features = ["daemon"] }

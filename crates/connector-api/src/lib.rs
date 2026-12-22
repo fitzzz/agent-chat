@@ -6,6 +6,8 @@
 //! Enforces Law L6 (`Connector::ring` accepts ONLY `Cleared<Doorbell>`, `Connector::note`
 //! accepts ONLY `Cleared<QuietNote>` — zero peer free text ever crosses into live harnesses).
 
+pub mod bots;
+
 use core::fmt;
 use core::pin::Pin;
 use std::collections::BTreeSet;

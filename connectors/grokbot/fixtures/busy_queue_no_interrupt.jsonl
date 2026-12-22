@@ -1,0 +1,4 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"it-bot","mode":"idle_or_queue","expect":{"outcome":"delivered"}}
+# The container does not report whether a bot is busy. The host queues the webhook itself, and the
+# request carries nothing that could interrupt a running turn.
+{"door":"grokbot","method":"webhook.post","params":{"bot":"it-bot","body":{"schema":"agentchat.doorbell.v1","bot":"it-bot","ticket":"tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","message":"You have a new Agent Chat message. Call the inbox tool to read it."}},"result":{"status":200}}

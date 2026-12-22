@@ -89,6 +89,18 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
    - Mutate harness configs ONLY when `--apply-clients` is passed (including when already `up_to_date`) or when a human confirms the interactive TTY inline `Apply these harness config updates now? [Y/n]` prompt (strictly gated on interactive stdin/stdout/stderr TTY and `!json && !check && !yes && !apply_clients`; scripts, `install.sh`, CI, `--json`, `--check`, and `--yes` never block on stdin), filtering out read-only/blocked harnesses before piping `clients plan --json` byte-for-byte into `clients apply --plan-stdin --yes --json` (CAS).
    - On interactive human TTYs (`!opts.json && is_tty()`), `apps/cli/src/update/progress.rs` streams an animated violet-to-pink braille phase spinner and replaces each finished phase in place with installer-matched `🤖 Agent Chat` / `✓` / `!` / `→` aligned rows (silent for `--json` and non-TTY); `install.sh` writes `version.txt` into its unpacked stage and delegates with `--force --yes --json` so upgrades never emit spurious missing-`version.txt` errors.
 
+### Hosts without a service manager
+
+- `install.json` may carry `"supervisor": "systemd-user"` or `"on_demand"`. Old receipts have no such key and old binaries keep it untouched.
+- With `on_demand`, or when `host-profile.json` pins a managed container, `agentchat-mcp` and `agentchat` start the sibling `agentchatd --daemonize` when it is not running. They never do so while `self-update.lock` is held, while `<state_dir>/daemon.disabled` exists, with an explicit `--endpoint`, or after the daemon rejected them. A shim makes at most one attempt every 10 s.
+- An on-demand daemon gets an allowlisted environment, so one session's keys never reach a process that serves every session. It runs in its own session and appends stderr to `<state_dir>/daemon.log` (`0600`, emptied at start once it exceeds 2 MiB).
+- `agentchat update` restarts such a daemon the same way and does not look for systemd units.
+- `systemctl` on disk proves nothing: the installers and the updater require `systemctl --user show-environment` to succeed.
+
+### Release ABI gate
+
+`packaging/build-release.sh` runs `tools/check-linux-abi.mjs` before it archives anything: `agentchat`, `agentchatd`, and `agentchat-mcp` may need no glibc symbol newer than `packaging/linux/glibc-floor.txt` (2.36, Debian 12) except two allowlisted weak ones, may link only the base C libraries, and `agentchat-install` must be static. `AGENTCHAT_LINUX_BUILD_BACKEND=docker` builds them in `packaging/linux/Dockerfile.release-core`.
+
 ## 5. Three-Tier Session Restart Classification & Honest UX
 
 `HelloResult.daemon_build.restart_level` (computed from `ClientBuildInfo.shim_epoch` vs `MIN_RECOMMENDED_SHIM_EPOCH` / `MIN_REQUIRED_SHIM_EPOCH`, plus kernel-attested `ProcessInfo.started_at_ms < install.json.installed_at_ms` for silent legacy shims) classifies every connected MCP session into exactly one tier. Today, `agentchat update` and `agentchat doctor` surface per-harness reload hints directly; tray and web stale-shim badges are tracked separately under `L-010`:

@@ -443,6 +443,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             identical_repeat_count: 0,
             repo_policy: None,
             live_confinement_active: false,
+            host_delegated: false,
             act_grant: None,
         },
     ) {

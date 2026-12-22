@@ -36,6 +36,7 @@ use crate::clients::{
     plan_clients_delta, read_plan_document, render_diff, rollback_transaction, run_client_setup,
 };
 use crate::confirm::{extract_confirm_code, matches};
+use crate::grokbot;
 use crate::hookwire::{HookEvent, malformed_stdin_denies, marker_denies, verified_output};
 use crate::ipc::{
     HOOK_TOTAL_DEADLINE, Target, connect, connect_hook_for, connect_or_start,
@@ -838,6 +839,33 @@ pub async fn inbox(target: &Target, limit: Option<u32>) -> Result<(), CliError> 
     inbox_with_client(&client, limit, &mut out).await
 }
 
+/// Reads the answer to `daemon.doctor {"unread": true}`.
+fn unread_from(value: &Value) -> Result<u64, &'static str> {
+    match value.get("unread") {
+        None => Err("the running agentchatd is too old for --has-unread; restart it"),
+        Some(Value::Null) => Err("this process does not belong to a connected agent session"),
+        Some(n) => n.as_u64().ok_or("unexpected answer from agentchatd"),
+    }
+}
+
+/// `agentchat inbox --has-unread`: exit code 0 when messages are waiting, 1 when none are. Every
+/// failure is exit code 2, so a scheduled check never mistakes a stopped daemon for an empty inbox.
+pub async fn inbox_has_unread(target: &Target) -> Result<(), CliError> {
+    let answer = async {
+        let client = connect(target, None).await?;
+        let value: Value = client
+            .request("daemon.doctor", &json!({ "unread": true }))
+            .await
+            .map_err(daemon)?;
+        unread_from(&value).map_err(daemon)
+    };
+    match answer.await {
+        Ok(0) => Err(CliError::Exit(1)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(CliError::Usage(e.to_string())),
+    }
+}
+
 /// Parses `--decision`.
 ///
 /// # Errors
@@ -953,7 +981,7 @@ pub fn resolve_setup_server(explicit: Option<String>, daemon_default: Option<&st
     Brand::CURRENT.default_server_url.to_owned()
 }
 
-fn emit_ndjson(out: &mut dyn std::io::Write, payload: &Value) -> Result<(), CliError> {
+pub(crate) fn emit_ndjson(out: &mut dyn std::io::Write, payload: &Value) -> Result<(), CliError> {
     let line = serde_json::to_string(payload).map_err(|e| CliError::Io(e.to_string()))?;
     writeln!(out, "{line}").map_err(io_err)?;
     out.flush().map_err(io_err)?;
@@ -1283,7 +1311,14 @@ pub async fn setup(
         }
     }
     let json_out = client_opts.json;
-    require_interactive_tty("agentchat setup", json_out)?;
+    if let Err(needs_tty) = require_interactive_tty("agentchat setup", json_out) {
+        // A bot has no terminal. In its container the first sign-in may start without one, because
+        // a person still approves it in their own browser; agentchatd decides whether it applies.
+        if no_browser && grokbot::is_hinted(&target.paths) {
+            return grokbot::setup_without_terminal(target, server, json_out).await;
+        }
+        return Err(needs_tty);
+    }
     let mut client = connect_or_start_with_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     let res = setup_with_client_and_mode(
@@ -2445,6 +2480,11 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                                 format!("secret store: {label}"),
                                 None,
                             );
+                        }
+                        if grokbot::is_managed_report(&report) {
+                            for (code, line) in grokbot::doctor_lines(&target.paths) {
+                                check(true, "daemon", code, line, None);
+                            }
                         }
                         if let Some(sandbox) = report.get("sandbox") {
                             sandbox_val = Some(sandbox.clone());
