@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::CliError;
 use crate::ipc::{Target, connect};
-use crate::update::manifest::ReleaseVersion;
+use crate::update::manifest::{InstallReceipt, ReleaseVersion, SUPERVISOR_ON_DEMAND};
 use crate::update::report::{ConnectedShimReport, RestartAdvisory};
 use crate::update::swap::canonicalize_install_path;
 use crate::update::{PlatformTarget, SUBPROCESS_TIMEOUT};
@@ -73,7 +73,12 @@ impl CommandRunner for RealCommandRunner {
         // `platform_select::spawn_detached` to place the daemon in its own process group /
         // detached Windows console (`fable-08`). Fall back to direct spawn ONLY when rolling back
         // to a legacy `<= v0.120` daemon that rejects `--daemonize`.
-        if let Ok(status) = std::process::Command::new(program)
+        let command = || {
+            let mut cmd = std::process::Command::new(program);
+            crate::ipc::request_clean_env_if_on_demand(&mut cmd);
+            cmd
+        };
+        if let Ok(status) = command()
             .arg("--daemonize")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -83,7 +88,7 @@ impl CommandRunner for RealCommandRunner {
         {
             return Ok(());
         }
-        std::process::Command::new(program)
+        command()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -549,6 +554,30 @@ pub fn effective_systemd_exec_starts(unit_text: &str, home_dir: Option<&str>) ->
     effective
 }
 
+/// Whether a systemd user manager answers for this user.
+///
+/// Always `false`, without running anything, when the install receipt beside `daemon_lock`
+/// (`<state_dir>/daemon.lock`) says `agentchatd` is started on demand. `systemctl` can be
+/// installed yet have no manager to talk to, so its presence alone proves nothing.
+async fn systemd_user_available(runner: &dyn CommandRunner, daemon_lock: Option<&Path>) -> bool {
+    let on_demand = daemon_lock
+        .and_then(Path::parent)
+        .and_then(InstallReceipt::supervisor)
+        .is_some_and(|s| s == SUPERVISOR_ON_DEMAND);
+    if on_demand {
+        return false;
+    }
+    let env_check = runner
+        .run(
+            "systemctl",
+            &["--user", "show-environment"],
+            None,
+            SUBPROCESS_TIMEOUT,
+        )
+        .await;
+    env_check.available && env_check.success
+}
+
 /// Verifies whether a systemd user unit's EFFECTIVE `ExecStart=` points to `expected_bin` (`astra-14`).
 #[must_use]
 pub fn systemd_unit_owns_binary(
@@ -618,15 +647,7 @@ pub async fn check_split_install_supervisor(
     match platform.os {
         "linux" => {
             let daemon_unit = format!("{}.service", brand.bin_daemon);
-            let env_check = runner
-                .run(
-                    "systemctl",
-                    &["--user", "show-environment"],
-                    None,
-                    SUBPROCESS_TIMEOUT,
-                )
-                .await;
-            if env_check.available && env_check.success {
+            if systemd_user_available(runner, None).await {
                 let unit_cat = runner
                     .run(
                         "systemctl",
@@ -816,7 +837,7 @@ pub async fn stop_daemon_gracefully_with_lock(
     let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
     let daemon_path = bin_dir.join(&daemon_exe);
     let home_dir = std::env::var("HOME").ok();
-    if platform.os == "linux" {
+    if platform.os == "linux" && systemd_user_available(runner, daemon_lock).await {
         let daemon_unit = format!("{}.service", brand.bin_daemon);
         let unit_cat = runner
             .run(
@@ -908,17 +929,8 @@ pub async fn restart_services_with_lock(
         "linux" => {
             let daemon_unit = format!("{}.service", brand.bin_daemon);
             let tray_unit = format!("{}.service", brand.bin_tray);
-            let env_check = runner
-                .run(
-                    "systemctl",
-                    &["--user", "show-environment"],
-                    None,
-                    SUBPROCESS_TIMEOUT,
-                )
-                .await;
-
             let mut daemon_handled_by_systemd = false;
-            if env_check.available && env_check.success {
+            if systemd_user_available(runner, daemon_lock).await {
                 if has_daemon && pre_state.running {
                     let unit_cat = runner
                         .run(
@@ -1346,5 +1358,160 @@ pub async fn verify_daemon_health_gate(
         restart_pending: false,
         connected_shims: Vec::new(),
         detail: Some(last_detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::update::ArchiveFormat;
+
+    const LINUX: PlatformTarget = PlatformTarget {
+        os: "linux",
+        arch: "x86_64",
+        exe_suffix: "",
+        format: ArchiveFormat::TarGz,
+    };
+
+    /// Records every command; `systemctl` answers with `systemd_up`.
+    struct Recorder {
+        systemd_up: bool,
+        ran: Mutex<Vec<String>>,
+        spawned: Mutex<Vec<PathBuf>>,
+    }
+
+    impl Recorder {
+        fn new(systemd_up: bool) -> Self {
+            Self {
+                systemd_up,
+                ran: Mutex::new(Vec::new()),
+                spawned: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandRunner for Recorder {
+        fn run<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            _stdin_bytes: Option<&'a [u8]>,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, CommandOutcome> {
+            self.ran
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            let out = CommandOutcome {
+                available: true,
+                success: self.systemd_up,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+            Box::pin(async move { out })
+        }
+
+        fn spawn_detached(&self, program: &Path) -> Result<(), String> {
+            self.spawned.lock().unwrap().push(program.to_path_buf());
+            Ok(())
+        }
+    }
+
+    /// A daemon that already stopped (`stops: true`) or that refuses to shut down cleanly.
+    struct StubRpc {
+        stops: bool,
+    }
+
+    impl DaemonRpc for StubRpc {
+        fn status(&self) -> BoxFuture<'_, Result<Value, RpcError>> {
+            Box::pin(async { Err(RpcError::Unavailable("down".into())) })
+        }
+        fn prepare_restart(&self) -> BoxFuture<'_, Result<Value, RpcError>> {
+            Box::pin(async { Err(RpcError::MethodNotFound) })
+        }
+        fn shutdown(&self, _: &str, _: u32) -> BoxFuture<'_, Result<Value, RpcError>> {
+            let err = if self.stops {
+                RpcError::Unavailable("down".into())
+            } else {
+                RpcError::MethodNotFound
+            };
+            Box::pin(async move { Err(err) })
+        }
+    }
+
+    fn state_dir(supervisor: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(r#"{{"supervisor":"{supervisor}"}}"#);
+        std::fs::write(InstallReceipt::path(dir.path()), body).unwrap();
+        dir
+    }
+
+    async fn restart(runner: &Recorder, state: &Path) -> ServiceRestartResult {
+        let brand = Brand::CURRENT;
+        restart_services_with_lock(
+            Path::new("/opt/bin"),
+            LINUX,
+            &brand,
+            &[brand.bin_daemon.to_string(), brand.bin_tray.to_string()],
+            &PreUpdateDaemonState {
+                running: true,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            runner,
+            &StubRpc { stops: true },
+            Some(&state.join("daemon.lock")),
+        )
+        .await
+    }
+
+    fn assert_unmanaged_restart(runner: &Recorder, result: &ServiceRestartResult) {
+        let daemon = Path::new("/opt/bin").join(Brand::CURRENT.bin_daemon);
+        assert_eq!(*runner.spawned.lock().unwrap(), [daemon]);
+        assert_eq!(result.daemon_outcome, Some(DaemonRestartOutcome::Restarted));
+        assert_eq!(result.restarted, [Brand::CURRENT.bin_daemon]);
+        assert!(result.restart_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_demand_installs_never_ask_systemctl() {
+        let state = state_dir(SUPERVISOR_ON_DEMAND);
+        let runner = Recorder::new(true);
+        let result = restart(&runner, state.path()).await;
+        assert_unmanaged_restart(&runner, &result);
+
+        stop_daemon_gracefully_with_lock(
+            Path::new("/opt/bin"),
+            LINUX,
+            &Brand::CURRENT,
+            &runner,
+            &StubRpc { stops: false },
+            Some(&state.path().join("daemon.lock")),
+        )
+        .await;
+        assert!(runner.ran.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dead_systemctl_is_asked_once_then_left_alone() {
+        let state = state_dir("systemd-user");
+        let runner = Recorder::new(false);
+        let result = restart(&runner, state.path()).await;
+        assert_unmanaged_restart(&runner, &result);
+        assert_eq!(
+            *runner.ran.lock().unwrap(),
+            ["systemctl --user show-environment"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_systemd_is_still_consulted() {
+        let state = state_dir("systemd-user");
+        let runner = Recorder::new(true);
+        restart(&runner, state.path()).await;
+        let ran = runner.ran.lock().unwrap();
+        assert!(ran.iter().any(|c| c.contains("cat agentchatd.service")));
     }
 }

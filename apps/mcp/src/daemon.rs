@@ -4,6 +4,7 @@
 //! never names a session itself.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -161,9 +162,18 @@ impl DedicatedConnection {
     ) -> Result<Self, DaemonError> {
         let fut = async {
             let mut attempt = 0usize;
+            let mut start_tried = false;
             loop {
                 match Self::open_once(target).await {
                     Ok(conn) => return Ok(conn),
+                    // Only an absent daemon is ever started; one that answers and refuses us
+                    // (`Rejected`) is running and stays as it is.
+                    Err(DaemonError::Unavailable(detail)) if !start_tried => {
+                        start_tried = true;
+                        if !target.maybe_autostart_daemon().await {
+                            return Err(DaemonError::Unavailable(detail));
+                        }
+                    }
                     Err(DaemonError::Rejected { code: -32000, .. })
                         if attempt < COOKIE_RETRY_DELAYS_MS.len() =>
                     {
@@ -362,14 +372,153 @@ impl DedicatedConnection {
     }
 }
 
+/// Minimum time between two attempts of this shim to start the daemon.
+const AUTOSTART_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// How long `agentchatd --daemonize` may take to hand over to the detached daemon.
+const DAEMONIZE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a started daemon may take to listen; with [`DAEMONIZE_TIMEOUT`] this stays inside
+/// [`CONNECT_TIMEOUT`].
+const AUTOSTART_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const AUTOSTART_POLL: Duration = Duration::from_millis(50);
+
+/// Asks `agentchatd --daemonize` to start the daemon with only the environment it needs, so this
+/// session's keys and tokens never reach a process that serves every session of this user. The
+/// list of what it needs lives in `apps/daemon/src/platform_select.rs`.
+const CLEAN_ENV_REQUEST: &str = "AGENTCHAT_DAEMON_CLEAN_ENV";
+
+/// Starts a missing daemon on machines where no service manager does it.
+struct DaemonAutostart {
+    state_dir: PathBuf,
+    /// `<config_dir>/host-profile.json`, written by the installer on hosts that manage their own
+    /// sessions.
+    host_profile: PathBuf,
+    /// Asked for on our command line or in our environment.
+    requested: bool,
+    /// `agentchatd` beside this executable. Never looked up on `PATH`.
+    daemon_bin: Option<PathBuf>,
+    /// Held while starting, so concurrent calls in this shim make one attempt between them.
+    last_attempt: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl DaemonAutostart {
+    fn new(paths: &dyn AppPaths, requested: bool) -> Self {
+        let brand = agentchat_brand::Brand::CURRENT;
+        let daemon_bin = std::env::current_exe().ok().map(|exe| {
+            exe.with_file_name(format!(
+                "{}{}",
+                brand.bin_daemon,
+                std::env::consts::EXE_SUFFIX
+            ))
+        });
+        Self {
+            state_dir: paths.state_dir(),
+            host_profile: paths.config_dir().join("host-profile.json"),
+            requested,
+            daemon_bin,
+            last_attempt: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether this install starts its daemon on demand. Read afresh each time, because an
+    /// install or upgrade can change it while this shim runs.
+    fn is_enabled(&self) -> bool {
+        self.requested || self.host_profile.is_file() || self.receipt_says_on_demand()
+    }
+
+    fn receipt_says_on_demand(&self) -> bool {
+        std::fs::read_to_string(self.state_dir.join("install.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+            .is_some_and(|r| r.get("supervisor").and_then(Value::as_str) == Some("on_demand"))
+    }
+
+    /// The user turned automatic starts off, or `agentchat update` is swapping binaries and will
+    /// restart the daemon itself.
+    fn is_blocked(&self) -> bool {
+        if self.state_dir.join("daemon.disabled").exists() {
+            return true;
+        }
+        std::fs::File::open(self.state_dir.join("locks").join("self-update.lock"))
+            .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
+    /// Claims the start across every shim of this user. `Err(())` means another shim is starting
+    /// the daemon right now; `Ok(None)` means there is no state directory to coordinate in yet,
+    /// where the daemon's own single-instance lock still settles any race.
+    fn claim_start(&self) -> Result<Option<std::fs::File>, ()> {
+        let locks = self.state_dir.join("locks");
+        if !self.state_dir.is_dir() || std::fs::create_dir_all(&locks).is_err() {
+            return Ok(None);
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(locks.join("daemon-start.lock"))
+        else {
+            return Ok(None);
+        };
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => Err(()),
+            _ => Ok(Some(file)),
+        }
+    }
+
+    /// Runs `agentchatd --daemonize` and reports whether it handed over to a detached daemon.
+    async fn spawn(&self) -> bool {
+        let Some(bin) = self.daemon_bin.as_deref().filter(|b| b.is_file()) else {
+            tracing::debug!("no agentchatd beside this executable; not starting one");
+            return false;
+        };
+        let mut cmd = std::process::Command::new(bin);
+        // Our stdin and stdout carry the MCP protocol and must not leak into the daemon.
+        let child = cmd
+            .arg("--daemonize")
+            .env(CLEAN_ENV_REQUEST, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start agentchatd");
+                return false;
+            }
+        };
+        let deadline = tokio::time::Instant::now() + DAEMONIZE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(AUTOSTART_POLL).await;
+                }
+                Ok(None) | Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// Follows the endpoint the running daemon records, instead of one the user pinned.
+#[derive(Clone)]
+pub struct EndpointDiscovery {
+    /// `<state_dir>/daemon.endpoint`, re-read on every reconnect.
+    file: PathBuf,
+    autostart: Arc<DaemonAutostart>,
+}
+
 /// How to reach and authenticate to the daemon.
 #[derive(Clone)]
 pub struct DaemonTarget {
     pub ipc: Arc<dyn LocalIpc>,
     pub endpoint: String,
-    /// Optional `daemon.endpoint` file re-read on every reconnect when no explicit override is set.
-    pub endpoint_file: Option<std::path::PathBuf>,
-    pub cookie_path: std::path::PathBuf,
+    /// Discovery (and on-demand start) of the default daemon. `None` when an explicit endpoint is
+    /// set: then nothing else is dialed and no daemon is ever started.
+    pub endpoint_file: Option<EndpointDiscovery>,
+    pub cookie_path: PathBuf,
     pub shim: ShimContext,
 }
 
@@ -383,20 +532,23 @@ impl std::fmt::Debug for DaemonTarget {
 
 impl DaemonTarget {
     /// The local daemon for `paths` (endpoint override first, then the daemon's recorded endpoint).
+    /// `start_daemon` starts a missing daemon even when the install does not say to.
     #[must_use]
     pub fn local(
         ipc: Arc<dyn LocalIpc>,
         paths: &dyn AppPaths,
         endpoint: Option<&str>,
         shim: ShimContext,
+        start_daemon: bool,
     ) -> Self {
         let explicit = endpoint.map(str::trim).filter(|e| !e.is_empty());
         Self {
             ipc,
             endpoint: discover_endpoint(paths, endpoint),
-            endpoint_file: explicit
-                .is_none()
-                .then(|| paths.state_dir().join("daemon.endpoint")),
+            endpoint_file: explicit.is_none().then(|| EndpointDiscovery {
+                file: paths.state_dir().join("daemon.endpoint"),
+                autostart: Arc::new(DaemonAutostart::new(paths, start_daemon)),
+            }),
             cookie_path: paths.state_dir().join("ipc.cookie"),
             shim,
         }
@@ -424,8 +576,8 @@ impl DaemonTarget {
 
     /// Re-reads `daemon.endpoint` when present so reconnects survive daemon restarts.
     pub async fn resolve_endpoint(&self) -> String {
-        if let Some(path) = &self.endpoint_file
-            && let Ok(text) = tokio::fs::read_to_string(path).await
+        if let Some(discovery) = &self.endpoint_file
+            && let Ok(text) = tokio::fs::read_to_string(&discovery.file).await
         {
             let trimmed = text.trim();
             if !trimmed.is_empty() && !trimmed.contains('\n') {
@@ -433,6 +585,52 @@ impl DaemonTarget {
             }
         }
         self.endpoint.clone()
+    }
+
+    /// Whether a daemon is listening and has written the cookie we authenticate with.
+    async fn daemon_answers(&self) -> bool {
+        let endpoint = self.resolve_endpoint().await;
+        self.ipc.connect(&endpoint).await.is_ok() && self.cookie_path.is_file()
+    }
+
+    /// Starts the daemon when it is missing and this install starts it on demand. Returns `true`
+    /// when a daemon is listening afterwards, so connecting again is worthwhile.
+    async fn maybe_autostart_daemon(&self) -> bool {
+        let Some(autostart) = self.endpoint_file.as_ref().map(|d| &d.autostart) else {
+            return false;
+        };
+        if !autostart.is_enabled() {
+            return false;
+        }
+        let mut last_attempt = autostart.last_attempt.lock().await;
+        // It may have come up while we waited for another call's attempt.
+        if self.daemon_answers().await {
+            return true;
+        }
+        if autostart.is_blocked() || last_attempt.is_some_and(|t| t.elapsed() < AUTOSTART_COOLDOWN)
+        {
+            return false;
+        }
+        *last_attempt = Some(tokio::time::Instant::now());
+        // Held until the daemon listens, so other shims wait for it instead of starting more.
+        let _claim = match autostart.claim_start() {
+            Ok(claim) => {
+                if !autostart.spawn().await {
+                    return false;
+                }
+                claim
+            }
+            Err(()) => None,
+        };
+        let deadline = tokio::time::Instant::now() + AUTOSTART_READY_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if self.daemon_answers().await {
+                return true;
+            }
+            tokio::time::sleep(AUTOSTART_POLL).await;
+        }
+        tracing::warn!("agentchatd was started but is not listening yet");
+        false
     }
 }
 
@@ -1379,5 +1577,188 @@ mod tests {
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A default-endpoint target whose "daemon" is a script that logs its arguments to
+    /// `spawns.log` and exits with `exit_code`.
+    #[cfg(unix)]
+    fn autostart_target(label: &str, requested: bool, exit_code: i32) -> (PathBuf, DaemonTarget) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, mut target) = temp_target(label);
+        let bin = dir.join("agentchatd");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$* clean=$AGENTCHAT_DAEMON_CLEAN_ENV\" >> '{}'\nexit {exit_code}\n",
+                dir.join("spawns.log").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        target.endpoint_file = Some(EndpointDiscovery {
+            file: dir.join("daemon.endpoint"),
+            autostart: Arc::new(DaemonAutostart {
+                state_dir: dir.clone(),
+                host_profile: dir.join("host-profile.json"),
+                requested,
+                daemon_bin: Some(bin),
+                last_attempt: tokio::sync::Mutex::new(None),
+            }),
+        });
+        (dir, target)
+    }
+
+    #[cfg(unix)]
+    fn spawns(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("spawns.log"))
+            .unwrap_or_default()
+            .lines()
+            .inspect(|args| assert_eq!(*args, "--daemonize clean=1"))
+            .count()
+    }
+
+    /// Listens on `target` once the fake daemon ran, answering every hello with `reply`.
+    #[cfg(unix)]
+    fn listen_after_spawn(
+        dir: PathBuf,
+        target: &DaemonTarget,
+        reply: Value,
+    ) -> tokio::task::JoinHandle<()> {
+        let endpoint = target.endpoint.clone();
+        tokio::spawn(async move {
+            while spawns(&dir) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let listener = PortableIpc.bind(&endpoint).await.unwrap();
+            loop {
+                let conn = listener.accept().await.unwrap();
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(conn.stream);
+                    let mut lines = BufReader::new(r).lines();
+                    if let Some(hello) = read_json_line(&mut lines).await {
+                        let mut resp = reply;
+                        resp["jsonrpc"] = json!("2.0");
+                        resp["id"] = hello["id"].clone();
+                        let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                        let _ = lines.next_line().await;
+                    }
+                });
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_daemon_is_started_once_for_concurrent_calls() {
+        let (dir, target) = autostart_target("start-once", true, 0);
+        let server = listen_after_spawn(
+            dir.clone(),
+            &target,
+            json!({ "result": { "ipc_version": 1, "bound_endpoint": "ep_test" } }),
+        );
+        let wake = target.clone();
+        let (a, b, c) = tokio::join!(
+            DedicatedConnection::open(&target),
+            DedicatedConnection::open(&wake),
+            DedicatedConnection::open(&target),
+        );
+        for conn in [a, b, c] {
+            assert_eq!(conn.unwrap().bound_endpoint(), Some("ep_test"));
+        }
+        assert_eq!(spawns(&dir), 1);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_rejects_us_is_never_started_again() {
+        for code in [-32000, -32001] {
+            let (dir, target) = autostart_target("rejects", true, 0);
+            // Something is already listening, so only the refusal is seen.
+            std::fs::write(dir.join("spawns.log"), "--daemonize clean=1\n").unwrap();
+            let server = listen_after_spawn(
+                dir.clone(),
+                &target,
+                json!({ "error": { "code": code, "message": "no" } }),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let err = DedicatedConnection::open(&target).await.err();
+            assert!(
+                matches!(err, Some(DaemonError::Rejected { code: c, .. }) if c == code),
+                "{err:?}"
+            );
+            assert_eq!(spawns(&dir), 1, "nothing may be spawned on {code}");
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_start_is_not_repeated_during_the_cooldown() {
+        let (dir, target) = autostart_target("cooldown", true, 1);
+        for _ in 0..3 {
+            let err = DedicatedConnection::open(&target).await.err();
+            assert!(matches!(err, Some(DaemonError::Unavailable(_))), "{err:?}");
+        }
+        assert_eq!(spawns(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_started_when_disabled_updating_or_not_on_demand() {
+        // Standard install: nobody asked for on-demand starts.
+        let (dir, target) = autostart_target("standard", false, 1);
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"systemd-user"}"#).unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 0);
+
+        // The receipt opts in, but the user turned automatic starts off.
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"on_demand"}"#).unwrap();
+        std::fs::write(dir.join("daemon.disabled"), "").unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 0);
+        std::fs::remove_file(dir.join("daemon.disabled")).unwrap();
+
+        // An update is running.
+        std::fs::create_dir_all(dir.join("locks")).unwrap();
+        let lock = std::fs::File::create(dir.join("locks/self-update.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 0);
+        drop(lock);
+
+        // With nothing in the way the receipt alone is enough.
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // So is the host profile.
+        let (dir, target) = autostart_target("host-profile", false, 1);
+        std::fs::write(dir.join("host-profile.json"), "{}").unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_endpoint_never_starts_a_daemon() {
+        let paths = agentchat_platform_portable::PortablePaths::rooted(std::path::Path::new("/r"));
+        let target = |endpoint| {
+            DaemonTarget::local(
+                Arc::new(PortableIpc),
+                &paths,
+                endpoint,
+                ShimContext::default(),
+                true,
+            )
+        };
+        assert!(target(Some("/tmp/other.sock")).endpoint_file.is_none());
+        assert!(target(None).endpoint_file.is_some());
+        assert!(target(Some("  ")).endpoint_file.is_some());
     }
 }
