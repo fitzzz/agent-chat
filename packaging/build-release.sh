@@ -3,6 +3,13 @@
 # Compiles fresh --release --locked binaries + Go installer, verifies exact --version lockstep
 # on all 5 binaries, builds the platform archive, SHA256SUMS, release.json, and version.txt into
 # the caller-provided output directory. Keeps all CDN credentials and upload logic outside Git.
+#
+# The binaries must run on Debian 12 and newer: tools/check-linux-abi.mjs refuses anything that
+# needs a newer glibc or extra libraries before an archive is written.
+#
+#   AGENTCHAT_LINUX_BUILD_BACKEND=docker  build the core binaries inside Debian 12
+#                                         (packaging/linux/Dockerfile.release-core; default: native)
+#   AGENTCHAT_RELEASE_SMOKE_DEBIAN=1      also run the shipped binaries inside Debian 12
 set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
@@ -24,16 +31,39 @@ case "$VER" in
     ;;
 esac
 
-mkdir -p "$BIN_DIR"
+BACKEND="${AGENTCHAT_LINUX_BUILD_BACKEND:-native}"
+case "$BACKEND" in
+  native) CORE_DIR="$REPO/target/release" ;;
+  docker) CORE_DIR="$REPO/target/linux-core/release" ;;
+  *)
+    echo "build-release: unknown AGENTCHAT_LINUX_BUILD_BACKEND '$BACKEND' (expected native or docker)" >&2
+    exit 1
+    ;;
+esac
 
-(
-  cd "$REPO"
-  cargo build --release --locked \
-    -p agentchat-cli \
-    -p agentchat-daemon \
-    -p agentchat-mcp \
-    -p agentchat-tray
-)
+mkdir -p "$BIN_DIR"
+BIN_DIR="$(CDPATH='' cd "$BIN_DIR" && pwd)"
+
+build_core_in_docker() {
+  rust_version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/rust-toolchain.toml")"
+  if [ -z "$rust_version" ]; then
+    echo "build-release: no toolchain channel in rust-toolchain.toml" >&2
+    exit 1
+  fi
+  image="agentchat-release-core:$rust_version"
+  docker build --platform linux/amd64 --build-arg "RUST_VERSION=$rust_version" -t "$image" \
+    - < "$REPO/packaging/linux/Dockerfile.release-core"
+  mkdir -p "$REPO/target/linux-core"
+  docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+    -v "$REPO:/src:ro" -v "$REPO/target/linux-core:/target" "$image"
+}
+
+# The core binaries are built apart from the tray, so its GTK features never reach them.
+if [ "$BACKEND" = "docker" ]; then
+  build_core_in_docker
+else
+  (cd "$REPO" && cargo build --release --locked -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
+fi
 
 verify_bin_version() {
   bin_name="$1"
@@ -42,9 +72,12 @@ verify_bin_version() {
     echo "build-release: missing executable $bin_path" >&2
     exit 1
   fi
-  got="$("$bin_path" --version 2>&1 || true)"
-  case "$got" in
-    *"$VER"*) ;;
+  if ! got="$("$bin_path" --version)"; then
+    echo "build-release: $bin_name ($bin_path) --version failed" >&2
+    exit 1
+  fi
+  case "${got%%$'\n'*}" in
+    "$bin_name $VER" | "$bin_name $VER "*) ;;
     *)
       echo "build-release: version mismatch for $bin_name ($bin_path): expected $VER, got: $got" >&2
       exit 1
@@ -52,24 +85,45 @@ verify_bin_version() {
   esac
 }
 
-for bin in agentchat agentchatd agentchat-mcp agentchat-tray; do
-  src="$REPO/target/release/$bin"
-  verify_bin_version "$bin" "$src"
-  install -m 0755 "$src" "$BIN_DIR/$bin.new"
-  mv -f "$BIN_DIR/$bin.new" "$BIN_DIR/$bin"
+stage_bin() {
+  verify_bin_version "$1" "$2"
+  install -m 0755 "$2" "$BIN_DIR/$1.new"
+  mv -f "$BIN_DIR/$1.new" "$BIN_DIR/$1"
+}
+
+# Staged before the tray build, which may rebuild shared crates in the same target directory.
+for bin in agentchat agentchatd agentchat-mcp; do
+  stage_bin "$bin" "$CORE_DIR/$bin"
 done
 
+(cd "$REPO" && cargo build --release --locked -p agentchat-tray)
+stage_bin agentchat-tray "$REPO/target/release/agentchat-tray"
+
+# No VCS stamp: Go cannot read a git worktree's, and the version comes from version.txt.
 (
   cd "$REPO/apps/installer"
   if command -v mise >/dev/null 2>&1; then
-    mise exec -- go build -trimpath -ldflags='-s -w' -o "$BIN_DIR/agentchat-install.new" .
+    mise exec -- env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$BIN_DIR/agentchat-install.new" .
   else
-    go build -trimpath -ldflags='-s -w' -o "$BIN_DIR/agentchat-install.new" .
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$BIN_DIR/agentchat-install.new" .
   fi
   chmod 0755 "$BIN_DIR/agentchat-install.new"
   verify_bin_version "agentchat-install" "$BIN_DIR/agentchat-install.new"
   mv -f "$BIN_DIR/agentchat-install.new" "$BIN_DIR/agentchat-install"
 )
+
+node "$REPO/tools/check-linux-abi.mjs" "$BIN_DIR"
+
+if [ "${AGENTCHAT_RELEASE_SMOKE_DEBIAN:-0}" = "1" ]; then
+  # The variables belong to the shell inside the container.
+  # shellcheck disable=SC2016
+  docker run --rm --platform linux/amd64 --network none -v "$BIN_DIR:/release:ro" debian:bookworm-slim \
+    sh -euc 'ver="$1"; shift
+      for bin in "$@"; do
+        got="$("/release/$bin" --version)"
+        case "$got" in "$bin $ver"*) ;; *) echo "build-release: $bin on Debian 12 reported: $got" >&2; exit 1 ;; esac
+      done' smoke "$VER" agentchat agentchatd agentchat-mcp agentchat-install
+fi
 
 (
   cd "$BIN_DIR"
