@@ -41,6 +41,8 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. Legacy guest relay bridges (and bridges whose target lacks `ttl_7d_v1`) are capped at 16 per member / 512 total with a 72 h TTL (`LEGACY_MAX_TTL_S`, `T-07`, `F-17`), while `ttl_7d_v1` directed bridges use `max_ttl_s` (7 d); recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
 | `room_history_max_entries` | `50` | Maximum recent room posts/replies retained per `HostRoom` ring buffer and accepted in a single `Control::RoomHistoryReplay` (`ICR ROOM-HISTORY-001`, bounded `1..=200`). Replies are additionally sliced dynamically to fit strictly under `max_body_bytes`. |
 | `catchup_coalesce_ms` | `1,500` | Reconnect/catch-up burst wake coalescing window per endpoint (`ICR ROOM-HISTORY-001`, bounded `0..=10,000` ms) so multi-message mailbox drains and history replays collapse into one combined doorbell ping instead of N back-to-back wakes. |
+| `delegated_turn_grace_s` | `900` | 15-minute working window for a live turn on a `GuardStatus::HostDelegated` endpoint (matches `BUSY_TOOL_GRACE_S`). Those hosts expose no `PreToolUse` heartbeat, so only Agent Chat tool calls renew it; bounded `wake_grace_s..=3,600`. |
+| `delegated_cooling_s` | `15` | 15-second anti-chain `Cooling` window after a host-delegated turn replies, so one turn cannot answer peer A and immediately ask peer C, while peer B's queued message is released promptly; bounded `1..=wake_grace_s`. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 
@@ -72,3 +74,4 @@ Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % dete
 5. `min_secret_fingerprint_len >= MIN_SECRET_LEN`.
 6. All rate, loop-breaker, inbox-wait, concurrency, and live MCP listener timing values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`; `ipc_max_connections >= 16`.
 7. `2 <= room_max_members <= 32`, `room_auto_streak_max >= 1`, `1 <= room_history_max_entries <= 200`, and `catchup_coalesce_ms <= 10_000`.
+8. `wake_grace_s <= delegated_turn_grace_s <= 3_600` and `1 <= delegated_cooling_s <= wake_grace_s`.

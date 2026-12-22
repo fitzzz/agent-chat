@@ -224,6 +224,7 @@ pub struct Ctx {
     pub identical_repeat_count: u32,
     pub repo_policy: Option<RepoPolicy>,
     pub live_confinement_active: bool,
+    pub host_delegated: bool,
     pub act_grant: Option<ActGrant>,
 }
 
@@ -254,6 +255,7 @@ impl Ctx {
             identical_repeat_count: 0,
             repo_policy: None,
             live_confinement_active: false,
+            host_delegated: false,
             act_grant: None,
         }
     }
@@ -273,6 +275,7 @@ impl Ctx {
             identical_repeat_count: self.identical_repeat_count,
             repo_policy: self.repo_policy.as_ref(),
             live_confinement_active: self.live_confinement_active,
+            host_delegated: self.host_delegated,
             act_grant: self.act_grant,
         }
     }

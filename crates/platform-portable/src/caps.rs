@@ -1,7 +1,7 @@
 //! Capability flags per operating system (drives connector branching without target-OS
 //! conditionals anywhere in shared code).
 
-use agentchat_platform_api::{Os, PlatformCapabilities};
+use agentchat_platform_api::{Os, PlatformCapabilities, RuntimeProfile};
 
 /// `sun_path` capacity on Linux (`struct sockaddr_un`).
 pub const LINUX_MAX_SOCKET_PATH: usize = 108;
@@ -29,6 +29,7 @@ pub fn headless_capabilities(os: Os) -> PlatformCapabilities {
         requires_daemon_claude_hold: hold,
         supports_codex_control_socket: codex_socket,
         max_local_socket_path_bytes: max_path,
+        runtime_profile: RuntimeProfile::Standard,
     }
 }
 
@@ -38,6 +39,12 @@ mod tests {
 
     #[test]
     fn per_os_flags() {
+        for os in [Os::Linux, Os::Macos, Os::Windows] {
+            assert_eq!(
+                headless_capabilities(os).runtime_profile,
+                RuntimeProfile::Standard
+            );
+        }
         let win = headless_capabilities(Os::Windows);
         assert!(win.requires_daemon_claude_hold);
         assert!(!win.supports_codex_control_socket);

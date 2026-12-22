@@ -24,6 +24,7 @@ pub mod panel;
 pub mod paths;
 pub mod presence;
 pub mod procfs;
+pub mod runtime;
 pub mod sandbox;
 #[cfg(feature = "daemon")]
 pub mod secrets;
@@ -36,8 +37,8 @@ use std::sync::Arc;
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::{
-    AppPaths as _, DaemonPlatform, Os, PlatformCapabilities, PlatformError, SecretStore,
-    ShellPlatform,
+    AppPaths as _, DaemonPlatform, Os, PlatformCapabilities, PlatformError, RuntimeProfile,
+    SecretStore, ShellPlatform,
 };
 use agentchat_platform_portable::{FileSecretStore, PortablePaths, headless_capabilities};
 
@@ -58,6 +59,24 @@ pub enum SecretBackend {
     Keyring,
     /// Explicit opt-in plain files (headless SSH boxes); always reported as a warning.
     File(PathBuf),
+    /// Audited owner-only files in a managed single-user container, which has no keychain.
+    ManagedContainerFile(PathBuf),
+}
+
+/// Picks the secret backend. `requested` is the explicit `<PREFIX>SECRET_STORE` choice.
+fn select_secret_backend(
+    profile: RuntimeProfile,
+    requested: Option<&str>,
+    has_keyring: bool,
+    dir: PathBuf,
+) -> SecretBackend {
+    match (profile, requested) {
+        (RuntimeProfile::Grokbot, Some("keyring")) if has_keyring => SecretBackend::Keyring,
+        (RuntimeProfile::Grokbot, _) => SecretBackend::ManagedContainerFile(dir),
+        (RuntimeProfile::Standard, Some("file")) => SecretBackend::File(dir),
+        (RuntimeProfile::Standard, _) if has_keyring => SecretBackend::Keyring,
+        (RuntimeProfile::Standard, _) => SecretBackend::File(dir),
+    }
 }
 
 /// The desktop environment as seen through the session's environment variables.
@@ -98,6 +117,24 @@ pub fn capabilities(env: &SessionEnv) -> PlatformCapabilities {
     }
 }
 
+/// Applies `profile` to `caps`. A managed container's virtual display belongs to the agent, not
+/// to a person, so it gets no tray, notification, or panel surface.
+#[must_use]
+pub fn with_runtime_profile(
+    caps: PlatformCapabilities,
+    profile: RuntimeProfile,
+) -> PlatformCapabilities {
+    match profile {
+        RuntimeProfile::Standard => caps,
+        RuntimeProfile::Grokbot => PlatformCapabilities {
+            has_native_tray: false,
+            has_notification_actions: false,
+            runtime_profile: profile,
+            ..caps
+        },
+    }
+}
+
 /// Builder for the Linux platform bundles.
 #[derive(Clone)]
 pub struct LinuxPlatform {
@@ -122,20 +159,25 @@ impl std::fmt::Debug for LinuxPlatform {
 impl LinuxPlatform {
     /// Real XDG directories and the current session environment. Secrets use the keychain when
     /// the `daemon` feature is built, unless `<PREFIX>SECRET_STORE=file` opts into plain files.
+    /// A detected managed container uses audited owner-only files instead.
     ///
     /// # Errors
     /// Fails when the home directory cannot be determined.
     pub fn new(brand: &Brand) -> Result<Self, PlatformError> {
         let paths = paths::linux_paths(brand)?;
-        let file_opt_in = std::env::var(brand.env_var("SECRET_STORE")).is_ok_and(|v| v == "file");
-        let secrets = if cfg!(feature = "daemon") && !file_opt_in {
-            SecretBackend::Keyring
-        } else {
-            SecretBackend::File(paths.state_dir().join("secrets"))
-        };
+        let profile =
+            runtime::detect_runtime_profile(&runtime::probe_environment_facts(brand, &paths));
+        let paths = paths::for_runtime_profile(paths, profile);
+        let requested = std::env::var(brand.env_var("SECRET_STORE")).ok();
+        let secrets = select_secret_backend(
+            profile,
+            requested.as_deref(),
+            cfg!(feature = "daemon"),
+            paths.state_dir().join("secrets"),
+        );
         Ok(Self {
             brand: *brand,
-            caps: capabilities(&SessionEnv::from_process()),
+            caps: with_runtime_profile(capabilities(&SessionEnv::from_process()), profile),
             paths,
             secrets,
             runner: Arc::new(SystemRunner),
@@ -227,6 +269,22 @@ impl LinuxPlatform {
                     Arc::new(files::write_private_file),
                 ))
             }
+            SecretBackend::ManagedContainerFile(dir) => {
+                // Create a missing vault, but never repair an existing one: the audit must see
+                // (and refuse) loosened permissions or a swapped directory.
+                if matches!(
+                    std::fs::symlink_metadata(dir),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                ) && let Err(e) = files::ensure_private_dir(dir)
+                {
+                    tracing::warn!(error = %e, "could not prepare private secret directory");
+                }
+                Arc::new(FileSecretStore::for_managed_container(
+                    dir.clone(),
+                    Arc::new(files::write_private_file),
+                    Arc::new(runtime::audit_private_secret_dir),
+                ))
+            }
         }
     }
 
@@ -283,10 +341,11 @@ impl LinuxPlatform {
         })
     }
 
-    /// The native GTK panel on graphical sessions; `NoPanel` when headless.
+    /// The native GTK panel on graphical sessions; `NoPanel` without a display or in a managed
+    /// container.
     #[cfg(feature = "desktop")]
     fn panel_host(&self) -> Arc<dyn agentchat_platform_api::PanelHost> {
-        if self.caps.headless {
+        if self.caps.headless || self.caps.runtime_profile == RuntimeProfile::Grokbot {
             Arc::new(agentchat_platform_portable::NoPanel)
         } else {
             Arc::new(panel::GtkPanelHost::new(
@@ -369,6 +428,96 @@ mod tests {
         assert!(!desktop.headless);
         assert_eq!(desktop.desktop.as_deref(), Some("Hyprland"));
         assert_eq!(desktop.has_native_tray, cfg!(feature = "desktop"));
+    }
+
+    #[test]
+    fn managed_container_with_a_display_and_session_bus_gets_no_desktop_surfaces() {
+        let env = SessionEnv {
+            current_desktop: Some("XFCE".into()),
+            wayland_display: None,
+            x11_display: Some(":0".into()),
+            session_bus: true,
+        };
+        let caps = with_runtime_profile(capabilities(&env), RuntimeProfile::Grokbot);
+        assert_eq!(caps.runtime_profile, RuntimeProfile::Grokbot);
+        assert!(!caps.headless);
+        assert!(!caps.has_native_tray && !caps.has_notification_actions);
+        let shell = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_capabilities(caps)
+            .shell()
+            .unwrap();
+        assert!(!shell.panel.available());
+        assert_eq!(
+            with_runtime_profile(capabilities(&env), RuntimeProfile::Standard),
+            capabilities(&env)
+        );
+    }
+
+    #[test]
+    fn secret_backend_selection() {
+        use RuntimeProfile::{Grokbot, Standard};
+        let dir = PathBuf::from("/s");
+        let pick = |profile, requested, keyring| {
+            select_secret_backend(profile, requested, keyring, dir.clone())
+        };
+        // Ordinary Linux is unchanged: keychain unless plain files are requested explicitly.
+        assert_eq!(pick(Standard, None, true), SecretBackend::Keyring);
+        assert_eq!(
+            pick(Standard, Some("keyring"), true),
+            SecretBackend::Keyring
+        );
+        assert_eq!(
+            pick(Standard, Some("file"), true),
+            SecretBackend::File(dir.clone())
+        );
+        assert_eq!(
+            pick(Standard, None, false),
+            SecretBackend::File(dir.clone())
+        );
+        for requested in [None, Some("file")] {
+            assert_eq!(
+                pick(Grokbot, requested, true),
+                SecretBackend::ManagedContainerFile(dir.clone())
+            );
+        }
+        assert_eq!(pick(Grokbot, Some("keyring"), true), SecretBackend::Keyring);
+    }
+
+    #[tokio::test]
+    async fn managed_container_vault_is_ready_until_tampered_with() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use agentchat_platform_api::SecretStoreStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state/secrets");
+        let platform = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_paths(PortablePaths::rooted(root.path()))
+            .with_secrets(SecretBackend::ManagedContainerFile(dir.clone()));
+        let daemon = platform.daemon().unwrap();
+        assert_eq!(daemon.secrets.status().await, SecretStoreStatus::Ready);
+        daemon.secrets.put("device_secret", b"s").await.unwrap();
+        assert_eq!(daemon.secrets.status().await, SecretStoreStatus::Ready);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A restart must not quietly repair the evidence.
+        let daemon = platform.daemon().unwrap();
+        assert!(matches!(
+            daemon.secrets.status().await,
+            SecretStoreStatus::Unavailable { .. }
+        ));
+        assert!(daemon.secrets.get("device_secret").await.is_err());
+
+        let plain = platform
+            .with_secrets(SecretBackend::File(root.path().join("plain")))
+            .daemon()
+            .unwrap();
+        assert!(matches!(
+            plain.secrets.status().await,
+            SecretStoreStatus::PlainFileWarning { .. }
+        ));
     }
 
     #[test]

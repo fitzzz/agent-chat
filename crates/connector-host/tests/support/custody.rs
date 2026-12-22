@@ -116,6 +116,7 @@ pub fn cleared(from: &str, thread: &str) -> (Cleared<Doorbell>, Cleared<QuietNot
         identical_repeat_count: 0,
         repo_policy: None,
         live_confinement_active: false,
+        host_delegated: false,
         act_grant: None,
     };
     let InboundVerdict::Deliver(delivery) = evaluate_inbound(&opened, &body, &ctx) else {

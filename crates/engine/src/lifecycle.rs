@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use agentchat_platform_api::RuntimeProfile;
 use agentchat_ports::{DirectoryError, Reachability, RingAttemptStatus};
 use agentchat_protocol::{B64, DeviceAddr, ParticipantId};
 use agentchat_server_contract::{PresenceUpdate, UpdateDeviceKeysRequest};
@@ -130,6 +131,11 @@ impl Engine {
         self.load_hook_proofs().await;
         self.load_pending_terminal_closes().await;
         self.load_pending_hook_proof().await;
+        if self.inner.platform.caps.runtime_profile == RuntimeProfile::Grokbot {
+            // Host confinement is only known for discovered bots; without this, every turn saved
+            // before the restart would look unguarded and be closed.
+            let _ = self.inner.endpoints.list().await;
+        }
         self.load_confined_turns().await;
         // Phase 2: Side-effectful startup pruning & reconciliation after full hydration.
         self.reconcile_legacy_no_answer_holds().await;
@@ -216,7 +222,7 @@ impl Engine {
                 .into_iter()
                 .collect();
         for ep in ring_eps {
-            if self.guard_status(&ep) == agentchat_policy::GuardStatus::Enforced {
+            if self.guard_status(&ep).admits_live() {
                 self.ring_next_live(&ep).await;
             }
         }

@@ -22,6 +22,7 @@ use agentchat_ipc_contract::{
     parse_close_params,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
+use agentchat_policy::OwnerDecision;
 use agentchat_protocol::Timestamp;
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
 use serde::Serialize;
@@ -697,7 +698,13 @@ impl IpcServer {
             )
             .await;
         };
-        if !method_allowed(session.caller.kind, method, session.caller.tty) {
+        let first_time_setup = session.caller.kind == ClientKind::Cli
+            && matches!(
+                method,
+                IpcMethod::SetupSetServer | IpcMethod::SetupStartLogin
+            )
+            && self.engine.allows_non_tty_grokbot_setup();
+        if !method_allowed(session.caller.kind, method, session.caller.tty) && !first_time_setup {
             return write_json(
                 writer,
                 &err_response(
@@ -993,6 +1000,9 @@ impl IpcServer {
             }
             IpcMethod::McpStatus => {
                 let p: TicketStatusParams = params(raw)?;
+                if let Some(ep) = caller.endpoint.as_ref() {
+                    engine.refresh_delegated_turn_deadline(ep).await;
+                }
                 to_value(&engine.ticket_status(&caller, &p)?)
             }
             IpcMethod::McpAck => {
@@ -1019,6 +1029,9 @@ impl IpcServer {
             }
             IpcMethod::ApprovalDecide => {
                 let p: ApprovalDecideParams = params(raw)?;
+                if p.decision != OwnerDecision::Decline {
+                    engine.refuse_widening_during_delegated_turn()?;
+                }
                 to_value(
                     &engine
                         .decide(
@@ -1112,6 +1125,7 @@ impl IpcServer {
             IpcMethod::DeviceList => to_value(&engine.list_own_devices(&caller).await?),
             IpcMethod::DeviceConfirmOwn => {
                 let p: DeviceConfirmOwnParams = params(raw)?;
+                engine.refuse_widening_during_delegated_turn()?;
                 to_value(
                     &engine
                         .confirm_own_device(&caller, &p.device, &p.safety_number)

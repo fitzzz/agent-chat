@@ -22,6 +22,7 @@ use crate::engine::{
     Caller, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
     StoredOutboundTicket, Ticket, sanitize_label,
 };
+use crate::live::delegated_cannot_clamp;
 use crate::local::LocalTaskBridge;
 use crate::origin::PeerRouteKey;
 use crate::pipeline::outbound::SendOutcome;
@@ -866,6 +867,9 @@ impl Engine {
                 "ask is blocked during a tainted turn (max_hops = 1)".to_string(),
             ));
         }
+        if let Some(ep) = caller.endpoint.as_ref() {
+            self.maybe_release_expired_delegated_cooling(ep).await;
+        }
         let confined = caller
             .endpoint
             .as_ref()
@@ -1617,10 +1621,17 @@ impl Engine {
             .endpoint
             .as_ref()
             .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
-        let guard_enforced = caller
+        let guard = caller
             .endpoint
             .as_ref()
-            .is_some_and(|ep| self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced);
+            .map_or(agentchat_policy::GuardStatus::Unverified, |ep| {
+                self.guard_status(ep)
+            });
+        let guard_admits_live = guard.admits_live();
+        // Never release an explicitly clamped request where nothing could enforce the clamp.
+        let live_admitted = |cap: Option<agentchat_policy::confine::ConfineCapability>| {
+            guard_admits_live && !cap.is_some_and(|c| delegated_cannot_clamp(guard, c))
+        };
         let me = self.me();
         let matched_entries: Vec<InboxEntry> = {
             let mut st = self.state();
@@ -1654,8 +1665,8 @@ impl Engine {
                 let paused = st.paused;
                 for e in &st.inbox {
                     let live_ok = (e.live_capability.is_none() || e.owner_approved)
-                        || (!paused && guard_enforced);
-                    let proof_ok = !e.awaiting_hook_proof || (guard_enforced && !paused);
+                        || (!paused && live_admitted(e.live_capability));
+                    let proof_ok = !e.awaiting_hook_proof || (guard_admits_live && !paused);
                     if !e.quiet_ride_along
                         && !e.human_only
                         && live_ok
@@ -1677,8 +1688,8 @@ impl Engine {
                 let inbox_items = std::mem::take(&mut st.inbox);
                 for mut entry in inbox_items {
                     let live_ok = (entry.live_capability.is_none() || entry.owner_approved)
-                        || (!paused && guard_enforced);
-                    let proof_ok = !entry.awaiting_hook_proof || (guard_enforced && !paused);
+                        || (!paused && live_admitted(entry.live_capability));
+                    let proof_ok = !entry.awaiting_hook_proof || (guard_admits_live && !paused);
                     let note_ok = !entry.human_only
                         && live_ok
                         && proof_ok
@@ -1735,7 +1746,7 @@ impl Engine {
                                     && e.lease.is_none()
                                     && !e.human_only
                                     && !e.quiet_ride_along
-                                    && (!e.awaiting_hook_proof || guard_enforced)
+                                    && (!e.awaiting_hook_proof || guard_admits_live)
                             })
                     });
                 st.inbox = keep;
@@ -1849,7 +1860,8 @@ impl Engine {
             };
             // `AC134-03` & `AC134-13`: Intersect owner-approved room capability with the latest
             // session/repo action policy at release time so stricter clamps set before pull apply.
-            let cap = if self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced {
+            let guard = self.guard_status(ep);
+            let cap = if guard.admits_live() {
                 match (entry.live_capability, session_rec.as_ref()) {
                     (Some(orig_cap), Some(session)) => {
                         let current_cap = self.live_ask_capability(session);
@@ -1869,6 +1881,10 @@ impl Engine {
                     }
                     (cap, _) => cap,
                 }
+                // The owner approved this exact request, so an unenforceable clamp does not hold
+                // it again (that would loop): it runs under the owner's one-turn lease, exactly
+                // like an approval on a session without hooks.
+                .filter(|c| !delegated_cannot_clamp(guard, *c))
             } else {
                 None
             };
@@ -1944,7 +1960,7 @@ impl Engine {
             };
         }
         let guard = self.guard_status(ep);
-        if guard != agentchat_policy::GuardStatus::Enforced {
+        if !guard.admits_live() {
             if entry.reply_optional || ticket.room.reply_optional {
                 return RevalidateOutcome::ConvertToHumanOnly;
             }
@@ -1996,6 +2012,14 @@ impl Engine {
             }
             return RevalidateOutcome::Keep(Some(effective_cap));
         }
+        if delegated_cannot_clamp(guard, effective_cap) {
+            if entry.reply_optional || ticket.room.reply_optional {
+                return RevalidateOutcome::ConvertToHumanOnly;
+            }
+            return RevalidateOutcome::Hold(
+                agentchat_policy::HoldReason::LiveConfinementUnavailable,
+            );
+        }
         RevalidateOutcome::Keep(Some(effective_cap))
     }
 
@@ -2022,7 +2046,7 @@ impl Engine {
     ) {
         let me = self.me();
         let now = self.now();
-        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(ep).admits_live();
         let mut matched_entries = Vec::new();
         // `T-18`: Track the full set of reserved live tickets so dropping/overflowing one tail
         // item never drops `live_guard` while earlier live tickets remain reserved!
@@ -2071,7 +2095,7 @@ impl Engine {
             for e in &st.inbox {
                 if !e.quiet_ride_along
                     && !e.human_only
-                    && (!e.awaiting_hook_proof || guard_enforced)
+                    && (!e.awaiting_hook_proof || guard_admits_live)
                     && e.lease.is_none()
                     && e.endpoint.as_ref() == Some(ep)
                     && (include_notes || !e.is_note)
@@ -2090,9 +2114,10 @@ impl Engine {
                     break;
                 }
                 // `T-04` & `F-16`: `human_only` entries are NEVER visible to leased agent/non-TTY
-                // consumers, and `awaiting_hook_proof` entries stay invisible until `Enforced`.
+                // consumers, and `awaiting_hook_proof` entries stay invisible until the guard
+                // admits live delivery.
                 let note_ok = !entry.human_only
-                    && (!entry.awaiting_hook_proof || guard_enforced)
+                    && (!entry.awaiting_hook_proof || guard_admits_live)
                     && (include_notes || !entry.is_note);
                 let ticket_ok = ticket_filter.is_none_or(|tk| entry.item.ticket == *tk);
                 let lease_ok = active_lease_ticket
@@ -2445,6 +2470,9 @@ impl Engine {
             .clamp(1, 100);
         let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
             || (caller.kind == ClientKind::Cli && !caller.tty);
+        if scoped_drain && let Some(ep) = caller.endpoint.as_ref() {
+            self.settle_delegated_endpoint(ep).await;
+        }
         let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
         let has_active_interest = match caller.endpoint.as_ref() {
             Some(ep) => self.has_active_interest(ep).await,

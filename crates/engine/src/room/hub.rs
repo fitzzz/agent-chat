@@ -9,9 +9,9 @@ use agentchat_connector_api::RingMode;
 use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{
-    Cleared, GuardStatus, HoldReason, InboundDelivery, InboxItemKind, OutboundContext,
-    OutboundVerdict, PeerOrigin, Route, SafeLabel, build_daemon_notice_doorbell, build_doorbell,
-    evaluate_outbound, guidance, rebind_room_local_delivery,
+    Cleared, HoldReason, InboundDelivery, InboxItemKind, OutboundContext, OutboundVerdict,
+    PeerOrigin, Route, SafeLabel, build_daemon_notice_doorbell, build_doorbell, evaluate_outbound,
+    guidance, rebind_room_local_delivery,
 };
 use agentchat_protocol::{
     AnsweringMode, BodyKind, ContentRef, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId, Intent,
@@ -29,6 +29,7 @@ use super::{
     format_legacy_group_prefix, format_member_label, resolve_to_label, roster_participant_labels,
 };
 use crate::engine::{Direction, Engine, InboxEntry, Ticket};
+use crate::live::delegated_cannot_clamp;
 use crate::origin::PeerRouteKey;
 use crate::pipeline::outbound::SendOutcome;
 use crate::tripwire;
@@ -1530,10 +1531,16 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.max_mode)
             .map_or(session.mode, |cap| session.mode.min(cap));
-        let guard_enforced = self.guard_status(&session.endpoint) == GuardStatus::Enforced;
+        let guard = self.guard_status(&session.endpoint);
+        let guard_admits_live = guard.admits_live();
+        // A clamp nothing here can enforce takes the non-live path below: hold a question for the
+        // owner, keep an optional post visible to people only.
+        let clamp_unenforceable =
+            delegated_cannot_clamp(guard, self.turn_base_capability(Some(&session), true));
         let is_live_mode = !paused
             && effective_mode == AnsweringMode::LiveReadOnly
-            && guard_enforced
+            && guard_admits_live
+            && !clamp_unenforceable
             && match d.body.kind {
                 BodyKind::Request(_) => {
                     matches!(
@@ -1577,7 +1584,7 @@ impl Engine {
 
         let awaiting_host_hook_proof = !paused
             && effective_mode == AnsweringMode::LiveReadOnly
-            && !guard_enforced
+            && !guard_admits_live
             && self.inner.cfg.write_private_file.is_some();
 
         if !is_live_mode && !awaiting_host_hook_proof {

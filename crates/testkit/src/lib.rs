@@ -22,9 +22,9 @@ use agentchat_platform_api::{
     AppPaths, AutostartStatus, DaemonPlatform, IpcConnection, IpcListener, IpcStream, Lifecycle,
     LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities, Os, PanelCommand,
     PanelEvent, PanelHost, PeerProcess, Pid, PlatformCapabilities, PlatformError, PresenceProof,
-    ProcessInfo, ProcessInspector, Sandbox, SandboxPolicy, SandboxStrength, SandboxedCommand,
-    SecretStore, SecretStoreStatus, ShellPlatform, SurfaceLauncher, SurfaceRequest, TrayEvent,
-    TrayHost, TrayModel, UserPresence,
+    ProcessInfo, ProcessInspector, RuntimeProfile, Sandbox, SandboxPolicy, SandboxStrength,
+    SandboxedCommand, SecretStore, SecretStoreStatus, ShellPlatform, SurfaceLauncher,
+    SurfaceRequest, TrayEvent, TrayHost, TrayModel, UserPresence,
 };
 use agentchat_policy::{
     Cleared, Doorbell, GrantSnapshot, HeldRecord, InboundDelivery, OutboundMessage, QuietNote,
@@ -1183,6 +1183,7 @@ impl FakeDirectory {
 struct EndpointsState {
     endpoints: Vec<EndpointSummary>,
     peer_bindings: BTreeMap<Pid, EndpointId>,
+    host_confined: BTreeSet<EndpointId>,
     rings: Vec<(EndpointId, Doorbell)>,
     notes: Vec<(EndpointId, QuietNote)>,
     contexts: BTreeMap<EndpointId, SessionContext>,
@@ -1203,6 +1204,7 @@ impl Default for EndpointsState {
         Self {
             endpoints: Vec::new(),
             peer_bindings: BTreeMap::new(),
+            host_confined: BTreeSet::new(),
             rings: Vec::new(),
             notes: Vec::new(),
             contexts: BTreeMap::new(),
@@ -1226,6 +1228,23 @@ impl FakeEndpoints {
                 endpoints,
                 ..EndpointsState::default()
             })),
+        }
+    }
+
+    /// Marks `endpoint` as one whose managed host confines the agent's tools itself.
+    #[must_use]
+    pub fn with_host_confined(self, endpoint: EndpointId) -> Self {
+        self.set_host_confined(endpoint, true);
+        self
+    }
+
+    /// Adds or removes the host-confined mark on `endpoint`.
+    pub fn set_host_confined(&self, endpoint: EndpointId, confined: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if confined {
+            guard.host_confined.insert(endpoint);
+        } else {
+            guard.host_confined.remove(&endpoint);
         }
     }
 
@@ -1399,6 +1418,11 @@ impl Endpoints for FakeEndpoints {
                 guard.listeners.remove(&ep);
             }
         }))
+    }
+
+    fn is_host_confined(&self, endpoint: &EndpointId) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.host_confined.contains(endpoint)
     }
 
     async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {
@@ -1925,6 +1949,7 @@ pub fn fake_daemon_platform(root: PathBuf) -> DaemonPlatform {
             requires_daemon_claude_hold: false,
             supports_codex_control_socket: true,
             max_local_socket_path_bytes: 108,
+            runtime_profile: RuntimeProfile::Standard,
         },
         paths: Arc::new(FakePaths { root }),
         ipc: Arc::new(FakeLocalIpc::default()),
@@ -1950,6 +1975,7 @@ pub fn fake_shell_platform(root: PathBuf) -> ShellPlatform {
             requires_daemon_claude_hold: false,
             supports_codex_control_socket: true,
             max_local_socket_path_bytes: 108,
+            runtime_profile: RuntimeProfile::Standard,
         },
         paths: Arc::new(FakePaths { root }),
         ipc: Arc::new(FakeLocalIpc::default()),
@@ -2088,6 +2114,7 @@ mod tests {
             identical_repeat_count: 0,
             repo_policy: None,
             live_confinement_active: false,
+            host_delegated: false,
             act_grant: None,
         };
         let InboundVerdict::Deliver(delivery) = evaluate_inbound(&opened, &body, &ctx) else {

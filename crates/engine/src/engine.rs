@@ -13,7 +13,7 @@ use agentchat_ipc_contract::{
     DaemonShutdownResult, DaemonStatusResult, DeliveryId, GuidanceBundle, InboxItem,
     PrepareRestartResult, ShimRestartLevel, WakePath,
 };
-use agentchat_platform_api::{DaemonPlatform, Pid};
+use agentchat_platform_api::{DaemonPlatform, Pid, RuntimeProfile};
 use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{
     Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, InboxItemKind, Limits, PeerOrigin,
@@ -719,6 +719,9 @@ pub struct State {
     /// (ephemeral; used to detect queued human turns in harnesses like Antigravity that omit
     /// `UserPromptSubmit` and keep incrementing `invocationNum` without firing `Stop`).
     pub last_user_input_hashes: BTreeMap<EndpointId, [u8; 32]>,
+    /// Endpoints that ever proved a harness hook in this daemon run. Losing that proof fails
+    /// closed instead of falling back to host-delegated confinement.
+    pub hooked_endpoints: BTreeSet<EndpointId>,
     /// AUTO-LIVE-001: pending action escalations (Wait-or-Park decision cards).
     pub action_holds: BTreeMap<HoldId, crate::live::ActionHold>,
     /// AUTO-LIVE-001: per-thread human turn budgets and turns used (both directions).
@@ -1093,6 +1096,46 @@ impl Engine {
     #[must_use]
     pub fn is_enrolled(&self) -> bool {
         self.inner.identity.is_enrolled()
+    }
+
+    /// `true` while any session is handling a connected message without tool hooks.
+    #[must_use]
+    pub fn has_active_delegated_turn(&self) -> bool {
+        self.state().turns.values().any(|t| t.host_delegated)
+    }
+
+    /// `true` while any session is handling a connected message, confined or owner-approved.
+    #[must_use]
+    pub fn has_active_confined_turn(&self) -> bool {
+        let now = self.now();
+        let st = self.state();
+        !st.turns.is_empty()
+            || st
+                .leases
+                .values()
+                .any(|l| l.expires_at > now && l.turns_left > 0)
+    }
+
+    /// First-time setup in a managed container may run without a terminal: a person still approves
+    /// the sign-in in their own browser. Never on an ordinary machine, once enrolled, or while a
+    /// connected message is being handled.
+    #[must_use]
+    pub fn allows_non_tty_grokbot_setup(&self) -> bool {
+        self.inner.platform.caps.runtime_profile == RuntimeProfile::Grokbot
+            && !self.is_enrolled()
+            && !self.has_active_confined_turn()
+    }
+
+    /// Refuses a change that would widen access while a host-delegated turn is active. No hook
+    /// watches that turn's tools, so a terminal alone does not prove a person is asking.
+    pub(crate) fn refuse_widening_during_delegated_turn(&self) -> Result<(), EngineError> {
+        if self.has_active_delegated_turn() {
+            return Err(EngineError::Forbidden(
+                "this change is blocked while an agent is handling a connected message; try again when it finishes"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Snapshot of this device's active + retained KEM key bundle.
@@ -2094,7 +2137,7 @@ impl Engine {
         endpoint: &EndpointId,
         exclude_task: &TaskId,
         kind: agentchat_policy::DoorbellKind,
-        guard_enforced: bool,
+        guard_admits_live: bool,
         now: Timestamp,
     ) -> bool {
         let coalesce_ms = u64::from(self.limits().catchup_coalesce_ms);
@@ -2130,7 +2173,7 @@ impl Engine {
                 && !e.human_only
                 && !e.quiet_ride_along
                 && !e.is_note
-                && (!e.awaiting_hook_proof || guard_enforced)
+                && (!e.awaiting_hook_proof || guard_admits_live)
                 && e.item.ticket != *exclude_task
                 && compatible
         })
@@ -2139,7 +2182,7 @@ impl Engine {
     /// Decorates a Ring-0 wake `SafeLabel` title with `(N unread)` when multiple unleased
     /// wakeable items are queued for `endpoint` so the agent drains everything in one `inbox()`.
     pub(crate) fn decorate_wake_title(&self, endpoint: &EndpointId, base_title: &str) -> String {
-        let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(endpoint).admits_live();
         let count = {
             let st = self.state();
             st.inbox
@@ -2150,7 +2193,7 @@ impl Engine {
                         && !e.human_only
                         && !e.quiet_ride_along
                         && !e.is_note
-                        && (!e.awaiting_hook_proof || guard_enforced)
+                        && (!e.awaiting_hook_proof || guard_admits_live)
                 })
                 .count()
         };
@@ -2252,7 +2295,7 @@ impl Engine {
             agentchat_policy::DoorbellKind::ApprovedRequest
                 | agentchat_policy::DoorbellKind::ActionApproved
         );
-        let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(endpoint).admits_live();
         let now = self.now();
         {
             let st = self.state();
@@ -2266,7 +2309,7 @@ impl Engine {
                     endpoint,
                     task,
                     kind,
-                    guard_enforced,
+                    guard_admits_live,
                     now,
                 )
             {

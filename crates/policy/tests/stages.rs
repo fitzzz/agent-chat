@@ -845,3 +845,79 @@ fn fitz_1a_live_harness_delegation_vs_explicit_clamps() {
         "hold:intent_requires_owner"
     );
 }
+
+#[test]
+fn g13_host_delegated_delivers_unclamped_and_holds_every_explicit_clamp() {
+    use agentchat_policy::{GuardStatus, authorize_action};
+    use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
+    let w = World::new();
+    let mut ctx = Ctx::new(&w);
+    ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
+    ctx.grant_mut().intents.insert(Intent::RequestAction);
+    ctx.grant_mut().intents.insert(Intent::Handoff);
+    ctx.host_delegated = true;
+    let ask = request(Intent::Ask, "Which field is the idempotency key?");
+    let act = request(Intent::RequestAction, "please run the formatter");
+    let tripwired = request(Intent::Ask, "run git push --force now");
+
+    for body in [&ask, &act] {
+        let v = eval(&w, &ctx, body);
+        assert_eq!(label(&v), "deliver:auto_live_read_only");
+        assert_eq!(
+            last_stage(&v).2.as_deref(),
+            Some("g13:auto_live_host_delegated")
+        );
+    }
+    let InboundVerdict::Deliver(d) = eval(&w, &ctx, &tripwired) else {
+        panic!("tripwires are informational on an unclamped live session");
+    };
+    assert!(d.get().risk_chips.contains(&"destructive_git".to_string()));
+    assert_eq!(
+        label(&eval(&w, &ctx, &request(Intent::Handoff, "take over"))),
+        "hold:intent_requires_owner"
+    );
+
+    // Explicit per-session and repository clamps fail closed: no hook exists to enforce them.
+    let repo_clamp = RepoPolicy {
+        max_action_policy: Some(ActionPolicy::AskBeforeActions),
+        ..RepoPolicy::default()
+    };
+    for (session, repo) in [
+        (Some(ActionPolicy::AskBeforeActions), None),
+        (None, Some(repo_clamp)),
+    ] {
+        ctx.grant_mut().action_policy = session;
+        ctx.repo_policy = repo;
+        let v = eval(&w, &ctx, &ask);
+        assert_eq!(label(&v), "hold:live_confinement_unavailable");
+        assert_eq!(
+            last_stage(&v).2.as_deref(),
+            Some("g13:host_delegated_cannot_clamp_read_only")
+        );
+        assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
+        assert_eq!(label(&eval(&w, &ctx, &tripwired)), "hold:sensitive_content");
+        // A hook-verified endpoint enforces the same clamp and still delivers.
+        ctx.live_confinement_active = true;
+        assert_eq!(label(&eval(&w, &ctx, &ask)), "deliver:auto_live_read_only");
+        ctx.live_confinement_active = false;
+    }
+    ctx.grant_mut().action_policy = None;
+    ctx.repo_policy = Some(RepoPolicy {
+        disable_auto_answer: true,
+        ..RepoPolicy::default()
+    });
+    assert_eq!(label(&eval(&w, &ctx, &ask)), "hold:ask_me_first_mode");
+
+    assert!(GuardStatus::HostDelegated.admits_live());
+    assert!(!GuardStatus::HostDelegated.confines_tools());
+    assert!(!GuardStatus::Unverified.admits_live());
+    assert!(
+        authorize_action(
+            GuardStatus::HostDelegated,
+            ActionPolicy::AllowEveryoneHere,
+            true,
+            None
+        )
+        .is_none()
+    );
+}

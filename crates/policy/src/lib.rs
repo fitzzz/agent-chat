@@ -405,6 +405,14 @@ const fn default_catchup_coalesce_ms() -> u32 {
     1_500
 }
 
+const fn default_delegated_turn_grace_s() -> u32 {
+    900
+}
+
+const fn default_delegated_cooling_s() -> u32 {
+    15
+}
+
 /// Derived Limits Ledger matching `docs/rules/limits.md` (Law L10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Limits {
@@ -435,6 +443,12 @@ pub struct Limits {
     pub room_history_max_entries: u16,
     #[serde(default = "default_catchup_coalesce_ms")]
     pub catchup_coalesce_ms: u32,
+    /// Working window of a host-delegated live turn (no `PreToolUse` heartbeat exists there).
+    #[serde(default = "default_delegated_turn_grace_s")]
+    pub delegated_turn_grace_s: u32,
+    /// Anti-chain `Cooling` window after a host-delegated live turn replies.
+    #[serde(default = "default_delegated_cooling_s")]
+    pub delegated_cooling_s: u32,
 }
 
 impl Default for Limits {
@@ -465,6 +479,8 @@ impl Default for Limits {
             room_auto_streak_max: 12,
             room_history_max_entries: default_room_history_max_entries(),
             catchup_coalesce_ms: default_catchup_coalesce_ms(),
+            delegated_turn_grace_s: default_delegated_turn_grace_s(),
+            delegated_cooling_s: default_delegated_cooling_s(),
         }
     }
 }
@@ -568,6 +584,24 @@ pub enum GuardStatus {
     Unverified,
     /// A harness hook proved it is installed and reaching the daemon for this endpoint.
     Enforced,
+    /// The managed host runs and sandboxes the agent's tools itself and exposes no hook, so
+    /// messages may reach the live session but this daemon cannot confine its tool calls.
+    /// NEVER mints an [`ActGrant`] and can never honor an explicit read-only clamp.
+    HostDelegated,
+}
+
+impl GuardStatus {
+    /// `true` when a peer message may reach the live session under this guard.
+    #[must_use]
+    pub const fn admits_live(self) -> bool {
+        matches!(self, Self::Enforced | Self::HostDelegated)
+    }
+
+    /// `true` only when this daemon verifiably confines the live turn's tool calls.
+    #[must_use]
+    pub const fn confines_tools(self) -> bool {
+        matches!(self, Self::Enforced)
+    }
 }
 
 /// Unforgeable authorization for `Route::AutoLiveAct`. The private unit field makes it
@@ -587,7 +621,7 @@ pub fn authorize_action(
     sender_is_own: bool,
     repo_policy: Option<&RepoPolicy>,
 ) -> Option<ActGrant> {
-    if guard != GuardStatus::Enforced {
+    if !guard.confines_tools() {
         return None;
     }
     let mut policy = effective_policy;
@@ -800,6 +834,9 @@ pub struct InboundContext<'a> {
     pub repo_policy: Option<&'a RepoPolicy>,
     /// Verified proof-of-hook heartbeat + active confine marker for the target endpoint.
     pub live_confinement_active: bool,
+    /// The target endpoint is [`GuardStatus::HostDelegated`]: live delivery is allowed only
+    /// while no explicit action clamp applies, because nothing here could enforce the clamp.
+    pub host_delegated: bool,
     /// Unforgeable action authorization from [`authorize_action`] (required for `AutoLiveAct`).
     pub act_grant: Option<ActGrant>,
 }
@@ -935,6 +972,16 @@ impl Limits {
         }
         if self.catchup_coalesce_ms > 10_000 {
             return Err(LimitsError("catchup_coalesce_ms must be <= 10_000"));
+        }
+        if self.delegated_turn_grace_s < self.wake_grace_s || self.delegated_turn_grace_s > 3_600 {
+            return Err(LimitsError(
+                "delegated_turn_grace_s must be between wake_grace_s and 3_600",
+            ));
+        }
+        if self.delegated_cooling_s == 0 || self.delegated_cooling_s > self.wake_grace_s {
+            return Err(LimitsError(
+                "delegated_cooling_s must be between 1 and wake_grace_s",
+            ));
         }
         Ok(())
     }
@@ -1692,9 +1739,15 @@ fn evaluate_request(
     }) || ctx
         .grant
         .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
-    let live_harness_unclamped = mode == AnsweringMode::LiveReadOnly
-        && ctx.live_confinement_active
-        && !explicitly_action_clamped;
+    let live_admitted =
+        ctx.live_confinement_active || (ctx.host_delegated && !explicitly_action_clamped);
+    let live_harness_unclamped =
+        mode == AnsweringMode::LiveReadOnly && live_admitted && !explicitly_action_clamped;
+    let auto_live_note = if ctx.live_confinement_active {
+        "g13:auto_live_read_only"
+    } else {
+        "g13:auto_live_host_delegated"
+    };
 
     // An action request rides an automatic route when it carries an `ActGrant` (1:1) OR when
     // targeting a normal live harness session under harness-permissions delegation (Fitz 1a,
@@ -1831,10 +1884,10 @@ fn evaluate_request(
         }
         // Unclamped live harness session (`live_action_relay`): relay directly under
         // `AutoLiveReadOnly` (which executes under `WorkspaceActions` + immutable fences + host
-        // harness permissions).
+        // harness permissions, or under the managed host's own sandbox when delegated).
         return deliver(
             ev,
-            "g13:auto_live_read_only",
+            auto_live_note,
             header,
             clean_body,
             resolved_target,
@@ -1862,13 +1915,25 @@ fn evaluate_request(
             AutoRoute::AutoAnswer(mode),
             content,
         ),
-        AnsweringMode::LiveReadOnly if ctx.live_confinement_active => deliver(
+        AnsweringMode::LiveReadOnly if live_admitted => deliver(
             ev,
-            "g13:auto_live_read_only",
+            auto_live_note,
             header,
             clean_body,
             resolved_target,
             AutoRoute::AutoLiveReadOnly,
+            content,
+        ),
+        // Host-delegated but explicitly clamped: no hook exists to enforce read-only, so the
+        // clamp wins and the message fails closed instead of running unconfined.
+        AnsweringMode::LiveReadOnly if ctx.host_delegated => hold(
+            ev,
+            Stage::Route,
+            "g13:host_delegated_cannot_clamp_read_only",
+            header,
+            clean_body,
+            resolved_target,
+            HoldReason::LiveConfinementUnavailable,
             content,
         ),
         AnsweringMode::LiveReadOnly => hold(

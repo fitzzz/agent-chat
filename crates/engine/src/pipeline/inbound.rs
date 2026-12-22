@@ -1275,7 +1275,7 @@ impl Engine {
             };
             (st.paused, open_ticket, window, turns, repeats)
         };
-        let (live_confinement_active, act_grant) = self
+        let (live_confinement_active, host_delegated, act_grant) = self
             .live_context(
                 grant.as_ref(),
                 body,
@@ -1298,13 +1298,15 @@ impl Engine {
             identical_repeat_count: if force_hold { 0 } else { repeats },
             repo_policy: repo_policy.as_ref(),
             live_confinement_active,
+            host_delegated,
             act_grant,
         };
         evaluate_inbound(opened, body, &ctx)
     }
 
-    /// Proof-of-hook confinement for the target session's endpoint and, for action requests,
-    /// the unforgeable `ActGrant` from the effective action policy.
+    /// Proof-of-hook confinement for the target session's endpoint, whether its managed host
+    /// confines tools instead, and, for action requests, the unforgeable `ActGrant` from the
+    /// effective action policy.
     async fn live_context(
         &self,
         grant: Option<&GrantSnapshot>,
@@ -1312,31 +1314,36 @@ impl Engine {
         from: &DeviceAddr,
         evidence: &OriginEvidence,
         repo_policy: Option<&RepoPolicy>,
-    ) -> (bool, Option<agentchat_policy::ActGrant>) {
+    ) -> (bool, bool, Option<agentchat_policy::ActGrant>) {
         let BodyKind::Request(req) = &body.kind else {
-            return (false, None);
+            return (false, false, None);
         };
         let Some(g) = grant else {
-            return (false, None);
+            return (false, false, None);
         };
         let Ok(Some(session)) = self.inner.store.get_shared_session(&g.session).await else {
-            return (false, None);
+            return (false, false, None);
         };
         let guard = self.guard_status(&session.endpoint);
-        let active = guard == GuardStatus::Enforced;
+        let active = guard.confines_tools();
+        let delegated = guard == GuardStatus::HostDelegated;
         // Fail-closed: NEVER mint an ActGrant for any group-chat request or active room grant
         // (even when `req.room.is_none()`, `T-13`, ICR GROUP-CHAT-001).
         if req.room.is_some()
             || self.is_grant_in_active_room(&g.id)
             || req.intent != Intent::RequestAction
         {
-            return (active, None);
+            return (active, delegated, None);
         }
         let policy = g
             .action_policy
             .unwrap_or_else(|| self.effective_action_policy(&session));
         let own = self.classify_origin(from, Some(evidence)).await.is_own();
-        (active, authorize_action(guard, policy, own, repo_policy))
+        (
+            active,
+            delegated,
+            authorize_action(guard, policy, own, repo_policy),
+        )
     }
 
     /// After a restart the in-memory ticket table is empty; a reply/status for a still-open
@@ -1724,7 +1731,7 @@ impl Engine {
                     && !self.state().paused
                     && let Ok(session_rec) = self.session_record(&grant_snap.session).await
                     && !session_rec.stopped
-                    && self.guard_status(&session_rec.endpoint) != GuardStatus::Enforced
+                    && !self.guard_status(&session_rec.endpoint).admits_live()
                 {
                     let repo = self.repo_policy_fail_closed(&session_rec);
                     let mut eff_mode = grant_snap.mode.min(session_rec.mode);

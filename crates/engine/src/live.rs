@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use agentchat_connector_api::ProcessRef;
 use agentchat_ipc_contract::{ClientKind, WakePath};
-use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
+use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector, RuntimeProfile};
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict,
     HarnessKind, ReadScope, evaluate_tool_with_scope, extract_hook_tool, is_read_tool, tool_paths,
@@ -55,7 +55,7 @@ use tokio::sync::oneshot;
 
 use crate::engine::{
     Caller, ChangeOrigin, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    MAX_TRACKED_THREADS, PendingTerminalClose, Ticket, sanitize_label,
+    MAX_TRACKED_THREADS, PendingTerminalClose, State, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
 use crate::origin::{OriginEvidence, PeerRouteKey};
@@ -85,6 +85,8 @@ const MAX_UNACKED_REQUEUES: u8 = 3;
 /// Bounded busy-operation shadow window (15 minutes) extended when an allowed delegated workspace
 /// tool runs via `PreToolUse -> Allow` (`AC134-09`, `F1`).
 const BUSY_TOOL_GRACE_S: u64 = 900;
+/// Minimum deadline movement worth persisting when tool activity renews a host-delegated turn.
+const DELEGATED_RENEW_STEP_S: u64 = 30;
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
 pub const ACTION_WAIT_REASON: &str = "Waiting for owner approval in Agent Chat; do not retry until resumed. Do not call `reply` yet; the ticket stays open until resumed.";
 /// Hook reason when the owner declined an action.
@@ -145,6 +147,10 @@ pub struct ConfinedTurn {
     /// `PreInvocation` clears this flag instead of releasing confinement (`T-02`).
     #[serde(default)]
     pub started_in_cooling: bool,
+    /// The managed host confines this turn's tools and sends no hooks, so only Agent Chat tool
+    /// calls renew the deadline and the turn ends on a timer instead of a `Stop` hook.
+    #[serde(default)]
+    pub host_delegated: bool,
     /// Exact set of inbound tickets released into this confined turn so `release_confined_turn`
     /// never prematurely completes unread later arrivals (`T-03`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -450,6 +456,9 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
                 | "systemd"
                 | "init"
                 | "launchd"
+                | "tini"
+                | "docker-init"
+                | "dumb-init"
         )
     })
 }
@@ -600,14 +609,26 @@ pub(crate) fn parse_mcp_endpoint_process_ref(endpoint: &EndpointId) -> Option<Pr
     })
 }
 
-/// `true` when `endpoint` is owned by a persistent host multiplexer (`paseo`, `herdr`, `t3code`)
-/// whose session ID survives child harness (`agy`/`claude`/`codex`) recycles and brief host
+/// `true` when `endpoint` is owned by a persistent host (`paseo`, `herdr`, `t3code`, or a managed
+/// container's registered bots) whose session ID survives child harness (`agy`/`claude`/`codex`) recycles and brief host
 /// daemon restarts (`server restart`).
 #[must_use]
 pub(crate) fn is_host_managed_endpoint(endpoint: &EndpointId) -> bool {
     endpoint.0.starts_with("ep_paseo_")
         || endpoint.0.starts_with("ep_herdr_")
         || endpoint.0.starts_with("ep_t3code_")
+        || is_managed_bot_endpoint(endpoint)
+}
+
+/// `true` for the endpoints of bots registered in a managed container.
+fn is_managed_bot_endpoint(endpoint: &EndpointId) -> bool {
+    endpoint.0.starts_with("ep_grokbot_")
+}
+
+/// `true` when nothing on this endpoint could enforce the explicit read-only clamp `capability`,
+/// so the message must be held instead of released.
+pub(crate) fn delegated_cannot_clamp(guard: GuardStatus, capability: ConfineCapability) -> bool {
+    guard == GuardStatus::HostDelegated && capability == ConfineCapability::ReadOnly
 }
 
 /// Persists an explicit live harness process anchor `(pid, started_at_ms)` for `endpoint`
@@ -651,6 +672,7 @@ impl Engine {
                     process: existing_live,
                 },
             );
+            st.hooked_endpoints.insert(endpoint.clone());
         }
         // `F-16`: When an endpoint transitions to `Enforced` with pending `awaiting_hook_proof`
         // catch-up digests, wake listeners and ring the next live item!
@@ -742,6 +764,7 @@ impl Engine {
                     process: resolved,
                 },
             );
+            st.hooked_endpoints.insert(endpoint.clone());
             (resolved.is_some() && changed, resolved)
         };
         if should_persist {
@@ -781,9 +804,25 @@ impl Engine {
         }
     }
 
+    /// `HostDelegated` iff every fence holds: this is a managed container, `endpoint` belongs to
+    /// one of its registered bots, its connector vouches for host confinement, and no harness hook
+    /// was ever proven for it (a lost hook proof fails closed instead of downgrading).
+    fn hookless_guard_status(&self, endpoint: &EndpointId) -> GuardStatus {
+        let delegated = self.inner.platform.caps.runtime_profile == RuntimeProfile::Grokbot
+            && is_managed_bot_endpoint(endpoint)
+            && !self.state().hooked_endpoints.contains(endpoint)
+            && self.inner.endpoints.is_host_confined(endpoint);
+        if delegated {
+            GuardStatus::HostDelegated
+        } else {
+            GuardStatus::Unverified
+        }
+    }
+
     /// `Enforced` iff a verified harness hook reached the daemon for `endpoint` (either in this
     /// run or persisted from a prior run with the exact same live `(pid, started_at_ms)` process)
-    /// AND the daemon can write fail-closed confine markers.
+    /// AND the daemon can write fail-closed confine markers. Without any hook proof, falls back to
+    /// `hookless_guard_status`.
     #[must_use]
     pub fn guard_status(&self, endpoint: &EndpointId) -> GuardStatus {
         if self.inner.cfg.write_private_file.is_none() {
@@ -791,16 +830,18 @@ impl Engine {
         }
         let stale = {
             let mut st = self.state();
-            match st.hooks.get(endpoint) {
-                None => return GuardStatus::Unverified,
-                Some(proof) => match proof.process {
-                    Some(proc_ref) if !self.process_is_live(proc_ref) => {
-                        st.hooks.remove(endpoint);
-                        true
-                    }
-                    _ => false,
-                },
+            match st.hooks.get(endpoint).map(|proof| proof.process) {
+                None => None,
+                Some(Some(proc_ref)) if !self.process_is_live(proc_ref) => {
+                    st.hooks.remove(endpoint);
+                    st.hooked_endpoints.insert(endpoint.clone());
+                    Some(true)
+                }
+                Some(_) => Some(false),
             }
+        };
+        let Some(stale) = stale else {
+            return self.hookless_guard_status(endpoint);
         };
         if stale {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -885,11 +926,13 @@ impl Engine {
             let mut st = self.state();
             for (ep, proof) in &kept {
                 st.hooks.insert(ep.clone(), proof.clone());
+                st.hooked_endpoints.insert(ep.clone());
                 if let Some(proc_ref) = proof.process {
                     st.session_anchors.entry(ep.clone()).or_insert(proc_ref);
                 }
             }
             for (ep, proc_ref) in dead_anchors {
+                st.hooked_endpoints.insert(ep.clone());
                 st.session_anchors.entry(ep).or_insert(proc_ref);
             }
         }
@@ -1557,6 +1600,9 @@ impl Engine {
                 "changing read scope needs a local human".to_string(),
             ));
         }
+        if !restrict_reads_to_workspace && self.state().restrict_reads_to_workspace {
+            self.refuse_widening_during_delegated_turn()?;
+        }
         self.inner
             .store
             .put_local_setting(
@@ -1627,6 +1673,7 @@ impl Engine {
         let current = self.state().allow_own_computer_actions;
         let widening = allow_own_computer_actions && !current;
         if widening {
+            self.refuse_widening_during_delegated_turn()?;
             if origin == ChangeOrigin::Web {
                 return Err(EngineError::Forbidden(
                     "web widening must go through a setting request".to_string(),
@@ -1776,6 +1823,7 @@ impl Engine {
         let after = policy.unwrap_or_else(|| self.account_action_policy());
         let widening = self.is_session_action_policy_widening(&session, policy);
         if widening {
+            self.refuse_widening_during_delegated_turn()?;
             if origin == ChangeOrigin::Web {
                 return Err(EngineError::Forbidden(
                     "web widening must go through a setting request".to_string(),
@@ -2078,6 +2126,101 @@ impl Engine {
         let _ = std::fs::remove_file(self.marker_path(endpoint));
     }
 
+    fn delegated_grace_s(&self) -> u64 {
+        u64::from(self.limits().delegated_turn_grace_s)
+    }
+
+    fn delegated_cooling_s(&self) -> u64 {
+        u64::from(self.limits().delegated_cooling_s)
+    }
+
+    /// Renews a host-delegated `Answering` turn on Agent Chat tool activity, the only liveness
+    /// signal such a host gives.
+    pub(crate) async fn refresh_delegated_turn_deadline(&self, endpoint: &EndpointId) {
+        let deadline = self.now().saturating_add_secs(self.delegated_grace_s());
+        let renewed = {
+            let mut st = self.state();
+            match st.turns.get_mut(endpoint) {
+                // Rewriting the marker for every call in a burst would only add disk churn.
+                Some(t)
+                    if t.host_delegated
+                        && t.phase == ConfinePhase::Answering
+                        && deadline
+                            > t.shadow_deadline
+                                .saturating_add_secs(DELEGATED_RENEW_STEP_S) =>
+                {
+                    t.shadow_deadline = deadline;
+                    t.marker_expires_at = deadline;
+                    Some(t.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(turn) = renewed {
+            let _ = self.write_marker(&turn).await;
+            self.persist_confined_turns().await;
+        }
+    }
+
+    /// `true` once a host-delegated turn's `Cooling` window is over. A turn that never had a
+    /// question to answer (`started_in_cooling`) also ends early when another peer is waiting,
+    /// but never sooner than the same anti-chain window after it began.
+    fn delegated_cooling_is_over(&self, st: &State, turn: &ConfinedTurn, now: Timestamp) -> bool {
+        if !turn.host_delegated || turn.phase != ConfinePhase::Cooling {
+            return false;
+        }
+        turn.marker_expires_at <= now
+            || (turn.started_in_cooling
+                && turn
+                    .started_at
+                    .saturating_add_secs(self.delegated_cooling_s())
+                    <= now
+                && st.inbox.iter().any(|e| {
+                    e.endpoint.as_ref() == Some(&turn.endpoint)
+                        && e.live_capability.is_some()
+                        && e.lease.is_none()
+                        && !e.human_only
+                        && !e.reply_optional
+                }))
+    }
+
+    /// Ends a host-delegated turn whose `Cooling` window is over, so the next peer's message is
+    /// visible to the very `inbox` or `wait` call that asks for it.
+    pub(crate) async fn maybe_release_expired_delegated_cooling(&self, endpoint: &EndpointId) {
+        let now = self.now();
+        let over = {
+            let st = self.state();
+            let awaiting_action = st.action_holds.values().any(|h| &h.endpoint == endpoint);
+            !awaiting_action
+                && st
+                    .turns
+                    .get(endpoint)
+                    .is_some_and(|t| self.delegated_cooling_is_over(&st, t, now))
+        };
+        if over {
+            Box::pin(self.release_confined_turn(endpoint, ReleaseReason::TurnEnded)).await;
+        }
+    }
+
+    /// Settles a host-delegated endpoint before its agent collects messages: ends an elapsed
+    /// `Cooling` window, renews an active turn, and re-evaluates requests that were parked while
+    /// the endpoint was not yet recognized as host-confined.
+    pub(crate) async fn settle_delegated_endpoint(&self, endpoint: &EndpointId) {
+        if self.guard_status(endpoint) != GuardStatus::HostDelegated {
+            return;
+        }
+        self.maybe_release_expired_delegated_cooling(endpoint).await;
+        self.refresh_delegated_turn_deadline(endpoint).await;
+        let parked = self
+            .state()
+            .pending_hook_proof
+            .values()
+            .any(|e| &e.endpoint == endpoint);
+        if parked {
+            Box::pin(self.replay_pending_hook_proof_for_endpoint(endpoint)).await;
+        }
+    }
+
     fn marker_ttl_s(&self) -> u64 {
         u64::from(self.limits().wake_grace_s).saturating_mul(2)
     }
@@ -2187,7 +2330,7 @@ impl Engine {
                     && turn.shadow_deadline <= now
                     && !has_parked_action;
                 let marker_expired = turn.marker_expires_at <= now && !has_parked_action;
-                let process_alive = self.guard_status(&ep) == GuardStatus::Enforced;
+                let process_alive = self.guard_status(&ep).admits_live();
                 if shadow_expired || marker_expired || !process_alive {
                     self.remove_marker(&ep);
                     expired_turns.push((ep, turn, process_alive));
@@ -2512,6 +2655,13 @@ impl Engine {
                 if downgraded_cap {
                     existing.capability = ConfineCapability::ReadOnly;
                 }
+                if existing.host_delegated {
+                    // Freshly released peer content restarts the anti-chain window.
+                    existing.marker_expires_at = existing
+                        .marker_expires_at
+                        .max(self.now().saturating_add_secs(self.delegated_cooling_s()));
+                }
+                let rewrite_marker = downgraded_cap || existing.host_delegated;
                 let updated_turn = existing.clone();
                 st.live_turn_reservations.remove(endpoint);
                 Some((
@@ -2523,6 +2673,7 @@ impl Engine {
                     },
                     updated_turn,
                     downgraded_cap,
+                    rewrite_marker,
                 ))
             } else {
                 None
@@ -2530,8 +2681,8 @@ impl Engine {
         } else {
             None
         };
-        if let Some((rollback, updated_turn, downgraded_cap)) = appended_plan {
-            if downgraded_cap && let Err(err) = self.write_marker(&updated_turn).await {
+        if let Some((rollback, updated_turn, downgraded_cap, rewrite_marker)) = appended_plan {
+            if rewrite_marker && let Err(err) = self.write_marker(&updated_turn).await {
                 if let Some(prior) = rollback.prior_turn {
                     self.state().turns.insert(endpoint.clone(), prior);
                 }
@@ -2591,7 +2742,19 @@ impl Engine {
             .hooks
             .get(endpoint)
             .map_or(HarnessKind::Claude, |h| h.harness);
+        let host_delegated = self.guard_status(endpoint) == GuardStatus::HostDelegated;
+        if host_delegated && batch_read_only {
+            // Defense in depth: callers already hold clamped requests on such endpoints.
+            return Err(EngineError::Unavailable(
+                "this session cannot enforce a read-only turn".to_string(),
+            ));
+        }
         let now = self.now();
+        let (shadow_s, marker_s) = if host_delegated && !started_in_cooling {
+            (self.delegated_grace_s(), self.delegated_grace_s())
+        } else {
+            (u64::from(self.limits().wake_grace_s), self.marker_ttl_s())
+        };
         let released_tickets: BTreeSet<TaskId> =
             resolved.iter().map(|(t, _)| t.task.clone()).collect();
         let added_tickets: Vec<TaskId> = released_tickets.iter().cloned().collect();
@@ -2607,8 +2770,8 @@ impl Engine {
             phase,
             capability: primary_cap,
             started_at: now,
-            shadow_deadline: now.saturating_add_secs(u64::from(self.limits().wake_grace_s)),
-            marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
+            shadow_deadline: now.saturating_add_secs(shadow_s),
+            marker_expires_at: now.saturating_add_secs(marker_s),
             allow_once_digests: Vec::new(),
             stop_nudged: false,
             origin_evidence: if is_room {
@@ -2620,6 +2783,7 @@ impl Engine {
             room_session: primary_ticket.room.room_session.clone(),
             room_host: primary_ticket.room.room_host.clone(),
             started_in_cooling,
+            host_delegated,
             released_tickets,
             user_input_hash,
         };
@@ -2707,7 +2871,8 @@ impl Engine {
             .filter(|s| !s.is_empty())
     }
 
-    /// Moves the turn to `Cooling` after a successful `reply` to its ticket.
+    /// Moves the turn to `Cooling` after a successful `reply` to its ticket. A host-delegated turn
+    /// has no `Stop` hook to end it, so its `Cooling` is a short fixed window.
     pub(crate) async fn cool_confined_turn(&self, endpoint: &EndpointId, ticket: &TaskId) {
         let (session_id, is_room) = {
             let st = self.state();
@@ -2723,6 +2888,7 @@ impl Engine {
             None => None,
         };
         let base_cap = self.turn_base_capability(session_rec.as_ref(), is_room);
+        let delegated_cooling_until = self.now().saturating_add_secs(self.delegated_cooling_s());
         let (updated, removed_live) = {
             let mut st = self.state();
             let removed_live = st.live_deliveries.remove(ticket).is_some();
@@ -2731,6 +2897,9 @@ impl Engine {
                     turn.phase = ConfinePhase::Cooling;
                     turn.capability = base_cap;
                     turn.started_in_cooling = false;
+                    if turn.host_delegated {
+                        turn.marker_expires_at = delegated_cooling_until;
+                    }
                     turn.allow_once_digests.clear();
                     Some(turn.clone())
                 }
@@ -3237,7 +3406,7 @@ impl Engine {
 
     /// Rings the oldest queued live request for `endpoint` once it is free (FIFO queue),
     /// preserving queued group speaker label and room title metadata (`T-18`). Iterates past
-    /// any `awaiting_hook_proof` entry (when not `Enforced`) or entry lacking a `live_deliveries`
+    /// any `awaiting_hook_proof` entry (when the guard does not admit live delivery) or entry lacking a `live_deliveries`
     /// record so no single entry can head-of-line block subsequent live asks (`F-06`, `F-16`).
     pub(crate) async fn ring_next_live(&self, endpoint: &EndpointId) {
         {
@@ -3246,7 +3415,7 @@ impl Engine {
                 return;
             }
         }
-        let guard_enforced = self.guard_status(endpoint) == GuardStatus::Enforced;
+        let guard_admits_live = self.guard_status(endpoint).admits_live();
         let next = {
             let st = self.state();
             st.inbox.iter().find_map(|e| {
@@ -3255,7 +3424,7 @@ impl Engine {
                     || e.lease.is_some()
                     || e.quiet_ride_along
                     || e.human_only
-                    || (e.awaiting_hook_proof && !guard_enforced)
+                    || (e.awaiting_hook_proof && !guard_admits_live)
                 {
                     return None;
                 }
@@ -3344,6 +3513,12 @@ impl Engine {
             let mut expired = Vec::new();
             let mut refreshed = Vec::new();
             let marker_ttl = self.marker_ttl_s();
+            let delegated_over: BTreeSet<EndpointId> = st
+                .turns
+                .iter()
+                .filter(|(_, t)| self.delegated_cooling_is_over(&st, t, now))
+                .map(|(ep, _)| ep.clone())
+                .collect();
             for t in st.turns.values_mut() {
                 let awaiting_action = pending_actions
                     .iter()
@@ -3357,7 +3532,9 @@ impl Engine {
                     } else {
                         expired.push((t.endpoint.clone(), t.ticket.clone()));
                     }
-                } else if t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now {
+                } else if t.phase == ConfinePhase::Cooling
+                    && (t.marker_expires_at <= now || delegated_over.contains(&t.endpoint))
+                {
                     if awaiting_action {
                         t.marker_expires_at = now.saturating_add_secs(marker_ttl);
                         refreshed.push(t.clone());
@@ -3396,7 +3573,8 @@ impl Engine {
                             && t.shadow_deadline <= now
                             && !awaiting_action)
                             || (t.phase == ConfinePhase::Cooling
-                                && t.marker_expires_at <= now
+                                && (t.marker_expires_at <= now
+                                    || self.delegated_cooling_is_over(&st, t, now))
                                 && !awaiting_action))
                 })
             };
@@ -4196,6 +4374,9 @@ impl Engine {
         caller: &Caller,
         params: &agentchat_ipc_contract::ReadSharedParams,
     ) -> Result<agentchat_ipc_contract::ReadSharedResult, EngineError> {
+        if let Some(ep) = &caller.endpoint {
+            self.refresh_delegated_turn_deadline(ep).await;
+        }
         let reader = self.own_repo_reader(caller).await?;
         let file = reader
             .read(&params.path, params.start_line, params.end_line)
@@ -4214,6 +4395,9 @@ impl Engine {
         caller: &Caller,
         params: &agentchat_ipc_contract::SearchSharedParams,
     ) -> Result<agentchat_ipc_contract::SearchSharedResult, EngineError> {
+        if let Some(ep) = &caller.endpoint {
+            self.refresh_delegated_turn_deadline(ep).await;
+        }
         let reader = self.own_repo_reader(caller).await?;
         let max = usize::from(params.max_matches.unwrap_or(20)).clamp(1, 200);
         let matches = reader
@@ -5064,6 +5248,7 @@ mod tests {
                     identical_repeat_count: 0,
                     repo_policy: None,
                     live_confinement_active: true,
+                    host_delegated: false,
                     act_grant: None,
                 },
             );

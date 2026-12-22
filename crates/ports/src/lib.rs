@@ -298,6 +298,12 @@ pub trait Endpoints: Send + Sync {
         let _ = endpoint;
         WakePath::NextTurn
     }
+
+    /// `true` only for a session whose managed host verifiably runs and sandboxes the agent's
+    /// tools itself. Fail-closed default: no endpoint is host-confined.
+    fn is_host_confined(&self, _endpoint: &EndpointId) -> bool {
+        false
+    }
 }
 
 // --- Directory (Server Control Plane REST Client) ---
