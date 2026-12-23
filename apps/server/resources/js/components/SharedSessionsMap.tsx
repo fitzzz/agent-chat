@@ -735,7 +735,7 @@ export function SharedSessionsMap({
                             : onlineLabel(peer.online);
                           return (
                             <div
-                              key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${subIndex}`}
+                              key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_id ?? ''}:${peer.session_title ?? ''}:${subIndex}`}
                               className="group-peer-subrow"
                             >
                               <div
@@ -1015,7 +1015,7 @@ export function SharedSessionsMap({
                         </div>
                         {room.peers.map((peer, peerIndex) => (
                           <div
-                            key={`${room.roomSessionId}:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                            key={`${room.roomSessionId}:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_id ?? ''}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
                             className="peer-conn-row"
                           >
                             <span className="peer-conn-name">
@@ -1073,7 +1073,7 @@ export function SharedSessionsMap({
                     <div className="peer-conn-list">
                       {selectedPartition.directPeers.map((peer, peerIndex) => (
                         <div
-                          key={`direct:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                          key={`direct:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_id ?? ''}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
                           className="peer-conn-row"
                         >
                           <span className="peer-conn-name">
@@ -1115,7 +1115,7 @@ export function SharedSessionsMap({
                   <div className="peer-conn-list">
                     {selectedMeta.peers.map((peer, peerIndex) => (
                       <div
-                        key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                        key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_id ?? ''}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
                         className="peer-conn-row"
                       >
                         <span className="peer-conn-name">

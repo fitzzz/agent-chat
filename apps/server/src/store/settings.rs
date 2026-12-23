@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 
-use agentchat_protocol::DeviceId;
+use agentchat_protocol::{AnsweringMode, DeviceId};
 use agentchat_server_contract::{SettingRequestDto, SettingRequestKind, SettingRequestStatus};
 use laravel::db;
 
+use crate::domain::settings::parse_mode;
 use crate::domain::{new_setting_request_id, now_ms, to_ts};
 
 #[derive(Clone, Debug, db::FromRow)]
@@ -336,4 +337,43 @@ pub async fn expire_pending_for_device(device_id: i64) -> laravel::Result<()> {
     .update()
     .await?;
     Ok(())
+}
+
+/// Resolves (marks `expired` with `decided_at`) any pending `widen_answering_mode` requests for
+/// `shared_session_id` whose target answering mode is already satisfied by `synced_mode`
+/// (`requested_to <= synced_mode`). Returns the number of requests resolved.
+pub async fn resolve_satisfied_mode_requests(
+    shared_session_id: i64,
+    synced_mode: AnsweringMode,
+) -> laravel::Result<u64> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let kind = enum_str(SettingRequestKind::WidenAnsweringMode);
+    let rows = db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests \
+         WHERE shared_session_id = {shared_session_id} AND kind = {kind} AND status = {pending}"
+    )
+    .select_as::<SettingRequestRow>()
+    .await?;
+    let mut satisfied_ids = Vec::new();
+    for row in rows {
+        let target = serde_json::from_str::<serde_json::Value>(&row.payload_json)
+            .ok()
+            .and_then(|v| v.get("to").and_then(|t| t.as_str()).and_then(parse_mode));
+        if target.is_some_and(|requested| requested <= synced_mode) {
+            satisfied_ids.push(row.id);
+        }
+    }
+    if satisfied_ids.is_empty() {
+        return Ok(0);
+    }
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    let changed = db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE id IN ({...satisfied_ids}) AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(changed)
 }

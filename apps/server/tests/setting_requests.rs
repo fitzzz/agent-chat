@@ -344,3 +344,107 @@ async fn owning_device_can_sync_local_mode_widening_and_expire_pending_requests(
         .await
         .assert_json_count(0);
 }
+
+#[laravel::test]
+async fn upsert_session_auto_resolves_satisfied_widen_answering_mode_requests(app: Application) {
+    use std::sync::Arc;
+
+    use app::relay::hub::{Hub, Signal};
+
+    let alice_user = user("alice_upsert_resolve").await;
+    let alice = enroll(&app, &alice_user, "laptop", 41).await;
+    let share = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+            ..ShareOptions::default()
+        },
+        42,
+    )
+    .await;
+
+    // Web user requests widening from AskMeFirst -> LiveReadOnly.
+    app.post(format!("/sessions/{}/mode", share.session))
+        .acting_as(&alice_user)
+        .form([("mode", "live_read_only")])
+        .await
+        .assert_redirect();
+    let pending = app
+        .get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await;
+    pending.assert_ok().assert_json_count(1);
+    let req_id = pending.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // Syncing a LOWER mode (SharedContextOnly < LiveReadOnly) via POST /api/v1/shares
+    // (shares::upsert_session) must NOT clear the unsatisfied LiveReadOnly request.
+    create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            session: Some(share.session.clone()),
+            mode: agentchat_protocol::AnsweringMode::SharedContextOnly,
+            ..ShareOptions::default()
+        },
+        43,
+    )
+    .await;
+    app.get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let mut rx = hub.subscribe();
+
+    // Syncing LiveReadOnly via POST /api/v1/shares (shares::upsert_session) satisfies the pending
+    // request, automatically clearing it and notifying the device.
+    create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            session: Some(share.session.clone()),
+            mode: agentchat_protocol::AnsweringMode::LiveReadOnly,
+            ..ShareOptions::default()
+        },
+        44,
+    )
+    .await;
+
+    app.get("/api/v1/sessions")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_path("0.answering_mode", "live_read_only")
+        .assert_json_path("0.pending_widening_request", serde_json::Value::Null);
+    app.get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.get("/")
+        .acting_as(&alice_user)
+        .await
+        .assert_inertia()
+        .equals("pending_setting_requests", 0);
+    app.post(format!("/api/v1/setting-requests/{req_id}/ack"))
+        .token(&alice.token)
+        .json(json!({ "accepted": true }))
+        .await
+        .assert_status(409);
+
+    let mut notified_setting_requests = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.device == alice.device_pk
+            && matches!(ev.signal, Signal::Changed { ref what } if what == "setting_requests")
+        {
+            notified_setting_requests = true;
+        }
+    }
+    assert!(
+        notified_setting_requests,
+        "device must receive Changed {{ what: \"setting_requests\" }} when upsert_session auto-resolves a pending mode widening"
+    );
+}

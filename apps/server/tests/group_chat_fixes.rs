@@ -1245,3 +1245,213 @@ async fn shared_device_multi_session_group_redeem_issues_distinct_grants_and_per
         "courts-bot-1 grant on the same container must remain active"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// FIX-A1: Pending/unconnected sibling group member removal & cross-device session spoof guard
+// ---------------------------------------------------------------------------------------------
+
+#[laravel::test]
+async fn pending_unconnected_sibling_group_member_has_session_id_and_removes_without_revoking_connected_sibling(
+    app: Application,
+) {
+    let fitz_user = user("fitz_pending").await;
+    let lum_user = user("lum_pending").await;
+
+    let fitz = enroll(&app, &fitz_user, "fitz-host", 130).await;
+    let lum_box = enroll(&app, &lum_user, "lum-shared-box", 131).await;
+
+    let group_share = create_group_share(&app, &fitz, "Shared Container Group", None, 132).await;
+
+    let redeem_for_session = |dev: &TestDevice, ss: &SharedSessionId| {
+        let app = app.clone();
+        let share_id = group_share.id.clone();
+        let token = dev.token.clone();
+        let redeem_token = B64(group_share.derived.redeem_token.to_vec());
+        let ss = ss.clone();
+        async move {
+            app.post(format!("/api/v1/shares/{share_id}/redeem"))
+                .token(&token)
+                .json(json!({
+                    "redeem_token": redeem_token,
+                    "grantee_shared_session": ss,
+                }))
+                .await
+        }
+    };
+
+    let ss_bot1 = session_id(133);
+    let ss_bot2 = session_id(134);
+    let ss_bot3 = session_id(135);
+
+    let r1 = redeem_for_session(&lum_box, &ss_bot1).await;
+    r1.assert_ok();
+    let g_bot1: GrantId = r1.json()["grant_id"].as_str().unwrap().parse().unwrap();
+
+    let r2 = redeem_for_session(&lum_box, &ss_bot2).await;
+    r2.assert_ok();
+    let g_bot2: GrantId = r2.json()["grant_id"].as_str().unwrap().parse().unwrap();
+
+    let r3 = redeem_for_session(&lum_box, &ss_bot3).await;
+    r3.assert_ok();
+    let g_bot3: GrantId = r3.json()["grant_id"].as_str().unwrap().parse().unwrap();
+
+    // ONLY Bot 1 calls connect_grant; Bot 2 and Bot 3 stay pending/unconnected!
+    connect(&app, &lum_box, &g_bot1, &ss_bot1, "bot-1")
+        .await
+        .assert_no_content();
+
+    // Owner loads /sessions: all 3 bots must appear with distinct `session_id`s (never collapsed).
+    let page = app
+        .get("/sessions")
+        .acting_as(&fitz_user)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let meta = page
+        .prop(&format!("session_meta.{}", group_share.session))
+        .expect("group session meta present");
+    let peers = meta["peers"].as_array().unwrap();
+    assert_eq!(
+        peers.len(),
+        3,
+        "all 3 sibling bots (1 connected + 2 pending) must appear without collapsing: {peers:?}"
+    );
+    let peer_bot1 = peers
+        .iter()
+        .find(|p| p["session_id"] == ss_bot1.as_str())
+        .expect("connected bot-1 present with session_id");
+    assert_eq!(peer_bot1["session_title"], "bot-1");
+    assert_eq!(peer_bot1["removable"], true);
+
+    let peer_bot2 = peers
+        .iter()
+        .find(|p| p["session_id"] == ss_bot2.as_str())
+        .expect("pending bot-2 present with session_id populated from grant");
+    assert!(
+        peer_bot2.get("session_title").is_none_or(Value::is_null),
+        "pending bot-2 has not connected a shared_sessions row yet: {peer_bot2}"
+    );
+    assert_eq!(peer_bot2["device_id"], lum_box.id.as_str());
+    assert_eq!(peer_bot2["removable"], true);
+
+    let peer_bot3 = peers
+        .iter()
+        .find(|p| p["session_id"] == ss_bot3.as_str())
+        .expect("pending bot-3 present with session_id populated from grant");
+    assert_eq!(peer_bot3["removable"], true);
+
+    // Owner removes ONLY pending Bot 2 via `{ device, session }`: Bot 2 is revoked, Bot 1 & Bot 3 stay active!
+    app.post(format!(
+        "/sessions/{}/members/{}/remove",
+        group_share.session, lum_box.participant
+    ))
+    .acting_as(&fitz_user)
+    .json(json!({
+        "device": lum_box.id,
+        "session": ss_bot2,
+    }))
+    .await
+    .assert_redirect();
+
+    assert!(
+        shares::find_grant_by_public_id(g_bot2.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some(),
+        "pending bot-2 grant must be revoked"
+    );
+    assert!(
+        shares::find_grant_by_public_id(g_bot1.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "connected bot-1 grant on the same container must stay active"
+    );
+    assert!(
+        shares::find_grant_by_public_id(g_bot3.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "pending bot-3 grant on the same container must stay active"
+    );
+}
+
+#[laravel::test]
+async fn cross_device_redeem_with_pending_unconnected_session_id_is_rejected_with_403(
+    app: Application,
+) {
+    let fitz_user = user("fitz_spoof").await;
+    let lum_user = user("lum_spoof").await;
+    let carol_user = user("carol_spoof").await;
+
+    let fitz = enroll(&app, &fitz_user, "fitz-host", 140).await;
+    let lum_box = enroll(&app, &lum_user, "lum-box", 141).await;
+    let lum_laptop = enroll(&app, &lum_user, "lum-laptop", 142).await;
+    let carol = enroll(&app, &carol_user, "carol-box", 143).await;
+
+    let share_a = create_group_share(&app, &fitz, "Room A", None, 144).await;
+    let share_b = create_group_share(&app, &fitz, "Room B", None, 145).await;
+
+    let redeem_with = |share: &TestShare, dev: &TestDevice, ss: &SharedSessionId| {
+        let app = app.clone();
+        let share_id = share.id.clone();
+        let token = dev.token.clone();
+        let redeem_token = B64(share.derived.redeem_token.to_vec());
+        let ss = ss.clone();
+        async move {
+            app.post(format!("/api/v1/shares/{share_id}/redeem"))
+                .token(&token)
+                .json(json!({
+                    "redeem_token": redeem_token,
+                    "grantee_shared_session": ss,
+                }))
+                .await
+        }
+    };
+
+    let ss_bot2 = session_id(146);
+
+    // Bot 2 on lum_box redeems share_a with ss_bot2 and does NOT call connect_grant yet.
+    let r_bot2 = redeem_with(&share_a, &lum_box, &ss_bot2).await;
+    r_bot2.assert_ok();
+    let g_bot2: GrantId = r_bot2.json()["grant_id"].as_str().unwrap().parse().unwrap();
+
+    // Another user (Carol) trying to spoof ss_bot2 on the same share OR another share gets 403!
+    redeem_with(&share_a, &carol, &ss_bot2)
+        .await
+        .assert_forbidden();
+    redeem_with(&share_b, &carol, &ss_bot2)
+        .await
+        .assert_forbidden();
+
+    // Another device of the SAME user (lum_laptop) trying to spoof ss_bot2 before connect gets 403!
+    redeem_with(&share_a, &lum_laptop, &ss_bot2)
+        .await
+        .assert_forbidden();
+
+    // Another user holding a normal grant cannot hijack ss_bot2 via connect_grant before lum_box connects!
+    let g_carol = redeem(&app, &carol, &share_a).await;
+    connect(&app, &carol, &g_carol, &ss_bot2, "Hijacked Bot 2")
+        .await
+        .assert_forbidden();
+
+    // Legitimate owner device (lum_box) re-redeeming with ss_bot2 stays idempotent and can connect!
+    let r_bot2_retry = redeem_with(&share_a, &lum_box, &ss_bot2).await;
+    r_bot2_retry.assert_ok();
+    let g_bot2_retry: GrantId = r_bot2_retry.json()["grant_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(g_bot2_retry, g_bot2);
+
+    connect(&app, &lum_box, &g_bot2, &ss_bot2, "Legit Bot 2")
+        .await
+        .assert_no_content();
+}

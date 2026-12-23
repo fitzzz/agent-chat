@@ -60,6 +60,7 @@ pub struct CreateShareBody {
 /// `POST /api/v1/shares`
 pub async fn create(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     ApiJson(CreateShareBody {
         id: client_id,
         request: body,
@@ -138,7 +139,7 @@ pub async fn create(
         {
             return Err(laravel::abort_with(409, "that share id is already in use"));
         }
-        let session = shares::upsert_session(
+        let (session, resolved_setting_requests) = shares::upsert_session_outcome(
             device_pk,
             &shared_session,
             &title,
@@ -148,7 +149,7 @@ pub async fn create(
             group_chat,
         )
         .await?;
-        shares::insert_share(NewShare {
+        let share = shares::insert_share(NewShare {
             public_id: &share_id,
             session_id: session.id,
             owner_device_id: device_pk,
@@ -161,16 +162,20 @@ pub async fn create(
             group_chat,
             expires_at,
         })
-        .await
+        .await?;
+        Ok((share, resolved_setting_requests))
     })
     .await;
-    let share = match tx_result {
-        Ok(share) => share,
+    let (share, resolved_setting_requests) = match tx_result {
+        Ok(result) => result,
         Err(err) if laravel::db::is_unique_violation(&err) => {
             return Err(laravel::abort_with(409, "that share id is already in use"));
         }
         Err(err) => return Err(err),
     };
+    if resolved_setting_requests > 0 {
+        notify_device(&hub, device_pk, "setting_requests").await;
+    }
     Ok(Created(shares::share_record(&share).await?).with_headers(NO_STORE_HEADERS))
 }
 
@@ -257,14 +262,19 @@ pub async fn redeem(
         } else {
             None
         };
-        if let Some(req_ss) = bind_session
-            && let Some(existing_ss) = shares::find_session_by_public_id(req_ss).await?
-            && existing_ss.device_id != device_pk
-        {
-            return Err(laravel::abort_with(
-                403,
-                "that shared session belongs to another device",
-            ));
+        if let Some(req_ss) = bind_session {
+            let owned_by_other_session = shares::find_session_by_public_id(req_ss)
+                .await?
+                .is_some_and(|existing_ss| existing_ss.device_id != device_pk);
+            let claimed_by_other_grant =
+                shares::session_bound_to_other_device_grant(req_ss, grantee_pk, &device_public)
+                    .await?;
+            if owned_by_other_session || claimed_by_other_grant {
+                return Err(laravel::abort_with(
+                    403,
+                    "that shared session belongs to another device",
+                ));
+            }
         }
         if locked_share.max_redemptions > 1 {
             if let Some(req_ss) = bind_session {
@@ -460,6 +470,9 @@ pub async fn connect(
     for retired in outcome.retired_devices {
         notify_device(&hub, retired, "sessions").await;
         notify_device(&hub, retired, "setting_requests").await;
+    }
+    if outcome.resolved_setting_requests > 0 {
+        notify_device(&hub, me.device_pk(), "setting_requests").await;
     }
     Ok(NoContent)
 }

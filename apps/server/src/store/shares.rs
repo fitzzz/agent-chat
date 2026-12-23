@@ -190,7 +190,8 @@ pub async fn sessions_for_device(device_id: i64) -> laravel::Result<Vec<SessionR
 }
 
 /// Creates or refreshes the device-owned shared session a share points at. The owning device is
-/// the local authority for its own session's answering mode.
+/// the local authority for its own session's answering mode; any pending `widen_answering_mode`
+/// setting requests already satisfied by `mode` are resolved atomically.
 ///
 /// # Errors
 ///
@@ -204,8 +205,33 @@ pub async fn upsert_session(
     wakes_by_itself: bool,
     group_chat: bool,
 ) -> laravel::Result<SessionRow> {
+    let (session, _) = upsert_session_outcome(
+        device_id,
+        public_id,
+        title,
+        runs_in,
+        mode,
+        wakes_by_itself,
+        group_chat,
+    )
+    .await?;
+    Ok(session)
+}
+
+/// Like [`upsert_session`], also returning the number of satisfied pending `widen_answering_mode`
+/// setting requests that were auto-resolved so callers can push `Changed { what: "setting_requests" }`
+/// after committing the transaction.
+pub(crate) async fn upsert_session_outcome(
+    device_id: i64,
+    public_id: &SharedSessionId,
+    title: &str,
+    runs_in: &str,
+    mode: AnsweringMode,
+    wakes_by_itself: bool,
+    group_chat: bool,
+) -> laravel::Result<(SessionRow, u64)> {
     let public = public_id.to_string();
-    let mode = mode_str(mode);
+    let mode_s = mode_str(mode);
     let owner = ROLE_OWNER;
     if let Some(existing) = find_session_by_public_id(&public).await? {
         if existing.device_id != device_id {
@@ -215,6 +241,10 @@ pub async fn upsert_session(
             ));
         }
         let id = existing.id;
+        super::settings::lock_session(id).await?;
+        let existing = find_session(id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
         let effective_group = if existing.stopped_at.is_none() {
             existing.group_chat || group_chat
         } else {
@@ -222,27 +252,30 @@ pub async fn upsert_session(
         };
         db::query!(
             "UPDATE shared_sessions SET title = {title}, runs_in = {runs_in}, \
-             answering_mode = {mode}, wakes_by_itself = {wakes_by_itself}, stopped_at = NULL, \
+             answering_mode = {mode_s}, wakes_by_itself = {wakes_by_itself}, stopped_at = NULL, \
              role = {owner}, group_chat = {effective_group} WHERE id = {id}"
         )
         .update()
         .await?;
-        return find_session(id)
+        let resolved = super::settings::resolve_satisfied_mode_requests(id, mode).await?;
+        let updated = find_session(id)
             .await?
-            .ok_or_else(|| laravel::abort_with(500, "shared session vanished"));
+            .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
+        return Ok((updated, resolved));
     }
     let now = now_ms();
     let id = db::query!(
         "INSERT INTO shared_sessions (public_id, device_id, title, runs_in, answering_mode, \
          wakes_by_itself, created_at, role, group_chat) VALUES ({public}, {device_id}, {title}, \
-         {runs_in}, {mode}, {wakes_by_itself}, {now}, {owner}, {group_chat}) RETURNING id"
+         {runs_in}, {mode_s}, {wakes_by_itself}, {now}, {owner}, {group_chat}) RETURNING id"
     )
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::abort_with(500, "shared session insert returned no id"))?;
-    find_session(id)
+    let created = find_session(id)
         .await?
-        .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))
+        .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
+    Ok((created, 0))
 }
 
 pub async fn set_session_mode(id: i64, mode: AnsweringMode) -> laravel::Result<bool> {
@@ -575,6 +608,8 @@ pub struct ConnectOutcome {
     pub session: SessionRow,
     /// Device primary keys whose previously paired grantee-only session was retired.
     pub retired_devices: Vec<i64>,
+    /// Number of pending `widen_answering_mode` requests auto-resolved on the paired session.
+    pub resolved_setting_requests: u64,
 }
 
 /// Pairs a grant with the grantee device's own session `S_B` atomically inside one transaction:
@@ -598,111 +633,123 @@ pub async fn connect_grant(
     let device_public = grantee.device_public_id.to_owned();
     let title = grantee.title.to_owned();
     let runs_in = grantee.runs_in.to_owned();
-    let mode = mode_str(grantee.mode);
+    let mode_val = grantee.mode;
+    let mode = mode_str(mode_val);
     let wakes = grantee.wakes_by_itself;
     let role = ROLE_GRANTEE;
-    let (session_pk, retired_devices) = laravel::db::transaction(async |_tx| {
-        let now = now_ms();
-        // Lock the grant row first so concurrent connects, stops, or revocations serialize.
-        db::query!("UPDATE grants SET muted = muted WHERE id = {grant_pk}")
-            .update()
-            .await?;
-        let grant = find_grant(grant_pk)
-            .await?
-            .filter(|g| g.grantee_user_id == grantee_user_id)
-            .ok_or_else(|| laravel::abort(404))?;
-        if grant.owner_device_id == device_id {
-            return Err(laravel::abort_with(
-                422,
-                "the sharing device cannot connect to its own session",
-            ));
-        }
-        if !grant.is_active(now)
-            || grant.session_stopped_at.is_some()
-            || grant.owner_device_revoked_at.is_some()
-        {
-            return Err(laravel::abort_with(
-                410,
-                "this connection was revoked or has expired",
-            ));
-        }
-        if let Some(bound_device) = grant.grantee_device_id.as_deref()
-            && bound_device != device_public
-        {
-            return Err(laravel::abort_with(
-                403,
-                "this grant is bound to another device",
-            ));
-        }
-        let previous = grant
-            .grantee_shared_session_id
-            .clone()
-            .filter(|prev| prev != &public);
+    let (session_pk, retired_devices, resolved_setting_requests) =
+        laravel::db::transaction(async |_tx| {
+            let now = now_ms();
+            // Lock the grant row first so concurrent connects, stops, or revocations serialize.
+            db::query!("UPDATE grants SET muted = muted WHERE id = {grant_pk}")
+                .update()
+                .await?;
+            let grant = find_grant(grant_pk)
+                .await?
+                .filter(|g| g.grantee_user_id == grantee_user_id)
+                .ok_or_else(|| laravel::abort(404))?;
+            if grant.owner_device_id == device_id {
+                return Err(laravel::abort_with(
+                    422,
+                    "the sharing device cannot connect to its own session",
+                ));
+            }
+            if !grant.is_active(now)
+                || grant.session_stopped_at.is_some()
+                || grant.owner_device_revoked_at.is_some()
+            {
+                return Err(laravel::abort_with(
+                    410,
+                    "this connection was revoked or has expired",
+                ));
+            }
+            if let Some(bound_device) = grant.grantee_device_id.as_deref()
+                && bound_device != device_public
+            {
+                return Err(laravel::abort_with(
+                    403,
+                    "this grant is bound to another device",
+                ));
+            }
+            if session_bound_to_other_device_grant(&public, grantee_user_id, &device_public).await?
+            {
+                return Err(laravel::abort_with(
+                    403,
+                    "that shared session belongs to another device",
+                ));
+            }
+            let previous = grant
+                .grantee_shared_session_id
+                .clone()
+                .filter(|prev| prev != &public);
 
-        // Upsert S_B inside the transaction with strict ownership check on `device_id`.
-        let session_pk = {
-            // Portable insert-or-ignore avoids aborting a PostgreSQL transaction on conflict.
-            db::query!(
-                "INSERT INTO shared_sessions (public_id, device_id, title, runs_in, \
+            // Upsert S_B inside the transaction with strict ownership check on `device_id`.
+            let (session_pk, resolved_setting_requests) = {
+                // Portable insert-or-ignore avoids aborting a PostgreSQL transaction on conflict.
+                db::query!(
+                    "INSERT INTO shared_sessions (public_id, device_id, title, runs_in, \
                  answering_mode, wakes_by_itself, created_at, role) VALUES ({public}, \
                  {device_id}, {title}, {runs_in}, {mode}, {wakes}, {now}, {role}) \
                  ON CONFLICT(public_id) DO NOTHING"
-            )
-            .update()
-            .await?;
-            let existing = find_session_by_public_id(&public)
-                .await?
-                .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
-            if existing.device_id != device_id {
-                return Err(laravel::abort_with(
-                    403,
-                    "that shared session belongs to another device",
-                ));
-            }
-            let id = existing.id;
-            let updated = db::query!(
-                "UPDATE shared_sessions SET title = {title}, runs_in = {runs_in}, \
+                )
+                .update()
+                .await?;
+                let existing = find_session_by_public_id(&public)
+                    .await?
+                    .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
+                if existing.device_id != device_id {
+                    return Err(laravel::abort_with(
+                        403,
+                        "that shared session belongs to another device",
+                    ));
+                }
+                let id = existing.id;
+                let updated = db::query!(
+                    "UPDATE shared_sessions SET title = {title}, runs_in = {runs_in}, \
                  answering_mode = {mode}, wakes_by_itself = {wakes}, stopped_at = NULL \
                  WHERE id = {id} AND device_id = {device_id}"
+                )
+                .update()
+                .await?;
+                if updated != 1 {
+                    return Err(laravel::abort_with(
+                        403,
+                        "that shared session belongs to another device",
+                    ));
+                }
+                let resolved =
+                    super::settings::resolve_satisfied_mode_requests(id, mode_val).await?;
+                (id, resolved)
+            };
+
+            let grant_updated = db::query!(
+                "UPDATE grants SET grantee_shared_session_id = {public}, \
+             grantee_device_id = {device_public} \
+             WHERE id = {grant_pk} AND revoked_at IS NULL AND expires_at > {now}"
             )
             .update()
             .await?;
-            if updated != 1 {
+            if grant_updated != 1 {
                 return Err(laravel::abort_with(
-                    403,
-                    "that shared session belongs to another device",
+                    410,
+                    "this connection was revoked or has expired",
                 ));
             }
-            id
-        };
 
-        let grant_updated = db::query!(
-            "UPDATE grants SET grantee_shared_session_id = {public}, \
-             grantee_device_id = {device_public} \
-             WHERE id = {grant_pk} AND revoked_at IS NULL AND expires_at > {now}"
-        )
-        .update()
+            let retired_devices = match previous {
+                Some(prev) => retire_orphaned_grantee_sessions(&[prev], now).await?,
+                None => Vec::new(),
+            };
+            Ok((session_pk, retired_devices, resolved_setting_requests))
+        })
         .await?;
-        if grant_updated != 1 {
-            return Err(laravel::abort_with(
-                410,
-                "this connection was revoked or has expired",
-            ));
-        }
-
-        let retired_devices = match previous {
-            Some(prev) => retire_orphaned_grantee_sessions(&[prev], now).await?,
-            None => Vec::new(),
-        };
-        Ok((session_pk, retired_devices))
-    })
-    .await?;
     let session = find_session(session_pk)
         .await?
         .ok_or_else(|| laravel::abort_with(500, "shared session vanished"))?;
     Ok(ConnectOutcome {
         session,
         retired_devices,
+        resolved_setting_requests,
     })
 }
 
@@ -1054,6 +1101,28 @@ pub async fn active_grant_for_share_device_session(
     .await
 }
 
+/// Returns `true` if another user or another device already holds an active (unrevoked,
+/// unexpired) grant bound to `session_public_id`, preventing cross-device session ID spoofing
+/// during the window between `redeem` and `connect`.
+pub async fn session_bound_to_other_device_grant(
+    session_public_id: &str,
+    user_id: i64,
+    device_public_id: &str,
+) -> laravel::Result<bool> {
+    let now = now_ms();
+    let count = db::query!(
+        "SELECT COUNT(*) FROM grants \
+         WHERE grantee_shared_session_id = {session_public_id} \
+           AND revoked_at IS NULL AND expires_at > {now} \
+           AND (grantee_user_id <> {user_id} \
+                OR (grantee_device_id IS NOT NULL AND grantee_device_id <> {device_public_id}))"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
+    Ok(count > 0)
+}
+
 /// Backfills `grantee_device_id` and/or `grantee_shared_session_id` on an unpaired grant inside a
 /// transaction so concurrent redemptions from sibling sessions on the same device never claim the
 /// same row.
@@ -1340,7 +1409,8 @@ pub async fn session_peers(
          gd.last_seen_at AS device_last_seen_at, gd.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         gs.public_id AS peer_session_public_id, gs.title AS session_title, \
+         COALESCE(gs.public_id, g.grantee_shared_session_id) AS peer_session_public_id, \
+         gs.title AS session_title, \
          gs.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'member' ELSE NULL END AS role, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN TRUE ELSE FALSE END AS removable, \
@@ -1389,7 +1459,8 @@ pub async fn session_peers(
          pd.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         ps.public_id AS peer_session_public_id, ps.title AS session_title, \
+         COALESCE(ps.public_id, g_peer.grantee_shared_session_id) AS peer_session_public_id, \
+         ps.title AS session_title, \
          ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable, \
          s.public_id AS room_session_public_id, s.title AS room_title \
          FROM grants g_self \
@@ -1449,7 +1520,8 @@ pub async fn inactive_session_peers(
          u.name AS display_name, gd.public_id AS device_public_id, gd.name AS device_name, \
          gd.last_seen_at AS device_last_seen_at, gd.revoked_at AS device_revoked_at, \
          FALSE AS any_online, \
-         gs.public_id AS peer_session_public_id, gs.title AS session_title, \
+         COALESCE(gs.public_id, g.grantee_shared_session_id) AS peer_session_public_id, \
+         gs.title AS session_title, \
          gs.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'member' ELSE NULL END AS role, \
          FALSE AS removable, \
@@ -1492,7 +1564,8 @@ pub async fn inactive_session_peers(
          pd.name AS device_name, pd.last_seen_at AS device_last_seen_at, \
          pd.revoked_at AS device_revoked_at, \
          FALSE AS any_online, \
-         ps.public_id AS peer_session_public_id, ps.title AS session_title, \
+         COALESCE(ps.public_id, g_peer.grantee_shared_session_id) AS peer_session_public_id, \
+         ps.title AS session_title, \
          ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable, \
          s.public_id AS room_session_public_id, s.title AS room_title \
          FROM grants g_self \
