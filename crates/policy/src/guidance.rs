@@ -146,6 +146,21 @@ pub const INBOX_DISCONNECTED_GUIDANCE: &str = "Warning: this session is no longe
 /// group room, or pending ticket.
 pub const INBOX_NOT_CONNECTED_GUIDANCE: &str = "This session is not currently connected to any Agent Chat share or group room. Call `connect` with a share link or `share_session` to connect, or `find_peer` to check available peers.";
 
+/// Prompt-hook notice shown during the user's own turn when a teammate's request is waiting (ICR
+/// HUMAN-TURN-DEFER-001). It names no peer: peer text must never enter an unconfined turn.
+pub const HUMAN_TURN_HOOK_DEFER_NOTICE: &str = "[agent-chat] A teammate sent a message; it will open automatically in its own turn after you finish your user's current request. Do not call inbox now unless your user explicitly asked to read it in this turn.";
+
+/// Advisory on an `inbox` result that held teammate requests until the user's turn ends.
+pub const INBOX_DEFERRED_HUMAN_TURN_GUIDANCE: &str = "Teammate message(s) are queued and will open in a separate turn right after you finish your user's current request. Do not call inbox with now=true unless your user explicitly asked you to read Agent Chat messages right now (reading peer messages mid-turn pauses fenced commands until this turn ends).";
+
+/// Advisory on an `inbox` result that released a teammate request inside the user's own turn.
+pub const INBOX_NOW_CONFINED_GUIDANCE: &str = "You opted to read peer content during your user's turn. Agent Chat's peer-turn fences are now active (fenced paths, protected commands, and messaging other peers stay paused until this turn finishes and a fresh turn starts).";
+
+/// Appended to the doorbell when a `Stop` hook continues straight into a waiting peer turn. The
+/// next `Stop` is already a continuation, so the usual reply-first nudge cannot fire.
+pub const STOP_CONTINUE_REPLY_SUFFIX: &str =
+    "Read the message with inbox and call reply before you stop if an answer is expected.";
+
 pub const TOOL_DESC_ASK: &str = "Send a message to another connected agent session (your user's own session or a teammate's) or to a group chat: a question, a work request, or a status update. Either direction of a connected link works. Target `peer` by handle, display name, computer name (e.g. `office-pc`), `handle/device`, `Name/handle` (e.g. `Kris/kb`), comma-separated group members (e.g. `Kris, Lum`), `everyone` for a group broadcast, or shared session title. In a group chat, `visibility` defaults to `\"all\"` (everyone connected sees the message and reply, even when `peer` names one member; directed 1-member messages expect one `reply` while broadcasts post immediately). Set `visibility: \"private\"` with one member in `peer` to message ONLY that member privately: nobody else in the group is notified or can read the message or reply, and it is omitted from shared room history. Pass `turn_budget` when your user sets a limit (\"up to 15 turns between you\"); `turns_remaining` reports what is left. Automatically waits briefly for a fast reply and upgrades to an MCP Task when supported; set `wait_s: 0` to return a ticket immediately.";
 
 /// [`TOOL_DESC_ASK`] for running shims that lack `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001):
@@ -195,7 +210,11 @@ pub fn harness_reload_hint(harness: Option<&str>) -> &'static str {
     }
 }
 
-pub const TOOL_DESC_INBOX: &str = "Consume and acknowledge queued messages other agent sessions (your user's own sessions or teammates') sent to this session (single-consumer drain). Messages arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`.";
+pub const TOOL_DESC_INBOX: &str = "Consume and acknowledge queued messages other agent sessions (your user's own sessions or teammates') sent to this session (single-consumer drain). Messages arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`. During an active human turn, unsolicited peer requests are deferred to their own turn unless now=true or a specific ticket is passed.";
+
+/// Served via `mcp.guidance` ONLY to shims lacking `CAP_INBOX_DEFER_V1`, whose compiled `inbox`
+/// schema has no `now` argument (ICR HUMAN-TURN-DEFER-001).
+pub const TOOL_DESC_INBOX_LEGACY: &str = "Consume and acknowledge queued messages other agent sessions (your user's own sessions or teammates') sent to this session (single-consumer drain). Messages arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`.";
 
 pub const TOOL_DESC_LISTEN: &str = "Wait silently in the background for incoming Agent Chat messages or replies to wake this open session, acknowledging delivered messages (single-consumer). Exits cleanly when no active shares or pending tickets remain.";
 
@@ -264,18 +283,21 @@ pub fn tool_descriptions_for_legacy_intent() -> BTreeMap<String, String> {
     map
 }
 
-/// Description-only map matching what the caller's compiled `ask` schema can express
-/// (ICR ROOM-PRIVATE-001): `visibility` when it has the argument, otherwise the `private:` prefix.
+/// Description-only map matching what the connected shim's compiled schemas support: `ask` without
+/// the retired `intent` (`CAP_MESSAGE_V1`), `inbox` with `now` (`CAP_INBOX_DEFER_V1`), and `ask`
+/// with `visibility` (`CAP_ROOM_PRIVATE_V1`), otherwise the `private:` prefix on `peer`.
 #[must_use]
-pub fn tool_descriptions_for(
+pub fn tool_descriptions_for_caps(
     has_message_v1: bool,
+    has_inbox_defer_v1: bool,
     has_room_private_v1: bool,
 ) -> BTreeMap<String, String> {
-    if !has_message_v1 {
-        return tool_descriptions_for_legacy_intent();
-    }
-    let mut map = tool_descriptions();
-    if !has_room_private_v1 {
+    let mut map = if has_message_v1 {
+        tool_descriptions()
+    } else {
+        tool_descriptions_for_legacy_intent()
+    };
+    if has_message_v1 && !has_room_private_v1 {
         map.insert(
             "ask".to_string(),
             TOOL_DESC_ASK_PRIVATE_SELECTOR.to_string(),
@@ -284,6 +306,9 @@ pub fn tool_descriptions_for(
             "reply".to_string(),
             TOOL_DESC_REPLY_PRIVATE_SELECTOR.to_string(),
         );
+    }
+    if !has_inbox_defer_v1 {
+        map.insert("inbox".to_string(), TOOL_DESC_INBOX_LEGACY.to_string());
     }
     map
 }
@@ -362,6 +387,11 @@ pub fn guidance_rev() -> String {
         UNBOUND_INBOX_GUIDANCE,
         INBOX_DISCONNECTED_GUIDANCE,
         INBOX_NOT_CONNECTED_GUIDANCE,
+        HUMAN_TURN_HOOK_DEFER_NOTICE,
+        INBOX_DEFERRED_HUMAN_TURN_GUIDANCE,
+        INBOX_NOW_CONFINED_GUIDANCE,
+        STOP_CONTINUE_REPLY_SUFFIX,
+        TOOL_DESC_INBOX_LEGACY,
     ] {
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
@@ -481,6 +511,14 @@ mod tests {
             ("UNBOUND_INBOX_GUIDANCE", UNBOUND_INBOX_GUIDANCE),
             ("INBOX_DISCONNECTED_GUIDANCE", INBOX_DISCONNECTED_GUIDANCE),
             ("INBOX_NOT_CONNECTED_GUIDANCE", INBOX_NOT_CONNECTED_GUIDANCE),
+            ("HUMAN_TURN_HOOK_DEFER_NOTICE", HUMAN_TURN_HOOK_DEFER_NOTICE),
+            (
+                "INBOX_DEFERRED_HUMAN_TURN_GUIDANCE",
+                INBOX_DEFERRED_HUMAN_TURN_GUIDANCE,
+            ),
+            ("INBOX_NOW_CONFINED_GUIDANCE", INBOX_NOW_CONFINED_GUIDANCE),
+            ("STOP_CONTINUE_REPLY_SUFFIX", STOP_CONTINUE_REPLY_SUFFIX),
+            ("TOOL_DESC_INBOX_LEGACY", TOOL_DESC_INBOX_LEGACY),
         ];
         for (name, desc) in TOOL_DESCRIPTIONS {
             out.push((name, desc));
@@ -542,16 +580,16 @@ mod tests {
 
     #[test]
     fn ask_description_matches_what_each_shim_can_express() {
-        let current = tool_descriptions_for(true, true);
+        let current = tool_descriptions_for_caps(true, true, true);
         assert_eq!(current, tool_descriptions());
         assert!(current["ask"].contains("`visibility: \"private\"`"));
 
         // Shims without the `visibility` argument must never be told to pass it.
-        let selector = tool_descriptions_for(true, false);
+        let selector = tool_descriptions_for_caps(true, true, false);
         assert_eq!(selector["ask"], TOOL_DESC_ASK_PRIVATE_SELECTOR);
-        let legacy = tool_descriptions_for(false, false);
+        let legacy = tool_descriptions_for_caps(false, true, false);
         assert_eq!(legacy["ask"], TOOL_DESC_ASK_LEGACY_INTENT);
-        assert_eq!(tool_descriptions_for(false, true), legacy);
+        assert_eq!(tool_descriptions_for_caps(false, true, true), legacy);
         for desc in [&selector["ask"], &legacy["ask"]] {
             assert!(desc.contains("`private:Kris`"));
             assert!(!desc.contains("visibility"));
@@ -582,6 +620,25 @@ mod tests {
         }
         assert_eq!(selector.len(), 11);
         assert_eq!(legacy.len(), 11);
+    }
+
+    #[test]
+    fn tool_descriptions_follow_the_shims_capabilities() {
+        let old = tool_descriptions_for_caps(false, false, false);
+        assert_eq!(old["ask"], TOOL_DESC_ASK_LEGACY_INTENT);
+        assert_eq!(old["inbox"], TOOL_DESC_INBOX_LEGACY);
+        assert_eq!(
+            tool_descriptions_for_caps(true, true, true),
+            tool_descriptions()
+        );
+        // A v0.143 shim: `inbox(now)` yes, `visibility` no.
+        let v0143 = tool_descriptions_for_caps(true, true, false);
+        assert_eq!(v0143["inbox"], TOOL_DESC_INBOX);
+        assert_eq!(v0143["ask"], TOOL_DESC_ASK_PRIVATE_SELECTOR);
+        assert_eq!(v0143["reply"], TOOL_DESC_REPLY_PRIVATE_SELECTOR);
+        assert!(TOOL_DESC_INBOX.starts_with(TOOL_DESC_INBOX_LEGACY));
+        assert!(TOOL_DESC_INBOX.contains("now=true"));
+        assert!(!TOOL_DESC_INBOX_LEGACY.contains("now=true"));
     }
 
     #[test]

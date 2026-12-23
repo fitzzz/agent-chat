@@ -2049,7 +2049,7 @@ impl Engine {
                     let turn_route = self.peer_route_key_for_turn(&turn);
                     !(turn.phase == ConfinePhase::Cooling && turn_route == incoming_route)
                 }
-            };
+            } || self.is_human_turn_active(&session.endpoint);
             if !busy {
                 let wake_title = self.decorate_wake_title(&session.endpoint, &topic);
                 if let Some(bell) = build_doorbell(&rebound_delivery, spec.from_label, &wake_title)

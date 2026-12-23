@@ -6,8 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_ROOM_PRIVATE_V1, ClientKind, DeliveryId,
-    FindPeerResult, InboxItem, InboxParams, InboxResult, PeerDeviceSummary,
+    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_INBOX_DEFER_V1, CAP_ROOM_PRIVATE_V1,
+    ClientKind, DeliveryId, FindPeerResult, InboxItem, InboxParams, InboxResult, PeerDeviceSummary,
     PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult, TicketStatusParams,
     TicketStatusResult, WakePath, split_private_selector,
 };
@@ -20,9 +20,10 @@ use agentchat_protocol::{
 use agentchat_server_contract::{DeviceRecord, DirectoryParticipant};
 
 use crate::engine::{
-    Caller, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    StoredOutboundTicket, Ticket, sanitize_label,
+    Caller, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, State,
+    StoredOutboundTicket, TAINTED_LEASE_S, TaintedTurnLease, Ticket, sanitize_label,
 };
+use crate::human_turn::is_deferrable;
 use crate::live::delegated_cannot_clamp;
 use crate::local::LocalTaskBridge;
 use crate::origin::PeerRouteKey;
@@ -1561,6 +1562,28 @@ impl Engine {
                         "only the owner session the request was approved for may reply".to_string(),
                     ));
                 }
+                // Answering unread content means the agent never saw it (for example a request that
+                // waits for the user's turn to end). A turn that already released it has.
+                let unread = {
+                    let st = self.state();
+                    let released = st.turns.get(ep).is_some_and(|t| {
+                        t.ticket == params.ticket || t.released_tickets.contains(&params.ticket)
+                    });
+                    !released
+                        && st.inbox.iter().any(|e| {
+                            e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == params.ticket
+                                && e.item.item_kind == Some(InboxItemKind::Request)
+                                && e.live_capability.is_some()
+                                && e.lease.is_none()
+                                && !e.human_only
+                        })
+                };
+                if unread {
+                    return Err(EngineError::Invalid(
+                        "read this message with `inbox` before calling `reply`".to_string(),
+                    ));
+                }
                 if let Some(turn) = self.confined_turn(ep) {
                     if turn.phase == agentchat_policy::confine::ConfinePhase::Answering
                         && turn.ticket != params.ticket
@@ -1772,6 +1795,26 @@ impl Engine {
         }
     }
 
+    /// `true` when `caller` consumes its own session's inbox instead of peeking at everything.
+    ///
+    /// `tty` is the client's own claim, and an agent can run the CLI under a PTY. A terminal that
+    /// belongs to a session running a human, confined, or tainted turn is therefore treated as that
+    /// agent; unbound terminals and idle sessions keep the peek.
+    fn is_scoped_drain(&self, caller: &Caller) -> bool {
+        match caller.kind {
+            ClientKind::McpShim => true,
+            ClientKind::Cli => {
+                !caller.tty
+                    || caller.endpoint.as_ref().is_some_and(|ep| {
+                        self.is_human_turn_active(ep)
+                            || self.confined_turn(ep).is_some()
+                            || self.active_lease(ep).is_some()
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// `mcp.inbox`: returns framed untrusted items addressed to the caller's PID-bound session
     /// (for `McpShim` and non-TTY `Cli`), or performs a non-destructive peek for interactive TTY
     /// `Cli` and local human surfaces.
@@ -1788,8 +1831,7 @@ impl Engine {
                 usize::try_from(l).unwrap_or(DEFAULT_INBOX_LIMIT)
             })
             .clamp(1, 100);
-        let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
-            || (caller.kind == ClientKind::Cli && !caller.tty);
+        let scoped_drain = self.is_scoped_drain(caller);
         // `T-19` (`NEON-006`): Enforce `TaintedTurnLease` isolation for BOTH `McpShim` AND
         // non-TTY `Cli` scoped drains!
         let active_lease_ticket = if scoped_drain {
@@ -1818,6 +1860,10 @@ impl Engine {
             guard_admits_live && !cap.is_some_and(|c| delegated_cannot_clamp(guard, c, read_scope))
         };
         let me = self.me();
+        let now = self.now();
+        let gate = HumanTurnGate::for_inbox(caller, params);
+        let mut deferred_count = 0u32;
+        let mut opened_in_human_turn = false;
         let matched_entries: Vec<InboxEntry> = {
             let mut st = self.state();
             if !scoped_drain {
@@ -1848,7 +1894,23 @@ impl Engine {
                     waking_rooms.insert(rk.clone());
                 }
                 let paused = st.paused;
+                let mut human_turn = false;
+                let mut held = false;
+                let mut active_lease_ticket = active_lease_ticket;
+                if let Some(ep) = caller.endpoint.as_ref() {
+                    human_turn = st.human_turn_active(ep, now);
+                    held = gate.holds(&st, ep, now);
+                    if held {
+                        deferred_count = st.waiting_live_count(ep, guard_admits_live);
+                    }
+                    active_lease_ticket = active_lease_ticket.or_else(|| {
+                        approved_without_lease(&st, ep, &filter, &me, params.ticket.as_ref())
+                    });
+                }
                 for e in &st.inbox {
+                    if held && is_deferrable(e) {
+                        continue;
+                    }
                     let live_ok = (e.live_capability.is_none() || e.owner_approved)
                         || (!paused && live_admitted(e.live_capability));
                     let proof_ok = !e.awaiting_hook_proof || (guard_admits_live && !paused);
@@ -1897,7 +1959,8 @@ impl Engine {
                             }
                             _ => false,
                         };
-                    let visible = note_ok
+                    let visible = !(held && is_deferrable(&entry))
+                        && note_ok
                         && ticket_ok
                         && lease_ok
                         && quiet_ok
@@ -1935,14 +1998,32 @@ impl Engine {
                             })
                     });
                 st.inbox = keep;
+                opened_in_human_turn = human_turn && !released.is_empty();
+                let rearmed = matched
+                    .iter()
+                    .find(|e| is_lease_fenced(e))
+                    .is_some_and(|e| {
+                        caller
+                            .endpoint
+                            .as_ref()
+                            .is_some_and(|ep| rearm_tainted_lease(&mut st, ep, &e.item.ticket, now))
+                    });
                 drop(st);
+                if rearmed && tokio::runtime::Handle::try_current().is_ok() {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.persist_leases().await;
+                    });
+                }
                 if !released.is_empty()
                     && let Some(ep) = caller.endpoint.clone()
                     && tokio::runtime::Handle::try_current().is_ok()
                 {
                     let engine = self.clone();
                     self.inner.tasks.spawn(async move {
-                        let _ = engine.begin_confined_turns(&ep, released).await;
+                        let _ = engine
+                            .begin_confined_turns(&ep, released, opened_in_human_turn)
+                            .await;
                     });
                 } else if has_remaining_unleased_live
                     && let Some(ep) = caller.endpoint.clone()
@@ -1969,8 +2050,12 @@ impl Engine {
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
         let guidance =
-            (scoped_drain && caller.endpoint.is_none() && caller.kind == ClientKind::Cli)
-                .then(|| guidance::UNBOUND_INBOX_GUIDANCE.to_string());
+            if scoped_drain && caller.endpoint.is_none() && caller.kind == ClientKind::Cli {
+                Some(guidance::UNBOUND_INBOX_GUIDANCE)
+            } else {
+                human_turn_guidance(deferred_count, opened_in_human_turn)
+            }
+            .map(str::to_string);
         InboxResult {
             items,
             wake: WakePath::NextTurn,
@@ -1978,8 +2063,128 @@ impl Engine {
             guidance,
             preamble_own,
             preamble_peer,
+            deferred_count,
         }
     }
+}
+
+/// How a release treats requests that wait for a human turn to end (ICR HUMAN-TURN-DEFER-001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HumanTurnGate {
+    /// A parked `listen`: nobody asked, so requests always wait.
+    Listener,
+    /// `inbox`: requests wait unless the caller asked for them.
+    Inbox { open_now: bool },
+}
+
+impl HumanTurnGate {
+    fn for_inbox(caller: &Caller, params: &InboxParams) -> Self {
+        Self::Inbox {
+            // A client that cannot send `now` would have no way to read them at all.
+            open_now: params.now
+                || params.ticket.is_some()
+                || !caller.has_capability(CAP_INBOX_DEFER_V1),
+        }
+    }
+
+    fn holds(self, st: &State, ep: &EndpointId, now: Timestamp) -> bool {
+        match self {
+            Self::Listener => st.holds_live_wake(ep, now),
+            Self::Inbox { open_now } => !open_now && st.human_turn_active(ep, now),
+        }
+    }
+
+    const fn opted_in(self) -> bool {
+        matches!(self, Self::Inbox { open_now: true })
+    }
+}
+
+/// Entries leased for one response.
+#[derive(Debug, Default)]
+pub(crate) struct LeasedBatch {
+    pub entries: Vec<InboxEntry>,
+    pub items: Vec<InboxItem>,
+    pub confine_rollback: Option<crate::live::ConfineRollback>,
+    /// Requests left untouched (never leased, acked, or reserved) until the human turn ends.
+    pub deferred_count: u32,
+    /// Peer requests were opened inside the user's own turn, on request.
+    pub opened_in_human_turn: bool,
+}
+
+/// `true` for a 1:1 request the owner approved: a `TaintedTurnLease` is its only fence.
+fn is_lease_fenced(entry: &InboxEntry) -> bool {
+    entry.owner_approved
+        && entry.live_capability.is_none()
+        && entry.item.item_kind == Some(InboxItemKind::Request)
+}
+
+/// The owner-approved 1:1 request whose lease ran out (its `Stop` or 15 minutes came before the
+/// read). It must be released alone, exactly as if the lease still stood.
+fn approved_without_lease(
+    st: &State,
+    ep: &EndpointId,
+    filter: &crate::live::LiveFilter,
+    me: &agentchat_protocol::DeviceAddr,
+    ticket_filter: Option<&agentchat_protocol::TaskId>,
+) -> Option<agentchat_protocol::TaskId> {
+    st.inbox
+        .iter()
+        .find(|e| {
+            e.endpoint.as_ref() == Some(ep)
+                && e.lease.is_none()
+                && !e.human_only
+                && is_lease_fenced(e)
+                && ticket_filter.is_none_or(|tk| e.item.ticket == *tk)
+                && st
+                    .tickets
+                    .get(&e.item.ticket)
+                    .is_some_and(Ticket::can_resume_inbound)
+                && crate::live::live_entry_visible(
+                    filter,
+                    me,
+                    st,
+                    e,
+                    &mut crate::live::LiveBatchState::default(),
+                )
+        })
+        .map(|e| e.item.ticket.clone())
+}
+
+fn human_turn_guidance(deferred_count: u32, opened_in_human_turn: bool) -> Option<&'static str> {
+    if opened_in_human_turn {
+        Some(guidance::INBOX_NOW_CONFINED_GUIDANCE)
+    } else if deferred_count > 0 {
+        Some(guidance::INBOX_DEFERRED_HUMAN_TURN_GUIDANCE)
+    } else {
+        None
+    }
+}
+
+/// Restores the one-turn fence of an owner-approved request at the moment its content is released.
+/// Returns `false` when a lease already stands.
+fn rearm_tainted_lease(
+    st: &mut State,
+    ep: &EndpointId,
+    ticket: &agentchat_protocol::TaskId,
+    now: Timestamp,
+) -> bool {
+    if st
+        .leases
+        .get(ep)
+        .is_some_and(|l| l.expires_at > now && l.turns_left > 0)
+    {
+        return false;
+    }
+    st.leases.insert(
+        ep.clone(),
+        TaintedTurnLease {
+            endpoint: ep.clone(),
+            ticket: ticket.clone(),
+            expires_at: now.saturating_add_secs(TAINTED_LEASE_S),
+            turns_left: 1,
+        },
+    );
+    true
 }
 
 /// Result of revalidating a queued live or owner-approved request right before content release (ES-29).
@@ -2225,11 +2430,8 @@ impl Engine {
         ticket_filter: Option<&agentchat_protocol::TaskId>,
         enforce_active_lease_scope: bool,
         extra_per_item_bytes: usize,
-    ) -> (
-        Vec<InboxEntry>,
-        Vec<agentchat_ipc_contract::InboxItem>,
-        Option<crate::live::ConfineRollback>,
-    ) {
+        gate: HumanTurnGate,
+    ) -> LeasedBatch {
         let me = self.me();
         let now = self.now();
         let guard_admits_live = self.guard_status(ep).admits_live();
@@ -2238,9 +2440,16 @@ impl Engine {
         // item never drops `live_guard` while earlier live tickets remain reserved!
         let mut reserved_live_tickets: BTreeSet<agentchat_protocol::TaskId> = BTreeSet::new();
         let active_lease_ticket_for_guard: Option<agentchat_protocol::TaskId>;
+        let human_turn;
+        let mut deferred_count = 0u32;
         {
             let mut st = self.state();
-            let active_lease_ticket = if enforce_active_lease_scope {
+            human_turn = st.human_turn_active(ep, now);
+            let held = gate.holds(&st, ep, now);
+            if held {
+                deferred_count = st.waiting_live_count(ep, guard_admits_live);
+            }
+            let mut active_lease_ticket = if enforce_active_lease_scope {
                 st.leases
                     .get(ep)
                     .filter(|l| l.expires_at > now && l.turns_left > 0)
@@ -2268,6 +2477,9 @@ impl Engine {
                     t.private_room.as_ref(),
                 )),
             };
+            if enforce_active_lease_scope && active_lease_ticket.is_none() {
+                active_lease_ticket = approved_without_lease(&st, ep, &filter, &me, ticket_filter);
+            }
             let mut batch = crate::live::LiveBatchState {
                 directed_taken: st.live_turn_reservations.contains_key(ep),
                 room: None,
@@ -2280,7 +2492,8 @@ impl Engine {
                 waking_rooms.insert(rk.clone());
             }
             for e in &st.inbox {
-                if !e.quiet_ride_along
+                if !(held && is_deferrable(e))
+                    && !e.quiet_ride_along
                     && !e.human_only
                     && (!e.awaiting_hook_proof || guard_admits_live)
                     && e.lease.is_none()
@@ -2299,6 +2512,9 @@ impl Engine {
             for (idx, entry) in st.inbox.iter().enumerate() {
                 if matched_entries.len() >= limit {
                     break;
+                }
+                if held && is_deferrable(entry) {
+                    continue;
                 }
                 // `T-04` & `F-16`: `human_only` entries are NEVER visible to leased agent/non-TTY
                 // consumers, and `awaiting_hook_proof` entries stay invisible until the guard
@@ -2358,6 +2574,7 @@ impl Engine {
             agentchat_protocol::TaskId,
             agentchat_policy::confine::ConfineCapability,
         )> = Vec::new();
+        let mut lease_fenced: Option<agentchat_protocol::TaskId> = None;
         let mut unlease_overflow: Vec<agentchat_protocol::TaskId> = Vec::new();
         let mut inbox_mutated = false;
 
@@ -2458,6 +2675,9 @@ impl Engine {
                         live_guard = None;
                     }
                     inbox_mutated = true;
+                    if entry.item.item_kind == Some(InboxItemKind::Request) {
+                        self.settle_stale_request(&entry.item.ticket).await;
+                    }
                     continue;
                 }
                 RevalidateOutcome::DeferAwaitingHookProof => {
@@ -2567,6 +2787,8 @@ impl Engine {
             used_bytes = used_bytes.saturating_add(item_bytes);
             if let Some(cap) = effective_cap {
                 released_live.push((entry.item.ticket.clone(), cap));
+            } else if entry.owner_approved && entry.item.item_kind == Some(InboxItemKind::Request) {
+                lease_fenced = Some(entry.item.ticket.clone());
             }
             kept_entries.push(entry.clone());
             kept_items.push(item);
@@ -2590,14 +2812,47 @@ impl Engine {
             self.persist_inbox().await;
         }
 
+        // The user may have started typing while the entries were being revalidated.
+        if !released_live.is_empty()
+            && !human_turn
+            && !gate.opted_in()
+            && self.is_human_turn_active(ep)
+        {
+            let late: BTreeSet<agentchat_protocol::TaskId> =
+                released_live.drain(..).map(|(tk, _)| tk).collect();
+            self.return_leased(ep, conn, delivery, &late);
+            kept_entries.retain(|e| !late.contains(&e.item.ticket));
+            kept_items.retain(|i| !late.contains(&i.ticket));
+            deferred_count = self.state().waiting_live_count(ep, guard_admits_live);
+        }
+
         let mut confine_rollback = None;
+        let mut opened_in_human_turn = false;
         if !released_live.is_empty() {
             // Content release: fail-closed confinement setup MUST succeed before returning text (ES-30).
-            match self.begin_confined_turns(ep, released_live.clone()).await {
+            match self
+                .begin_confined_turns(ep, released_live.clone(), human_turn)
+                .await
+            {
                 Ok(rb) => {
-                    confine_rollback = rb;
                     if let Some(ref mut guard) = live_guard {
                         guard.disarm();
+                    }
+                    let generation = rb.as_ref().and_then(|r| r.turn_generation);
+                    let still_confined = self
+                        .confined_turn(ep)
+                        .is_some_and(|t| Some(t.generation) == generation);
+                    if still_confined {
+                        confine_rollback = rb;
+                        opened_in_human_turn = human_turn;
+                    } else {
+                        // The user took over before the content left the daemon: never hand it to
+                        // a turn that is no longer confined.
+                        let stale: BTreeSet<agentchat_protocol::TaskId> =
+                            released_live.iter().map(|(tk, _)| tk.clone()).collect();
+                        self.return_leased(ep, conn, delivery, &stale);
+                        kept_entries.retain(|e| !stale.contains(&e.item.ticket));
+                        kept_items.retain(|i| !stale.contains(&i.ticket));
                     }
                 }
                 Err(err) => {
@@ -2618,11 +2873,89 @@ impl Engine {
             }
         }
 
+        // An owner-approved request must never reach the agent without its one-turn fence.
+        if let Some(ticket) = lease_fenced.filter(|tk| kept_items.iter().any(|i| i.ticket == *tk)) {
+            let rearmed = rearm_tainted_lease(&mut self.state(), ep, &ticket, self.now());
+            if rearmed {
+                self.persist_leases().await;
+                confine_rollback
+                    .get_or_insert_with(|| crate::live::ConfineRollback {
+                        endpoint: ep.clone(),
+                        prior_turn: None,
+                        added_tickets: Vec::new(),
+                        appended_only: false,
+                        turn_generation: None,
+                        rearmed_lease: None,
+                    })
+                    .rearmed_lease = Some(ticket);
+            }
+        }
+
         if !kept_items.is_empty() {
             self.state().last_wake_ring_at.remove(ep);
         }
 
-        (kept_entries, kept_items, confine_rollback)
+        LeasedBatch {
+            entries: kept_entries,
+            items: kept_items,
+            confine_rollback,
+            deferred_count,
+            opened_in_human_turn,
+        }
+    }
+
+    /// Puts `tickets` leased by this response back into the inbox, unread.
+    fn return_leased(
+        &self,
+        ep: &EndpointId,
+        conn: ConnId,
+        delivery: &DeliveryId,
+        tickets: &BTreeSet<agentchat_protocol::TaskId>,
+    ) {
+        let mut st = self.state();
+        for entry in &mut st.inbox {
+            if entry.endpoint.as_ref() == Some(ep)
+                && tickets.contains(&entry.item.ticket)
+                && entry
+                    .lease
+                    .as_ref()
+                    .is_some_and(|(d, c)| d == delivery && *c == conn)
+            {
+                entry.lease = None;
+            }
+        }
+    }
+
+    /// Closes the ticket of a queued request that can no longer be released (its grant, session,
+    /// or binding is gone), so it never stays open with nothing left to answer it.
+    async fn settle_stale_request(&self, ticket: &agentchat_protocol::TaskId) {
+        if let Some(open) = self.ticket(ticket).filter(Ticket::can_resume_inbound) {
+            let grant_ok = self
+                .inner
+                .store
+                .grant(&open.grant)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+            if grant_ok && !open.room.reply_optional {
+                // Tells the asker, durably.
+                self.close_unanswered_live_turn(ticket, crate::live::ReleaseReason::TurnEnded)
+                    .await;
+                return;
+            }
+            let reason = Some(ReasonCode::Unavailable);
+            let _ = self
+                .inner
+                .store
+                .task_set(ticket, TaskState::Failed, reason, None)
+                .await;
+            self.set_ticket_state(ticket, TaskState::Failed, reason);
+        }
+        if self.state().live_deliveries.remove(ticket).is_some() {
+            self.persist_live_deliveries().await;
+        }
+        self.forget_stored_inbound_ticket(ticket).await;
     }
 
     /// IPC-backed `mcp.inbox` that leases matched entries to `conn` before writing the response
@@ -2655,8 +2988,7 @@ impl Engine {
                 usize::try_from(l).unwrap_or(DEFAULT_INBOX_LIMIT)
             })
             .clamp(1, 100);
-        let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
-            || (caller.kind == ClientKind::Cli && !caller.tty);
+        let scoped_drain = self.is_scoped_drain(caller);
         if scoped_drain && let Some(ep) = caller.endpoint.as_ref() {
             self.settle_delegated_endpoint(ep).await;
         }
@@ -2706,6 +3038,7 @@ impl Engine {
                     guidance: None,
                     preamble_own,
                     preamble_peer,
+                    deferred_count: 0,
                 },
                 None,
                 None,
@@ -2722,6 +3055,7 @@ impl Engine {
                         .then(|| guidance::UNBOUND_INBOX_GUIDANCE.to_string()),
                     preamble_own: None,
                     preamble_peer: None,
+                    deferred_count: 0,
                 },
                 None,
                 None,
@@ -2729,7 +3063,13 @@ impl Engine {
         };
         let delivery = self.next_delivery_id();
         // `T-19` (`NEON-006`): Pass `scoped_drain` so non-TTY CLI callers obey `TaintedTurnLease` isolation!
-        let (_, mut items, confine_rollback) = self
+        let LeasedBatch {
+            mut items,
+            confine_rollback,
+            deferred_count,
+            opened_in_human_turn,
+            ..
+        } = self
             .collect_leased_inbox_batch(
                 ep,
                 conn,
@@ -2739,12 +3079,16 @@ impl Engine {
                 params.ticket.as_ref(),
                 scoped_drain,
                 0,
+                HumanTurnGate::for_inbox(caller, params),
             )
             .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
-        let guidance = if items.is_empty() && !has_active_interest {
+        let human_turn_note = human_turn_guidance(deferred_count, opened_in_human_turn);
+        let guidance = if human_turn_note.is_some() {
+            human_turn_note.map(str::to_string)
+        } else if items.is_empty() && !has_active_interest {
             let was_disconnected = self.state().disconnected_endpoints.remove(ep);
             Some(
                 if was_disconnected {
@@ -2768,6 +3112,7 @@ impl Engine {
                 guidance,
                 preamble_own,
                 preamble_peer,
+                deferred_count,
             },
             delivery_opt,
             confine_rollback,

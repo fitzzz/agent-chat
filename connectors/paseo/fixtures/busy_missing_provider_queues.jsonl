@@ -1,0 +1,4 @@
+{"scenario":"busy_missing_provider_queues","op":"ring","session":"agent-5","expect":{"outcome":"queued"}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":[{"id":"agent-5","title":"older paseo","status":"running","cwd":"/work/x"}]}
+# No provider reported: treated as unknown, so `queue` (never a person-steer that could replace the turn).
+{"door":"cli","method":"send","params":{"args":["send","--behavior","queue","--no-wait","--json","agent-5","${DOORBELL}"]},"result":{}}

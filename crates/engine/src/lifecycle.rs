@@ -226,6 +226,7 @@ impl Engine {
                 self.ring_next_live(&ep).await;
             }
         }
+        self.owe_restored_wakes();
         self.refresh_own_identity_cache().await;
         self.reannounce_room_caps(false).await;
         self.reannounce_host_room_caps(false).await;
@@ -638,6 +639,8 @@ impl Engine {
                     ticks_since_discovery = ticks_since_discovery.saturating_add(1);
                     ticks_since_sync = ticks_since_sync.saturating_add(1);
                     self.expire_confined_turns().await;
+                    self.expire_human_turns().await;
+                    self.process_post_human_wakes().await;
                     self.resume_pending_room_relays().await;
                     self.retry_outbox().await;
                     if !self.state().pending_inbox_ids.is_empty() {

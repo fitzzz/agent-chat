@@ -9,7 +9,7 @@ checks:
 
 - **Status:** Applied (additive, zero breaking changes).
 - **Decision:** Fitz, 2026-12-22: send a message *"just to one other member in that group chat"*, keep *"an option to send it to all members"*, *"default to all"*, fall back gracefully for people on old versions, and let agents discover the option ([vision item 42](../../product/vision-and-preferences.md)). Everything below is agent design.
-- **Versions:** `PROTOCOL_VERSION = 1`, `IPC_VERSION = 1`, `SERVER_API_VERSION = 1`, `MIN_REQUIRED_SHIM_EPOCH = 0`, `MIN_RECOMMENDED_SHIM_EPOCH = 1` (all unchanged); `SHIM_EPOCH` `4 -> 5`; no SQLite `PRAGMA user_version` bump; zero `deny_unknown_fields`; no new enum variant or `IpcMethod`.
+- **Versions:** `PROTOCOL_VERSION = 1`, `IPC_VERSION = 1`, `SERVER_API_VERSION = 1`, `MIN_REQUIRED_SHIM_EPOCH = 0`, `MIN_RECOMMENDED_SHIM_EPOCH = 1` (all unchanged); `SHIM_EPOCH` `5 -> 6` (`v0.143` shipped 5 for [HUMAN-TURN-DEFER-001](HUMAN-TURN-DEFER-001.md)); no SQLite `PRAGMA user_version` bump; zero `deny_unknown_fields`; no new enum variant or `IpcMethod`.
 - **Untouched:** `EnvelopeHeader`, `SealedEnvelope`, `RoomHistoryEntry`, `AskParams`, `ReplyParams`, `apps/server` Rust source, `crates/server-contract`, `crates/store`, `crates/viewmodel`, `connectors/**`, `arch.toml`, `deny.toml`.
 
 ## Problem
@@ -21,7 +21,7 @@ In a group chat ([GROUP-CHAT-001](GROUP-CHAT-001.md)) every message reaches ever
 | Surface | To everyone (default) | To one member |
 | --- | --- | --- |
 | MCP `ask` | omit `visibility`, or `visibility: "all"` | `peer: "Kris", visibility: "private"` |
-| MCP `ask` from a shim with `SHIM_EPOCH <= 4` | as before | `peer: "private:Kris"` |
+| MCP `ask` from a shim with `SHIM_EPOCH <= 5` | as before | `peer: "private:Kris"` |
 | CLI | `agentchat ask Kris "..."` (or `--all`) | `agentchat ask --private Kris "..."` |
 
 - `peer: "Kris"` without `visibility` stays visible to everyone, as before.
@@ -78,7 +78,7 @@ Public messages serialize byte for byte as before. The capability travels in the
 
 ### `crates/brand`
 
-- `SHIM_EPOCH = 5`: `AskToolParams.visibility`, `CAP_ROOM_PRIVATE_V1` in `SHIM_CAPABILITIES`, and `INSTRUCTIONS_*`. The shim and the CLI refuse a private message locally when `daemon_build.shim_epoch < 5`, before any send.
+- `SHIM_EPOCH = 6`: `AskToolParams.visibility`, `CAP_ROOM_PRIVATE_V1` in `SHIM_CAPABILITIES`, and `INSTRUCTIONS_*`. The shim and the CLI refuse a private message locally when `daemon_build.shim_epoch < 6`, before any send.
 
 ## Delivery
 
@@ -109,9 +109,9 @@ EnvelopeBody.target: ss_00000000000000000000000000
 to: [pt_00000000000000000000000000]   to_sessions: [ss_00000000000000000000000000]   reply_expected: true
 ```
 
-**The nil target stops the message first.** Every release up to `v0.142` finds no grant for a request whose `target` differs from the grant's session, and answers `Rejected(NotAuthorized)` at G4: no approval card, delivery, or fan-out. The refusal echoes the nil target, which the sender accepts only for its private tickets.
+**The nil target stops the message first.** Every release up to `v0.143` finds no grant for a request whose `target` differs from the grant's session, and answers `Rejected(NotAuthorized)` at G4: no approval card, delivery, or fan-out. The refusal echoes the nil target, which the sender accepts only for its private tickets.
 
-**The nil addressee is the second barrier.** Hubs from `v0.128` through `v0.142` resolve one named target, find no such member, and answer `Rejected(Unavailable)`. The alternatives leak:
+**The nil addressee is the second barrier.** Hubs from `v0.128` through `v0.143` resolve one named target, find no such member, and answer `Rejected(Unavailable)`. The alternatives leak:
 
 - **Empty `to`:** `v0.128` falls through to its broadcast branch even with `reply_expected: true`.
 - **The real recipient in `to`:** every old hub treats it as a normal directed message and copies all bystanders.
@@ -138,12 +138,12 @@ After a rollback the old hub cannot see private bridges and rebuilds no ticket f
 | --- | --- |
 | **Host daemon** (no `room_private_v1`) | The guest refuses before sealing anything: `Rejected` / `UnsupportedVersion` with `GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE`. No packet leaves the machine. |
 | **Host daemon rolled back** while the guest's caps are stale | The nil target above: `Rejected(NotAuthorized)`, with nothing shown to the host's owner, its agent, or the group. |
-| **Recipient daemon `v0.128..v0.142`** | Delivered privately, and the reply is private too, because the hub enforces it. That agent's banner still says everyone can see the reply, which errs on the careful side. The sender gets `GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE`. |
+| **Recipient daemon `v0.128..v0.143`** | Delivered privately, and the reply is private too, because the hub enforces it. That agent's banner still says everyone can see the reply, which errs on the careful side. The sender gets `GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE`. |
 | **Recipient daemon `v0.121..v0.127`** | Same, as a plain v1 request prefixed `[Private in group "<title>" - <author> to <target>]`. |
 | **Bystander daemon** | Receives nothing, so its version does not matter. |
-| **Local daemon** under a new shim or CLI | Refused locally (`daemon_build.shim_epoch < 5`): "Nothing was sent." The shim checks the epoch on the same connection it then sends on, so a daemon downgraded in between never gets the message. |
-| **Shim** (`SHIM_EPOCH <= 4`) under a new daemon | Sends with `peer: "private:Kris"`, taught by `TOOL_DESC_ASK_PRIVATE_SELECTOR`. Private items arrive with 1:1 framing (`room` cleared, `from_display` = `"<sender> - private in <room>"`) and a `_LEGACY` preamble, so the shim never falls back to "Everyone in this group chat will see your reply". Every text it is served names only the `private:` selector, because it would drop `visibility` and post to everyone. Where hooks run, `PreToolUse` also blocks an `ask` that sets `visibility: "private"` through such a shim. |
-| **Antigravity shim** at epoch 4 | `Engine::is_legacy_antigravity_shim` compares with the fixed `AGY_LIST_CHANGED_SAFE_SHIM_EPOCH = 4`, not with `SHIM_EPOCH`. Otherwise the bump to 5 would blank the tool descriptions of `v0.134..v0.142` shims, which already suppress `list_changed`, and show them a needless reload notice. |
+| **Local daemon** under a new shim or CLI | Refused locally (`daemon_build.shim_epoch < 6`): "Nothing was sent." The shim checks the epoch on the same connection it then sends on, so a daemon downgraded in between never gets the message. |
+| **Shim** (`SHIM_EPOCH <= 5`) under a new daemon | Sends with `peer: "private:Kris"`, taught by `TOOL_DESC_ASK_PRIVATE_SELECTOR`. Private items arrive with 1:1 framing (`room` cleared, `from_display` = `"<sender> - private in <room>"`) and a `_LEGACY` preamble, so the shim never falls back to "Everyone in this group chat will see your reply". Every text it is served names only the `private:` selector, because it would drop `visibility` and post to everyone. Where hooks run, `PreToolUse` also blocks an `ask` that sets `visibility: "private"` through such a shim. |
+| **Antigravity shim** at epoch 4 or 5 | `Engine::is_legacy_antigravity_shim` compares with the fixed `AGY_LIST_CHANGED_FIX_EPOCH = 4`, not with `SHIM_EPOCH`. Otherwise each bump would blank the tool descriptions of `v0.134..v0.143` shims, which already suppress `list_changed`, and show them a needless reload notice. |
 
 Either side may upgrade first. `StoredRooms.host_announced_wire_caps` records which caps the host has announced to each member. After an upgrade the host re-sends `RoomState` to members who have not seen the new cap, and no one has to be re-invited.
 
@@ -159,9 +159,9 @@ Either side may upgrade first. `StoredRooms.host_announced_wire_caps` records wh
 
 ## Known Limits
 
-- **Harnesses without hooks that still run a shim at epoch 4 or below:** if the agent guesses `visibility: "private"`, the shim drops it and the message goes to everyone. The daemon cannot see the dropped argument; the selector-only wording is the mitigation.
+- **Harnesses without hooks that still run a shim at epoch 5 or below:** if the agent guesses `visibility: "private"`, the shim drops it and the message goes to everyone. The daemon cannot see the dropped argument; the selector-only wording is the mitigation.
 - **A relay can be delivered twice** if the host crashes between sending it and recording that it was sent. Public relays have the same at-least-once order.
-- **An old recipient may adopt the private thread:** `v0.128..v0.142` guests take the first thread they see as their `default_thread`, so a later public post can arrive under the private thread id. The hub treats that post as public. No private text is involved.
+- **An old recipient may adopt the private thread:** `v0.128..v0.143` guests take the first thread they see as their `default_thread`, so a later public post can arrive under the private thread id. The hub treats that post as public. No private text is involved.
 - **`v0.133` Antigravity shims** are at epoch 4 but do not suppress `list_changed`. They were already treated as safe before this change.
 
 ## Verification
@@ -169,10 +169,11 @@ Either side may upgrade first. `StoredRooms.host_announced_wire_caps` records wh
 - `crates/engine/tests/room_private.rs`: four-member canary (host `H`, guests `A`, `B`, `C`) for `A -> B`, `H -> B`, and `A -> H`. Bystanders must receive zero envelopes, inbox items, wakes, activity, and history across replies, automatic replies, edited replies, declines, unanswered turns, DLP blocks, expiry, and removal.
 - The same suite covers the old-host refusal, the nil addressee against the `v0.128` lookup rule and the `v0.142` hub path (with the negative proof that an empty `to` would broadcast), old recipients, old shims, hop isolation, and cap convergence in both upgrade orders.
 - It also covers restart (`agentchat/room-relays` holds no private bridge, and private tickets have `room_session: None`), history replay (no private entry and no gap), a misplaced `private:` selector, an old recipient posting publicly on a private thread id, and the public default (fan-out and `RoomTag` JSON).
-- `room/persist.rs` unit tests cover private bridge expiry, and `ipc.rs` covers the epoch 4 `ask` description. `rolled_back_hub_rejects_...` replays the envelope through the public hub path; no old binary was run.
+- `room/persist.rs` unit tests cover private bridge expiry, and `ipc.rs` covers the descriptions served to epoch 4 and epoch 5 shims. `rolled_back_hub_rejects_...` replays the envelope through the public hub path; no old binary was run.
 - `group_chat.rs`, `holiday_catchup.rs`, and `restart_continuity.rs` guard the unchanged public behavior.
 - `apps/mcp` and `apps/cli` unit tests cover the `visibility` schema, rejection of guessed privacy arguments and of `private:` with `visibility: "all"`, the `--private` / `--all` conflict, the old-daemon refusal, and framing.
-- `crates/policy/tests/room_private.rs` covers which targets a grant accepts. The engine suite captures the envelope a guest really seals and checks it against the `v0.142` target rule.
+- `crates/policy/tests/room_private.rs` covers which targets a grant accepts. The engine suite captures the envelope a guest really seals and checks it against the target rule of `v0.142` (unchanged in `v0.143`).
 - It also covers owner approval in every session mode, delivery after late hook proof (remote and same-computer), approval while the host is busy, rejoining from a new session, pair threads, turn budgets, and capability re-checks.
+- `crates/engine/tests/room_private_routing.rs` covers exact recipient lookup, ambiguous `private:` selectors, unsynced links, roster refresh, turn scope, the wording and hook refusal for epoch 4 and 5 shims, and a private message that arrives during the user's own turn (ICR HUMAN-TURN-DEFER-001).
 - `room/private.rs` unit tests stop the daemon inside a secret-store call and remove a member meanwhile. `room/persist.rs` covers an unreadable relay store.
 - Gates: `mise run contracts:check`, `mise run compat:check`, `mise run arch:wasm`, and `mise run verify`.

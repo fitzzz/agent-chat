@@ -236,8 +236,8 @@ fn shim(node: &Node) -> Caller {
     shim_ep(node.endpoint.clone())
 }
 
-/// A shim still running from before `room_private_v1` (`SHIM_EPOCH = 4`).
-fn epoch4_shim(node: &Node) -> Caller {
+/// A shim still running from before `room_private_v1` (`SHIM_EPOCH <= 5`).
+fn old_shim(node: &Node) -> Caller {
     let mut c = shim(node);
     c.capabilities.remove(CAP_ROOM_PRIVATE_V1);
     c
@@ -1523,7 +1523,7 @@ async fn public_post_on_an_old_recipients_private_thread_stays_public() {
 #[tokio::test]
 async fn running_epoch_4_shim_sends_and_receives_private_messages_safely() {
     let g = Group::new().await;
-    let old = epoch4_shim(&g.b);
+    let old = old_shim(&g.b);
 
     let ask_copy = &g.b.engine.guidance_bundle_for(&old).tool_descriptions["ask"];
     assert_eq!(ask_copy, guidance::TOOL_DESC_ASK_PRIVATE_SELECTOR);

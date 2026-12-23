@@ -240,6 +240,58 @@ async fn nested_agent_in_paseo_obeys_single_writer() {
     assert_eq!(ctx.excerpts[0].source, "paseo");
 }
 
+/// #469: a native agent under the Paseo daemon whose marker matches no Paseo agent row gets
+/// neither a native wake nor a native quiet note, so it cannot bypass the single writer.
+#[tokio::test]
+async fn ambiguous_paseo_child_gets_no_native_writes() {
+    let t = test_env();
+    proc(
+        &t.processes,
+        50,
+        None,
+        500,
+        "paseo",
+        &["paseo", "daemon"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        60,
+        Some(50),
+        600,
+        "claude",
+        &["claude"],
+        &[("PASEO_AGENT_ID", "agent-stale")],
+    );
+    let (paseo, paseo_s) = fake("paseo", ConnectorRole::Host, DoorKind::HostRpc, true);
+    let (claude, claude_s) = fake(
+        "claude-code",
+        ConnectorRole::Agent,
+        DoorKind::LocalSocket,
+        false,
+    );
+    // Two Paseo agents share the daemon process, so ancestry alone cannot pick one.
+    script(&paseo_s).sessions = vec![
+        session("agent-8", Some((50, 500)), &[]),
+        session("agent-9", Some((50, 500)), &[]),
+    ];
+    script(&claude_s).sessions = vec![session("c9", Some((60, 600)), &[])];
+    let host = ConnectorHost::new(t.env.clone(), vec![paseo, claude], Vec::new());
+    let list = host.list().await;
+    let child = list
+        .iter()
+        .find(|s| s.id == endpoint_id("claude-code", "c9"))
+        .unwrap_or_else(|| panic!("the unresolved child is its own endpoint: {list:?}"));
+    let ep = host.endpoint(&child.id).unwrap();
+    assert!(ep.ladder.is_empty(), "{:?}", ep.ladder);
+    assert!(ep.note_order.is_empty(), "{:?}", ep.note_order);
+
+    let (_, note) = cleared("Lium", "billing-api");
+    let _ = host.note(&child.id, note).await;
+    assert!(script(&claude_s).notes.is_empty());
+    assert!(script(&claude_s).rings.is_empty());
+}
+
 #[tokio::test]
 async fn bare_herdr_env_is_ignored_and_hc_terminal_id_takes_precedence() {
     let t = test_env();
@@ -537,9 +589,95 @@ async fn ladder_steps_down_but_never_double_rings_uncertain() {
         DeliveryOutcome::Queued
     );
     assert_eq!(
-        host.ring(&ep, bell, RingMode::IdleOnly).await.unwrap(),
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
         DeliveryOutcome::Refused {
             state: SessionState::Busy
+        }
+    );
+
+    // A native door that would accept is never tried while the enclosing terminal is mid-turn.
+    script(&herdr_s)
+        .states
+        .insert("t7".to_string(), SessionState::Busy);
+    script(&claude_s).ring_outcomes.insert(
+        "c1".to_string(),
+        Ok(DeliveryOutcome::Delivered { native_turn: None }),
+    );
+    let native_rings = script(&claude_s).rings.len();
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: SessionState::Busy
+        }
+    );
+    assert_eq!(script(&claude_s).rings.len(), native_rings);
+    assert!(matches!(
+        host.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
+}
+
+/// #469: an `IdleOnly` notice never slips past a busy native door to a host terminal that would
+/// steer it into the running turn, and a ladder of only failing doors owes no `IdleOnly` wake.
+#[tokio::test]
+async fn idle_only_stops_at_a_busy_door_and_never_falls_to_the_pull_floor() {
+    let t = test_env();
+    herdr_tree(&t.processes, "claude", &[("HC_TERMINAL_ID", "t7")]);
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    let (claude, claude_s) = fake(
+        "claude-code",
+        ConnectorRole::Agent,
+        DoorKind::LocalSocket,
+        false,
+    );
+    script(&herdr_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
+    script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr, claude], Vec::new());
+    let ep = host.list().await[0].id.clone();
+    let (bell, _) = cleared("Lium", "billing-api");
+
+    // The agent's own door says busy; the terminal (silent panes read as idle) would accept.
+    script(&claude_s).ring_outcomes.insert(
+        "c1".to_string(),
+        Ok(DeliveryOutcome::Refused {
+            state: SessionState::Busy,
+        }),
+    );
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: SessionState::Busy
+        }
+    );
+    assert!(script(&herdr_s).rings.is_empty());
+    // A real request still steps down to the terminal.
+    assert!(matches!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOrQueue)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
+    assert_eq!(script(&herdr_s).rings.len(), 1);
+
+    // Every door errors: nothing showed the session idle, so the notice is not queued.
+    for (s, id) in [(&claude_s, "c1"), (&herdr_s, "t7")] {
+        script(s).ring_outcomes.insert(
+            id.to_string(),
+            Err(ConnectorError::Unavailable("gone".to_string())),
+        );
+    }
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: SessionState::Unknown
         }
     );
 }

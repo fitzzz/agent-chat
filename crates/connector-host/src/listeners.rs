@@ -264,13 +264,23 @@ impl Listeners {
             match states.get_mut(endpoint) {
                 None => return Offer::None,
                 Some(WakeState::Waking { retained_bell, .. }) => {
-                    let effective_mode = match retained_bell {
-                        Some((_, RingMode::IdleOrQueue)) => RingMode::IdleOrQueue,
-                        _ => mode,
-                    };
-                    *retained_bell = Some((bell, effective_mode));
+                    // A retained real wake (`IdleOrQueue`) is never replaced by an informational
+                    // `IdleOnly` notice: the notice would inherit the stronger mode and the real
+                    // request's ticket would be lost. Any other arrival takes the newest place.
+                    let keep_real_wake = mode == RingMode::IdleOnly
+                        && matches!(retained_bell, Some((_, RingMode::IdleOrQueue)));
+                    if !keep_real_wake {
+                        *retained_bell = Some((bell, mode));
+                    }
                     return Offer::Coalesced;
                 }
+                // A channel listener pushes into a session that may be mid-turn, so an `IdleOnly`
+                // notice is left to the state-checking steps instead. A `listen` tool result
+                // (`ToolResult`) only reaches an agent that is waiting, so it still takes it.
+                Some(WakeState::Parked {
+                    kind: ListenerKind::Channel,
+                    ..
+                }) if mode == RingMode::IdleOnly => return Offer::None,
                 Some(WakeState::Parked { .. }) => match states.remove(endpoint) {
                     Some(WakeState::Parked { tx, .. }) => tx,
                     _ => return Offer::None,

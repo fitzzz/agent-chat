@@ -2693,3 +2693,80 @@ async fn legacy_unanchored_sessions_mcp_pid_vs_non_pid_behavior() {
             .stopped
     );
 }
+
+/// #469: a same-peer follow-up that arrives while the turn is cooling is rung and queued by the
+/// host (Paseo `--behavior queue`). The Stop that ends the turn must not queue a second wake for
+/// it, which would start an extra, empty turn once the first wake is read.
+#[tokio::test]
+async fn cooling_follow_up_queued_by_the_host_is_not_rung_twice_at_stop() {
+    use agentchat_connector_api::DeliveryOutcome;
+
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+
+    let first = bob
+        .engine
+        .ask(&bob.me_mcp(), ask(&share.title, "First question?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    let items = release_live(&alice, 1).await;
+    assert_eq!(items[0].ticket, first.ticket);
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: first.ticket.clone(),
+                text: "done".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.engine.confined_turn(&alice.endpoint).unwrap().phase,
+        ConfinePhase::Cooling
+    );
+
+    // The host is busy finishing the turn: it queues the follow-up's wake.
+    *alice.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Queued;
+    let rings_for = |ticket: &agentchat_protocol::TaskId| {
+        alice
+            .endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, b)| b.ticket == *ticket)
+            .count()
+    };
+    let follow_up = bob
+        .engine
+        .ask(&bob.me_mcp(), ask(&share.title, "One more thing?", 0))
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || rings_for(&follow_up.ticket) == 1).await);
+
+    hook(&alice, "Stop", json!({})).await;
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rings_for(&follow_up.ticket),
+        1,
+        "the queued wake is still with the host; Stop must not queue a duplicate"
+    );
+    let items = release_live(&alice, 2).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].ticket, follow_up.ticket);
+}

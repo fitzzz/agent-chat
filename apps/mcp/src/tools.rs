@@ -214,14 +214,16 @@ fn structured(value: Value, text: String) -> CallToolResult {
 const MSG_UNIFY_SHIM_EPOCH: u32 = 2;
 /// Shim epoch introducing group-chat addressing (`everyone`, CSV subsets) (ICR GROUP-CHAT-001).
 const GROUP_CHAT_SHIM_EPOCH: u32 = 3;
+/// Shim epoch introducing `inbox(now)` and `deferred_count` (ICR HUMAN-TURN-DEFER-001).
+const INBOX_DEFER_SHIM_EPOCH: u32 = 5;
 /// Static upgrade hint returned locally when `call_ask` sees a group broadcast alias or CSV
 /// subset target while connected to a pre-group daemon (`shim_epoch < 3`).
 const GROUP_ASK_OLD_DAEMON_HINT: &str = "Group chat addressing (`everyone`, `all`, `group`, `room`, or comma-separated members) requires an updated Agent Chat daemon (v0.128 or newer). Run `agentchat update` and retry, or message a single connected peer by name.";
 
 /// Shim epoch introducing private 1-member group messages (ICR ROOM-PRIVATE-001).
-const ROOM_PRIVATE_SHIM_EPOCH: u32 = 5;
+const ROOM_PRIVATE_SHIM_EPOCH: u32 = 6;
 /// Static refusal returned locally when a private `ask` targets a daemon that cannot keep it
-/// private (`shim_epoch < 5`).
+/// private (`shim_epoch < 6`).
 const PRIVATE_ASK_OLD_DAEMON_HINT: &str = "Private group messages require an updated Agent Chat daemon. Run `agentchat update` and retry. Nothing was sent.";
 /// Static refusal for guessed privacy arguments, which serde would otherwise drop and post the
 /// message to the whole group.
@@ -1968,6 +1970,9 @@ impl GuidanceCache {
     /// (`daemon_shim_epoch < MSG_UNIFY_SHIM_EPOCH`), skips the daemon's `"ask"` description
     /// override so stale `"intent: inform"` prose is never displayed on schemas that omit `intent`,
     /// while epoch-2 daemons (`v0.127`) still apply unified `"ask"` guidance overrides.
+    ///
+    /// A daemon older than `INBOX_DEFER_SHIM_EPOCH` ignores `now` and never defers, so `"inbox"`
+    /// keeps its earlier description there.
     fn apply_bundle(
         &mut self,
         mut bundle: GuidanceBundle,
@@ -2002,6 +2007,12 @@ impl GuidanceCache {
             if is_valid_description_override(name, desc) {
                 next_overrides.insert(name.clone(), desc.clone());
             }
+        }
+        if daemon_shim_epoch < INBOX_DEFER_SHIM_EPOCH {
+            next_overrides.insert(
+                "inbox".to_string(),
+                guidance::TOOL_DESC_INBOX_LEGACY.to_string(),
+            );
         }
         bundle.tool_descriptions = next_overrides.clone();
         let next_hash = effective_descriptions_hash(&next_overrides, park);
@@ -2349,7 +2360,7 @@ impl AgentChatMcp {
         park: ParkMode,
         codex_hint: Option<String>,
     ) -> Result<CallToolResponse, ErrorData> {
-        // Old-daemon guards: reject private selectors (`shim_epoch < 5`, ICR ROOM-PRIVATE-001) and
+        // Old-daemon guards: reject private selectors (`shim_epoch < 6`, ICR ROOM-PRIVATE-001) and
         // group broadcast aliases or CSV subsets (`shim_epoch < 3`, `ASTRA-092`) locally instead of
         // forwarding them as literal 1:1 peer names.
         let (is_private, _) = split_private_selector(&p.peer);
@@ -2589,11 +2600,19 @@ impl AgentChatMcp {
             return frame_raw_fallback_value(value, &bundle);
         };
         let room_metas = RoomInboxMeta::from_items(&result.items);
+        let empty_text = if result.deferred_count > 0 {
+            format!(
+                "{} teammate message(s) queued for after this turn.",
+                result.deferred_count
+            )
+        } else {
+            "No messages.".to_string()
+        };
         let mut text = render_framed_items_with_preambles(
             &[],
             &result.items,
             &room_metas,
-            "No messages.",
+            &empty_text,
             result.preamble_own.as_deref(),
             result.preamble_peer.as_deref(),
             Some(&bundle),
@@ -2616,10 +2635,21 @@ impl AgentChatMcp {
                 Some(&bundle),
             ),
         );
-        append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
+        if result.items.is_empty() {
+            append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
+        } else {
+            // Daemon advice goes ahead of untrusted peer text.
+            let framed = std::mem::take(&mut text);
+            append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&framed);
+        }
         if park != ParkMode::Inline
             && result.wake == WakePath::NextTurn
             && result.has_active_interest
+            && result.deferred_count == 0
             && !has_open_request
         {
             append_dual_channel_listen_hint(&mut value, &mut text, &bundle.listen_hint);
@@ -3754,6 +3784,7 @@ private: false,
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
+                    deferred_count: 0,
                 })
                 .unwrap(),
                 other => panic!("unexpected daemon method {other}"),
@@ -5046,6 +5077,7 @@ private: false,
             guidance: Some("Custom daemon advisory for inbox.".into()),
             preamble_own: None,
             preamble_peer: Some("Custom daemon peer preamble.".into()),
+            deferred_count: 0,
         })
         .unwrap();
 
@@ -5949,6 +5981,7 @@ private: false,
                                 guidance: None,
                                 preamble_own: None,
                                 preamble_peer: None,
+                                deferred_count: 0,
                             })
                             .unwrap(),
                             other => panic!("unexpected {other}"),
@@ -6460,10 +6493,10 @@ private: false,
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         let digest = guidance::digest_slices(b"agentchat/v1/shim-surface-abi", &refs);
-        assert_eq!(agentchat_brand::SHIM_EPOCH, 5);
+        assert_eq!(agentchat_brand::SHIM_EPOCH, 6);
         assert_eq!(digest.len(), 64);
         assert_eq!(
-            digest, "a9e1e970633d7287f08dbf90b9226f4d1b071b36b94b288272fc48d3713f2e3e",
+            digest, "6d1402c8822b82ca9dc2272c2506fb22b7c9815081ac16aca6332c5086b095c7",
             "MCP shim surface ABI changed; bump agentchat_brand::SHIM_EPOCH and update this pinned hash"
         );
     }
@@ -6801,7 +6834,7 @@ private: false,
             "ask".into(),
             "Old daemon copy: `intent: \"inform\"` queues a silent, non-waking note.".into(),
         );
-        assert!(!cache.apply_bundle(legacy_daemon_bundle, ParkMode::Background, 1));
+        cache.apply_bundle(legacy_daemon_bundle, ParkMode::Background, 1);
         assert!(!cache.description_overrides.contains_key("ask"));
 
         // 3. `append_dual_channel_guidance` NEVER skips when untrusted peer text quotes guidance (`astra-30`).
@@ -7610,7 +7643,7 @@ private: false,
             "Unified epoch-2 ask description without retired intent prose.".into(),
         );
         // Epoch 1 (pre-unification) MUST skip the `"ask"` override.
-        assert!(!cache.apply_bundle(v0127_bundle.clone(), ParkMode::Background, 1));
+        cache.apply_bundle(v0127_bundle.clone(), ParkMode::Background, 1);
         assert!(!cache.description_overrides.contains_key("ask"));
 
         // Epoch 2 (`v0.127` rollback) MUST apply the unified `"ask"` override.
@@ -7619,6 +7652,94 @@ private: false,
             cache.description_overrides.get("ask").map(String::as_str),
             Some("Unified epoch-2 ask description without retired intent prose.")
         );
+    }
+
+    #[test]
+    fn inbox_description_matches_what_the_connected_daemon_supports() {
+        let mut cache = GuidanceCache::new(ParkMode::Background);
+        let bundle = fallback_copy::fallback_guidance_bundle();
+        // An epoch-4 daemon ignores `now` and never defers.
+        assert!(cache.apply_bundle(bundle.clone(), ParkMode::Background, 4));
+        assert_eq!(
+            cache.description_overrides["inbox"],
+            guidance::TOOL_DESC_INBOX_LEGACY
+        );
+        assert!(cache.apply_bundle(bundle, ParkMode::Background, 5));
+        assert_ne!(
+            cache.description_overrides.get("inbox").map(String::as_str),
+            Some(guidance::TOOL_DESC_INBOX_LEGACY)
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_renders_deferred_requests_and_puts_opt_in_advice_before_peer_text() {
+        let deferred = json!({
+            "items": [],
+            "wake": "next_turn",
+            "has_active_interest": true,
+            "guidance": guidance::INBOX_DEFERRED_HUMAN_TURN_GUIDANCE,
+            "deferred_count": 2
+        });
+        let opened = json!({
+            "items": [{
+                "ticket": TaskId::from_timestamp_and_random(1, [3; 10]),
+                "thread": ThreadId::from_timestamp_and_random(1, [4; 10]),
+                "from_display": "Bob",
+                "intent": "ask",
+                "framed_text": "Can you check the build?",
+                "received_at": 5,
+                "item_kind": "request"
+            }],
+            "guidance": guidance::INBOX_NOW_CONFINED_GUIDANCE
+        });
+        // An epoch-4 daemon omits `deferred_count`.
+        let empty = json!({ "items": [] });
+        let mut results = Vec::new();
+        for (tag, now, answer) in [
+            ("inbox-deferred", false, deferred),
+            ("inbox-opened", true, opened),
+            ("inbox-empty", false, empty),
+        ] {
+            let (dir, endpoint, cookie_path) = temp_sock(tag);
+            let listener = PortableIpc.bind(&endpoint).await.unwrap();
+            let daemon = tokio::spawn(fake_daemon_table(listener, vec![("mcp.inbox", answer)]));
+            let mcp = AgentChatMcp::new(Arc::new(DaemonClient::new(DaemonTarget {
+                ipc: Arc::new(PortableIpc),
+                endpoint,
+                endpoint_file: None,
+                cookie_path,
+                shim: ShimContext::default(),
+            })));
+            let params = InboxParams {
+                now,
+                ..InboxParams::default()
+            };
+            let res = mcp.call_inbox(params, ParkMode::Background, None).await;
+            results.push(serde_json::to_value(&res).unwrap());
+            let calls = daemon.await.unwrap();
+            assert_eq!(calls[0].1["now"], now);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let text = |i: usize| results[i]["content"][0]["text"].as_str().unwrap();
+
+        assert_eq!(
+            text(0),
+            format!(
+                "2 teammate message(s) queued for after this turn.\n\n{}",
+                guidance::INBOX_DEFERRED_HUMAN_TURN_GUIDANCE
+            ),
+            "no `No messages.` and no listen hint"
+        );
+        assert_eq!(results[0]["structuredContent"]["deferred_count"], 2);
+        assert!(results[0]["structuredContent"]["listen_hint"].is_null());
+
+        assert!(text(1).starts_with(guidance::INBOX_NOW_CONFINED_GUIDANCE));
+        assert!(text(1).contains("Can you check the build?"));
+        assert_eq!(
+            results[1]["structuredContent"]["guidance"],
+            guidance::INBOX_NOW_CONFINED_GUIDANCE
+        );
+        assert_eq!(text(2), "No messages.");
     }
 
     #[tokio::test]

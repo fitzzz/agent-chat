@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    CAP_MESSAGE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams,
-    HelloResult, IPC_VERSION, ShimContext,
+    CAP_INBOX_DEFER_V1, CAP_MESSAGE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo,
+    ClientKind, HelloParams, HelloResult, IPC_VERSION, ShimContext,
 };
 use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
 use agentchat_platform_portable::{
@@ -180,11 +180,14 @@ pub fn cli_client_build() -> ClientBuildInfo {
     ClientBuildInfo {
         release: agentchat_brand::RELEASE_VERSION.to_string(),
         shim_epoch: agentchat_brand::SHIM_EPOCH,
-        capabilities: vec![
-            CAP_MESSAGE_V1.to_string(),
-            CAP_ROOM_V1.to_string(),
-            CAP_ROOM_PRIVATE_V1.to_string(),
-        ],
+        capabilities: [
+            CAP_MESSAGE_V1,
+            CAP_ROOM_V1,
+            CAP_INBOX_DEFER_V1,
+            CAP_ROOM_PRIVATE_V1,
+        ]
+        .map(str::to_string)
+        .to_vec(),
     }
 }
 
@@ -1074,6 +1077,7 @@ mod tests {
         assert!(build.capabilities.iter().any(|c| c == CAP_ROOM_V1));
         assert!(build.capabilities.iter().any(|c| c == CAP_MESSAGE_V1));
         assert!(build.capabilities.iter().any(|c| c == "room_private_v1"));
+        assert!(build.capabilities.iter().any(|c| c == CAP_INBOX_DEFER_V1));
 
         let dir = tempfile::tempdir().unwrap();
         let endpoint = dir

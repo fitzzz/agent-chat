@@ -8,6 +8,7 @@ verified_oses = ["linux"]
 verified_date = "2026-12-10"
 evidence = [
   "paseo ls -g --json and send --behavior steer --no-wait --json verified on Linux 0.20.3",
+  "source-verified in 0.20.3 bundled code (2026-12-22, Fitz #469): ls --background lists background agents; ls --json reports provider as <provider>/<model>; a caller without PASEO_AGENT_ID is a person, and a refused person-steer replaces the running turn",
   "$PASEO_HOME/paseo.pid fallback used for kernel ancestry merging",
 ]
 
@@ -23,14 +24,16 @@ pid_file = "$PASEO_HOME/paseo.pid"
 env_allowlist = ["PATH", "HOME", "USERPROFILE", "APPDATA", "LANG", "XDG_CONFIG_HOME", "PASEO_HOME"]
 commands = [
   "paseo --version",
+  "paseo ls -g --background --json",
   "paseo ls -g --json",
   "paseo send --behavior steer --no-wait --json <id> <text>",
+  "paseo send --behavior queue --no-wait --json <id> <text>",
   "paseo logs <id> --json",
 ]
 
 [follow_ups]
 notices = [
   "Prefer bundled headless <appdir>/resources/bin/paseo over Electron AppRun to avoid headless crashes and startup log noise on stdout.",
-  "Always pass explicit --behavior steer --no-wait --json because external callers without PASEO_AGENT_ID default to interrupt.",
+  "Always pass an explicit --behavior (never interrupt) with --no-wait --json: external callers without PASEO_AGENT_ID default to interrupt. Use steer only for providers that steer natively (claude, codex, pi, opencode); use queue for every other provider, idle or busy, because a refused person-steer replaces the running turn.",
   "After upgrading Antigravity (`agy update`), refresh Antigravity in Paseo (Settings -> Providers -> Antigravity -> Refresh) and run `paseo daemon restart` when idle so long-running `agy acp` processes pick up the new binary and eager MCP tools while preserving chat history via ACP session resume.",
 ]

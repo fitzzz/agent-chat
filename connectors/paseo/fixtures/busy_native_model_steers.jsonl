@@ -1,0 +1,4 @@
+{"scenario":"busy_native_model_steers","op":"ring","session":"agent-3","expect":{"outcome":"delivered"}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--background","--json"]},"result":[{"id":"agent-3","title":"api","status":"running","provider":"codex/gpt-6.2-sol","cwd":"/work/api"}]}
+# `paseo ls --json` reports `<provider>/<model>` once a model is chosen; Codex steers natively.
+{"door":"cli","method":"send","params":{"args":["send","--behavior","steer","--no-wait","--json","agent-3","${DOORBELL}"]},"result":{"deliveryStatus":"steered"}}

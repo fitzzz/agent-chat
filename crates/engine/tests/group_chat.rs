@@ -3384,6 +3384,56 @@ async fn fitz_1a_group_room_workspace_actions_tripwires_dlp_catchup_and_clamps()
 // disconnected (never "left"), and the member catches up when the session comes back.
 // =================================================================================================
 
+/// ICR HUMAN-TURN-DEFER-001: a group post nobody has to answer waits for the user's turn like any
+/// other request, and still gets its own turn on a harness that cannot be woken.
+#[tokio::test]
+async fn reply_optional_group_post_opens_after_the_human_turn_without_a_wake_path() {
+    let world = World::new();
+    let ((fitz, _rf), (kris, _rk), (lum, _rl), _url, _kc, _lc) =
+        setup_three_party_group(&world, "Deferral Room").await;
+    for node in [&fitz, &kris, &lum] {
+        prove_hook(node).await;
+    }
+    drain_notices(&kris, 9_000).await;
+    *kris.endpoints.wake_path_override.lock().unwrap() =
+        Some(agentchat_ipc_contract::WakePath::NextTurn);
+    hook(&kris, "Stop", json!({})).await;
+    hook(
+        &kris,
+        "UserPromptSubmit",
+        json!({ "prompt": "Fix the build" }),
+    )
+    .await;
+
+    fitz.engine
+        .ask(&room_mcp(&fitz), ask("everyone", "Deploying at noon", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || !kris
+            .engine
+            .queued_live_tickets(&kris.endpoint)
+            .is_empty())
+        .await
+    );
+    let ticket = kris.engine.queued_live_tickets(&kris.endpoint)[0].clone();
+    assert!(
+        !kris
+            .endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, b)| b.ticket == ticket)
+    );
+    let stop = hook(&kris, "Stop", json!({})).await;
+    assert_eq!(stop["decision"], "block");
+    assert_eq!(stop["ticket"], json!(ticket));
+    let items = release_inbox(&kris, 9_100).await.items;
+    assert!(items.iter().any(|i| i.ticket == ticket));
+    assert!(kris.engine.confined_turn(&kris.endpoint).is_some());
+}
+
 fn group_member<'a>(
     node_groups: &'a [agentchat_ipc_contract::GroupChatSummary],
     handle: &str,
@@ -3568,4 +3618,195 @@ where
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+// =================================================================================================
+// Fix B (#469): an informational room notice never disturbs a busy turn: it rings `IdleOnly`.
+// =================================================================================================
+
+#[tokio::test]
+async fn room_notices_ring_idle_only() {
+    use agentchat_connector_api::RingMode;
+    use agentchat_policy::DoorbellKind;
+
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (_lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Ops Team Bot Room").await;
+    // Lum joining made the room active: the host and Kris each got a "joined" notice.
+    for node in [&fitz, &kris] {
+        let rung = || {
+            node.endpoints
+                .ring_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+        };
+        assert!(eventually(3_000, rung).await, "{} must be rung", node.name);
+        let modes = node.endpoints.ring_log.lock().unwrap().clone();
+        let notices: Vec<_> = modes
+            .iter()
+            .filter(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+            .collect();
+        assert!(
+            !notices.is_empty(),
+            "{} must be told about the join",
+            node.name
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|(_, _, mode)| *mode == RingMode::IdleOnly),
+            "room notices must ring IdleOnly on {}: {notices:?}",
+            node.name
+        );
+    }
+}
+
+/// Lum leaves the three-party room; returns once Fitz (the host) was rung for the leave notice.
+async fn lum_leaves_and_fitz_is_rung(fitz: &Node, lum: &Node) {
+    use agentchat_policy::DoorbellKind;
+    let notices_before = |n: &Node| {
+        n.endpoints
+            .ring_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+            .count()
+    };
+    let before = notices_before(fitz);
+    lum.engine
+        .close_session(
+            &room_mcp(lum),
+            CloseParams {
+                peer: None,
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || notices_before(fitz) > before).await,
+        "the host must be rung for the leave notice"
+    );
+}
+
+/// #469: a room notice refused by a busy session stays readable on the next `inbox` call, but a
+/// parked Claude channel listener is not pushed the notice into the running turn.
+#[tokio::test]
+async fn refused_room_notice_stays_readable_but_is_not_pushed_down_a_channel() {
+    use agentchat_connector_api::{DeliveryOutcome, SessionState};
+    use agentchat_ipc_contract::{ListenerKind, WaitParams, WaitResult};
+
+    let world = World::new();
+    let ((fitz, _r1), (_kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Busy Host Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    *fitz.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Refused {
+        state: SessionState::Busy,
+    };
+
+    let engine = fitz.engine.clone();
+    let caller = room_mcp(&fitz);
+    let channel = tokio::spawn(async move {
+        engine
+            .wait(
+                &caller,
+                ConnId(900),
+                None,
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::Channel,
+                    max_wait_s: 3,
+                    include_notes: false,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lum_leaves_and_fitz_is_rung(&fitz, &lum).await;
+    let pushed = tokio::time::timeout(Duration::from_millis(600), channel).await;
+    match pushed {
+        Err(_) => {}
+        Ok(res) => {
+            let res = res.unwrap();
+            assert!(
+                !matches!(res, Ok((WaitResult::Ready { .. }, _))),
+                "a refused notice must not be pushed down the channel: {res:?}"
+            );
+        }
+    }
+
+    let read = eventually_inbox_items(&fitz, 20, |items| {
+        items.iter().any(|i| {
+            i.item_kind == Some(InboxItemKind::DaemonNotice) && i.framed_text.contains("left")
+        })
+    })
+    .await;
+    assert!(
+        !read.items.is_empty(),
+        "the notice is read on the next inbox call"
+    );
+}
+
+/// #469: a notice the session only queued has not woken anyone, so it never holds back the wake
+/// for a real question that arrives right after it.
+#[tokio::test]
+async fn queued_room_notice_does_not_hold_back_a_real_question() {
+    use agentchat_connector_api::DeliveryOutcome;
+    use agentchat_policy::DoorbellKind;
+
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Queued Notice Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    *fitz.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Queued;
+    lum_leaves_and_fitz_is_rung(&fitz, &lum).await;
+
+    let questions = |n: &Node| {
+        n.endpoints
+            .ring_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind, _)| *kind != DoorbellKind::NoteAvailable)
+            .count()
+    };
+    let before = questions(&fitz);
+    kris.engine
+        .ask(
+            &room_mcp(&kris),
+            ask("Fitz", "Can you check the deploy window?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || questions(&fitz) > before).await,
+        "the real question must ring even though a queued notice is unread"
+    );
+}
+
+/// #469: a parked member's daemon restarting re-announces its capabilities to every room it is
+/// in, but never to one whose session went away: the host must not be told it reconnected.
+#[tokio::test]
+async fn daemon_restart_does_not_falsely_reconnect_a_parked_member() {
+    let world = World::new();
+    let ((fitz, _r1), (mut kris, _r2), (_lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Parked Restart Room").await;
+    let _ = drain_notices(&fitz, 700).await;
+
+    hook(&kris, "SessionEnd", json!({})).await;
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
+    let _ = drain_notices(&fitz, 710).await;
+
+    world.restart(&mut kris).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = drain_notices(&fitz, 720).await;
+    assert!(
+        !notice_with(&after, &["@kb (Kris)", "reconnected"]),
+        "a restart must not announce a parked member as reconnected: {after:?}"
+    );
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
 }

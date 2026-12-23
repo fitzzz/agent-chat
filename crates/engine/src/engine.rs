@@ -52,6 +52,8 @@ pub const SERVER_URL_FILE: &str = "server_url";
 
 /// Tainted-turn lease lifetime after `ApproveLive` (bounded in time and turns).
 pub const TAINTED_LEASE_S: u64 = 15 * 60;
+/// First shim epoch that suppresses `notifications/tools/list_changed` for Antigravity.
+const AGY_LIST_CHANGED_FIX_EPOCH: u32 = 4;
 /// Outbox retry base delay.
 pub const RETRY_BASE_S: u64 = 5;
 /// Outbox retry ceiling.
@@ -103,9 +105,6 @@ pub const MAX_TRACKED_THREADS: usize = 4_096;
 const DIRTY_SESSION_MODES_KEY: &str = "agentchat/dirty-session-modes";
 const PENDING_SERVER_STOPS_KEY: &str = "agentchat/pending-server-stops";
 const HOLD_DRAFTS_SECRET_KEY: &str = "agentchat/hold-drafts";
-/// First `SHIM_EPOCH` whose shims suppress `notifications/tools/list_changed` for Antigravity.
-/// Pinned: comparing against the current epoch would flag every healthy shim after each bump.
-const AGY_LIST_CHANGED_SAFE_SHIM_EPOCH: u32 = 4;
 
 /// Strips ANSI/C1 escapes (CSI, OSC, DCS, SOS, PM, APC), ASCII/Unicode control chars,
 /// BiDi override characters, zero-width formatters, and invisible Unicode Tag characters
@@ -548,6 +547,9 @@ impl fmt::Debug for PendingRedeem {
 pub(crate) enum RingLedgerOutcome {
     Outcome(DeliveryOutcome),
     Coalesced,
+    /// Suppressed: the endpoint runs a human turn and the request opens after it (ICR
+    /// HUMAN-TURN-DEFER-001). Nothing was recorded, so the later wake is not a retry.
+    DeferredForHumanTurn,
 }
 
 /// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag + optional request task).
@@ -707,6 +709,11 @@ pub struct State {
     pub legacy_no_answer_holds: Vec<(HoldId, Cleared<HeldRequest>)>,
     /// Tasks whose wake attempt crashed (`dispatching` -> `DeliveryUncertain`); never rung twice (ES-02).
     pub uncertain_ring_tasks: BTreeSet<TaskId>,
+    /// Live tickets whose last wake a host or listener queued (it still holds the wake and will
+    /// release it when the session goes idle). The next `ring_next_live` skips each once instead
+    /// of queuing a duplicate that would start a second, empty turn (#469). In memory only: a
+    /// restarted daemon rings again.
+    pub queued_live_wakes: BTreeSet<TaskId>,
     /// Envelopes currently persisted in `pending-inbox` awaiting completion/retry (ES-01, ES-03).
     pub pending_inbox_ids: BTreeSet<EnvelopeId>,
     /// Loopback envelopes currently persisted in `pending-loopback` awaiting completion/retry (ES-01, ES-03).
@@ -744,6 +751,14 @@ pub struct State {
     /// (ephemeral; used to detect queued human turns in harnesses like Antigravity that omit
     /// `UserPromptSubmit` and keep incrementing `invocationNum` without firing `Stop`).
     pub last_user_input_hashes: BTreeMap<EndpointId, [u8; 32]>,
+    /// Who started the turn each endpoint is running (ephemeral, ICR HUMAN-TURN-DEFER-001).
+    pub turn_origins: BTreeMap<EndpointId, crate::human_turn::EndpointTurnOrigin>,
+    /// Wakes dispatched by the daemon whose prompt hook has not arrived yet (ephemeral).
+    pub pending_peer_wakes: BTreeMap<EndpointId, crate::human_turn::PendingPeerWake>,
+    /// Wakes owed to endpoints whose human turn ended with requests waiting (ephemeral).
+    pub post_human_wakes: BTreeMap<EndpointId, crate::human_turn::PostHumanWake>,
+    /// Last [`crate::live::ConfinedTurn::generation`] handed out.
+    pub confined_turn_generation: u64,
     /// Endpoints that ever proved a harness hook in this daemon run. Losing that proof fails
     /// closed instead of falling back to host-delegated confinement.
     pub hooked_endpoints: BTreeSet<EndpointId>,
@@ -1655,8 +1670,8 @@ impl Engine {
     }
 
     /// `true` iff a connected MCP shim is an older Antigravity build predating client-side
-    /// `notifications/tools/list_changed` suppression (`AC134-18`,
-    /// [`AGY_LIST_CHANGED_SAFE_SHIM_EPOCH`]).
+    /// `notifications/tools/list_changed` suppression (`AC134-18`). Pinned to the epoch that
+    /// shipped the fix, so later `SHIM_EPOCH` bumps never flag healthy shims.
     #[must_use]
     pub fn is_legacy_antigravity_shim(
         harness: Option<&str>,
@@ -1669,7 +1684,7 @@ impl Engine {
                 || lower.contains("antigravity")
                 || lower.contains("jetski")
         });
-        is_agy && client_build.is_some_and(|b| b.shim_epoch < AGY_LIST_CHANGED_SAFE_SHIM_EPOCH)
+        is_agy && client_build.is_some_and(|b| b.shim_epoch < AGY_LIST_CHANGED_FIX_EPOCH)
     }
 
     /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`.
@@ -1737,8 +1752,9 @@ impl Engine {
         let tool_descriptions = if is_legacy_antigravity_shim {
             BTreeMap::new()
         } else {
-            agentchat_policy::guidance::tool_descriptions_for(
+            agentchat_policy::guidance::tool_descriptions_for_caps(
                 caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1),
+                caller.has_capability(agentchat_ipc_contract::CAP_INBOX_DEFER_V1),
                 caller.has_capability(agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1),
             )
         };
@@ -2347,6 +2363,19 @@ impl Engine {
         endpoint: &EndpointId,
         doorbell: Cleared<Doorbell>,
     ) -> Result<RingLedgerOutcome, EngineError> {
+        self.ring_with_ledger_mode(task, endpoint, doorbell, RingMode::IdleOrQueue)
+            .await
+    }
+
+    /// [`Engine::ring_with_ledger_detailed`] with an explicit [`RingMode`]. The single place that
+    /// keeps an unsolicited `LiveQuestion` doorbell out of a human turn, whichever path rang it.
+    pub(crate) async fn ring_with_ledger_mode(
+        &self,
+        task: &TaskId,
+        endpoint: &EndpointId,
+        doorbell: Cleared<Doorbell>,
+        mode: RingMode,
+    ) -> Result<RingLedgerOutcome, EngineError> {
         let ep_lock = self.endpoint_ring_lock(endpoint);
         let _ep_guard = ep_lock.lock().await;
         let kind = doorbell.get().kind;
@@ -2357,8 +2386,12 @@ impl Engine {
         );
         let guard_admits_live = self.guard_status(endpoint).admits_live();
         let now = self.now();
+        let is_live_question = kind == agentchat_policy::DoorbellKind::LiveQuestion;
         {
             let st = self.state();
+            if is_live_question && st.holds_live_wake(endpoint, now) {
+                return Ok(RingLedgerOutcome::DeferredForHumanTurn);
+            }
             if st.uncertain_ring_tasks.contains(task) {
                 return Ok(RingLedgerOutcome::Outcome(DeliveryOutcome::Uncertain));
             }
@@ -2381,20 +2414,30 @@ impl Engine {
             .store
             .begin_ring_attempt(task, endpoint, self.now())
             .await?;
-        let outcome = self
-            .inner
-            .endpoints
-            .ring(endpoint, doorbell, RingMode::IdleOrQueue)
-            .await;
+        let bell_text = is_live_question.then(|| doorbell.get().render());
+        // Before the ring: the prompt hook can arrive while the connector is still answering.
+        if let Some(text) = bell_text.as_deref() {
+            self.arm_peer_wake(endpoint, Some(text), false);
+        }
+        let outcome = self.inner.endpoints.ring(endpoint, doorbell, mode).await;
+        if let Some(text) = bell_text.as_deref()
+            && !matches!(outcome, Ok(DeliveryOutcome::Delivered { .. }))
+        {
+            self.disarm_peer_wake(endpoint, text);
+        }
         // Stamp `last_wake_ring_at` ONLY on real `Delivered` / `Queued` wakes — NEVER on
         // `Refused`, `Uncertain`, or `Err` (`F-10`).
         if matches!(
             outcome,
             Ok(DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)
         ) {
-            self.state()
-                .last_wake_ring_at
-                .insert(endpoint.clone(), self.now());
+            let mut st = self.state();
+            st.last_wake_ring_at.insert(endpoint.clone(), self.now());
+            if is_live_question && matches!(outcome, Ok(DeliveryOutcome::Queued)) {
+                st.queued_live_wakes.insert(task.clone());
+            } else {
+                st.queued_live_wakes.remove(task);
+            }
         }
         let (status, outcome) = match outcome {
             Ok(DeliveryOutcome::Delivered { native_turn }) => (
@@ -2440,7 +2483,9 @@ impl Engine {
             .await?
         {
             RingLedgerOutcome::Outcome(outcome) => Ok(outcome),
-            RingLedgerOutcome::Coalesced => Ok(DeliveryOutcome::Queued),
+            RingLedgerOutcome::Coalesced | RingLedgerOutcome::DeferredForHumanTurn => {
+                Ok(DeliveryOutcome::Queued)
+            }
         }
     }
 

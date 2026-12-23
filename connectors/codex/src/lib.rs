@@ -738,6 +738,13 @@ impl CodexConnector {
         options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         if let Some(thread_id) = session.0.strip_prefix(QUEUE_PREFIX) {
+            // The standalone queue CLI cannot see whether the thread is mid-turn, so an
+            // `IdleOnly` wake is not owed (#469).
+            if options.mode == RingMode::IdleOnly {
+                return Ok(DeliveryOutcome::Refused {
+                    state: SessionState::Unknown,
+                });
+            }
             return self.ring_queue_cli(thread_id, doorbell).await;
         }
         self.require_socket(session)?;
@@ -2199,6 +2206,27 @@ mod tests {
             discovered[0].metadata
         );
         assert!(sock_replay.observed().is_empty());
+
+        // The queue CLI cannot see whether the thread is mid-turn: an `IdleOnly` notice is
+        // refused without running it (#469).
+        let out = c
+            .ring_doorbell(
+                &discovered[0].native_id,
+                &bell,
+                RingOptions {
+                    mode: RingMode::IdleOnly,
+                    ..RingOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+        assert!(cli_replay.observed().is_empty());
 
         let out = c
             .ring_doorbell(&discovered[0].native_id, &bell, RingOptions::default())

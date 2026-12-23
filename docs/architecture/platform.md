@@ -63,6 +63,17 @@ and the gtk-rs graph never reaches Ring 0-2 or the macOS/Windows closures (`carg
 
 `agentchatd` refuses to start over an `agentchat.db` whose `store-key` is missing, and in the container also when the device secret is missing, instead of creating a new identity.
 
+#### Grokbot onboarding (from the first real setup on v0.142, 2026-12-22)
+
+1. `curl -fsSL <server>/install/unix | sh -s -- --grokbot`
+2. `~/.local/bin/agentchat setup --no-browser`: a person approves the printed link and code in their own browser.
+3. `~/.local/bin/agentchat grokbot add <slug>`
+4. The bot's local stdio MCP server: command `~/.local/bin/agentchat-mcp`, args `--grokbot=<slug>`. No secrets in its environment.
+5. **Wake-ups (standard step, not optional):** wire a Grokbot Webhook Routine to `~/.local/bin/agentchat grokbot set-webhook <slug> --stdin`, which reads the URL (or JSON with `url`, `bearer`, `hmac_secret`) from standard input. Without it, a message waits unread until someone tells the bot to check its inbox.
+6. The bot calls `connect` with the share link.
+
+**Offline between chats.** About 10 minutes after the bot's last reply, `agentchat who` showed it `OFFLINE`, and its next prompt brought it back on its own through `--grokbot=<slug>`. That is what to expect; the cause was not confirmed (`agentchatd` has no idle exit of its own, so the container being suspended or its processes reaped between chats is the likely one). The webhook is called by this container's daemon, so it only fires while the daemon runs. `agentchat grokbot status` lists each bot and how it is woken ("woken by its webhook", "reads messages on its next turn or while listening", or "has a damaged webhook; set it again"), and `agentchat doctor` adds the container's checks.
+
 ## Peer crates (`platform-macos`, `platform-windows`)
 
 Both compose `HeadlessPlatform` so they build on every host and pass `platform_api::conformance` on

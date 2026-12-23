@@ -49,7 +49,7 @@ use crate::review::{Action, ReviewMode, ReviewState};
 
 /// First `daemon_build.shim_epoch` whose daemon delivers private group messages
 /// (ICR ROOM-PRIVATE-001).
-const ROOM_PRIVATE_SHIM_EPOCH: u32 = 5;
+const ROOM_PRIVATE_SHIM_EPOCH: u32 = 6;
 /// Shown when the local daemon is too old to send a private group message.
 const PRIVATE_ASK_OLD_DAEMON_HINT: &str = "Private group messages require an updated Agent Chat daemon. Run `agentchat update` and retry. Nothing was sent.";
 
@@ -855,9 +855,21 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
 fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(), CliError> {
     let result: InboxResult = serde_json::from_value(value.clone())
         .map_err(|e| CliError::Daemon(format!("unexpected inbox result: {e}")))?;
-    if result.items.is_empty() {
+    if result.items.is_empty() && result.deferred_count == 0 {
         writeln!(out, "No messages.").map_err(io_err)?;
         return Ok(());
+    }
+    if result.deferred_count > 0 {
+        writeln!(
+            out,
+            "{} teammate message(s) queued for after this turn.",
+            result.deferred_count
+        )
+        .map_err(io_err)?;
+    }
+    // Daemon advice first, so it is never mistaken for part of a peer message.
+    if let Some(guidance) = result.guidance.as_deref() {
+        writeln!(out, "{}", sanitize_cli_notice(guidance)).map_err(io_err)?;
     }
     for item in result.items {
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
@@ -902,6 +914,7 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
 async fn inbox_with_client(
     client: &DaemonClient,
     limit: Option<u32>,
+    now: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CliError> {
     let value: Value = client
@@ -911,6 +924,7 @@ async fn inbox_with_client(
                 limit,
                 include_notes: false,
                 ticket: None,
+                now,
             },
         )
         .await
@@ -918,10 +932,10 @@ async fn inbox_with_client(
     render_inbox_value(&value, out)
 }
 
-pub async fn inbox(target: &Target, limit: Option<u32>) -> Result<(), CliError> {
+pub async fn inbox(target: &Target, limit: Option<u32>, now: bool) -> Result<(), CliError> {
     let client = connect(target, None).await?;
     let mut out = std::io::stdout();
-    inbox_with_client(&client, limit, &mut out).await
+    inbox_with_client(&client, limit, now, &mut out).await
 }
 
 /// Reads the answer to `daemon.doctor {"unread": true}`.
@@ -4300,6 +4314,21 @@ mod tests {
             "Posted to Business Automation Plan: @kb (Kris), @lum (Lum)"
         );
 
+        // Requests held for after the user's turn: a count and advice, never "No messages."
+        let mut deferred_out = Vec::new();
+        render_inbox_value(
+            &json!({ "items": [], "deferred_count": 2, "guidance": "Wait for your own turn." }),
+            &mut deferred_out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(deferred_out).unwrap(),
+            "2 teammate message(s) queued for after this turn.\nWait for your own turn.\n"
+        );
+        let mut empty_out = Vec::new();
+        render_inbox_value(&json!({ "items": [], "guidance": "x" }), &mut empty_out).unwrap();
+        assert_eq!(String::from_utf8(empty_out).unwrap(), "No messages.\n");
+
         // inbox with group item and 1:1 item
         let tk2 = agentchat_protocol::TaskId::from_timestamp_and_random(22, [7; 10]);
         let mut inbox_out = Vec::new();
@@ -4541,7 +4570,7 @@ mod tests {
             "mode": "ask_me_first", "wakes_by_itself": true, "wake": "native",
             "has_active_interest": true, "group_capable": true
         });
-        for (epoch, sends_private) in [(None, false), (Some(4), false), (Some(5), true)] {
+        for (epoch, sends_private) in [(None, false), (Some(5), false), (Some(6), true)] {
             let (dir, endpoint) = temp_endpoint("share-gate");
             let listener = PortableIpc.bind(&endpoint).await.unwrap();
             let result = result.clone();
@@ -4652,11 +4681,13 @@ mod tests {
         for (epoch, peer, sent) in [
             (None, "private:Kris", false),
             (Some(4), "private:Kris", false),
-            (Some(4), "AOS/private:Kris", false),
-            (Some(5), "private:Kris", true),
+            // v0.143 is at epoch 5 for another feature and has no private messages.
+            (Some(5), "private:Kris", false),
+            (Some(5), "AOS/private:Kris", false),
             (Some(6), "private:Kris", true),
+            (Some(7), "private:Kris", true),
             (None, "Kris", true),
-            (Some(4), "everyone", true),
+            (Some(5), "everyone", true),
         ] {
             let (dir, endpoint) = temp_endpoint("ask-gate");
             let listener = PortableIpc.bind(&endpoint).await.unwrap();

@@ -138,6 +138,60 @@ pub mod reasons {
     pub const NEW_TRUST_BLOCKED: &str =
         "Sharing or connecting sessions is blocked during a peer turn.";
     pub const UNKNOWN_AGENTCHAT_TOOL: &str = "Unknown Agent Chat tool during a peer turn.";
+
+    /// Every denial reason above, in declaration order.
+    pub const ALL: &[&str] = &[
+        SELF_PROTECTED_PATH,
+        SELF_PROTECTED_COMMAND,
+        PATH_OUTSIDE_WORKSPACE,
+        ASK_WHILE_ANSWERING,
+        ASK_THIRD_PEER,
+        NEW_TRUST_BLOCKED,
+        UNKNOWN_AGENTCHAT_TOOL,
+    ];
+
+    macro_rules! human_turn {
+        ($base:literal) => {
+            concat!(
+                $base,
+                " Peer content was read in this human turn, so peer-turn fences stay active until this turn finishes; reply to your user and stop, then continue in the next turn."
+            )
+        };
+    }
+
+    const HUMAN_SELF_PROTECTED_PATH: &str = human_turn!(
+        "Agent Chat blocks changes to agent, daemon, shell, and credential settings during a peer turn."
+    );
+    const HUMAN_SELF_PROTECTED_COMMAND: &str = human_turn!(
+        "Agent Chat blocks commands that touch its own approvals, trust, or settings during a peer turn."
+    );
+    const HUMAN_PATH_OUTSIDE_WORKSPACE: &str =
+        human_turn!("That path is outside the shared workspace or is protected.");
+    const HUMAN_ASK_WHILE_ANSWERING: &str =
+        human_turn!("Answer the current peer request with `reply` before asking anyone else.");
+    const HUMAN_ASK_THIRD_PEER: &str =
+        human_turn!("During a peer turn you can only ask the same connected peer.");
+    const HUMAN_NEW_TRUST_BLOCKED: &str =
+        human_turn!("Sharing or connecting sessions is blocked during a peer turn.");
+    const HUMAN_UNKNOWN_AGENTCHAT_TOOL: &str =
+        human_turn!("Unknown Agent Chat tool during a peer turn.");
+
+    /// Denial reason for a confined turn that the user opened inside their own turn (ICR
+    /// HUMAN-TURN-DEFER-001): the same specific reason, plus why the fence is up and when it
+    /// lifts. Unknown reasons are returned unchanged.
+    #[must_use]
+    pub fn human_turn_reason(base: &'static str) -> &'static str {
+        match base {
+            SELF_PROTECTED_PATH => HUMAN_SELF_PROTECTED_PATH,
+            SELF_PROTECTED_COMMAND => HUMAN_SELF_PROTECTED_COMMAND,
+            PATH_OUTSIDE_WORKSPACE => HUMAN_PATH_OUTSIDE_WORKSPACE,
+            ASK_WHILE_ANSWERING => HUMAN_ASK_WHILE_ANSWERING,
+            ASK_THIRD_PEER => HUMAN_ASK_THIRD_PEER,
+            NEW_TRUST_BLOCKED => HUMAN_NEW_TRUST_BLOCKED,
+            UNKNOWN_AGENTCHAT_TOOL => HUMAN_UNKNOWN_AGENTCHAT_TOOL,
+            other => other,
+        }
+    }
 }
 
 const AGENTCHAT_MCP_PREFIXES: &[&str] = &[
@@ -607,6 +661,8 @@ const PROTECTED_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
     "close",
     "unshare",
     "disconnect",
+    // A forged `agentchat hook <harness> UserPromptSubmit` would end the peer turn's confinement.
+    "hook",
 ];
 
 /// Known safe read-only `agentchat` CLI subcommands (first positional arg).
@@ -2735,6 +2791,59 @@ mod tests {
             panic!("codex patch must escalate in read-only");
         };
         assert_eq!(p.target.as_deref(), Some("src/a.rs"));
+    }
+
+    #[test]
+    fn forged_harness_hooks_are_hard_denied_under_every_capability() {
+        for cmd in [
+            "agentchat hook claude UserPromptSubmit </dev/null",
+            "/home/u/.local/bin/agentchat hook codex Stop",
+            "agentchat --title x hook agy PreInvocation",
+            "agentchat --endpoint /tmp/s HOOK claude Stop",
+            "sh -c \"agentchat hook claude Stop\"",
+            "echo '{}' | env FOO=1 agentchat hook claude UserPromptSubmit",
+        ] {
+            for harness in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {
+                let tool = if harness == HarnessKind::Agy {
+                    "run_command"
+                } else {
+                    "Bash"
+                };
+                let input = json!({ "command": cmd });
+                for verdict in [
+                    act(harness, tool, &input, true),
+                    ro(harness, tool, &input, true),
+                ] {
+                    assert_eq!(
+                        verdict,
+                        ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND),
+                        "{harness:?} {cmd}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn human_turn_reasons_keep_the_specific_denial_and_stay_plain_text() {
+        let mut seen = std::collections::BTreeSet::new();
+        for base in reasons::ALL {
+            let reason = reasons::human_turn_reason(base);
+            assert!(reason.starts_with(base), "{reason}");
+            assert!(
+                reason.len() > base.len(),
+                "{base} has no human-turn wording"
+            );
+            assert!(
+                reason.is_ascii() && !reason.contains(['{', '}']),
+                "{reason}"
+            );
+            assert!(seen.insert(reason));
+        }
+        assert_eq!(
+            reasons::human_turn_reason("something else"),
+            "something else"
+        );
     }
 
     #[test]

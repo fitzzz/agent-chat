@@ -324,7 +324,7 @@ fn visibility_lowers_into_the_selector_and_never_reaches_ipc() {
 
 #[tokio::test]
 async fn refused_privacy_args_make_zero_daemon_calls() {
-    let (client, calls, dir) = spawn_daemon("guard", 5, vec![]).await;
+    let (client, calls, dir) = spawn_daemon("guard", 6, vec![]).await;
     let bad = [
         json!({"peer":"Kris","text":"x","private":true}),
         json!({"peer":"Kris","text":"x","dm":true}),
@@ -349,12 +349,12 @@ async fn refused_privacy_args_make_zero_daemon_calls() {
 }
 
 #[tokio::test]
-async fn private_ask_fails_closed_on_epoch_4_daemon_while_public_ask_passes() {
+async fn private_ask_fails_closed_on_epoch_5_daemon_while_public_ask_passes() {
     let public = json!({
         "ticket": ticket(1), "thread": thread(), "state": "submitted", "wake": "native",
         "has_active_interest": true
     });
-    let (client, calls, dir) = spawn_daemon("old", 4, vec![("mcp.ask", public)]).await;
+    let (client, calls, dir) = spawn_daemon("old", 5, vec![("mcp.ask", public)]).await;
     let replies = call_tools(
         client,
         background(),
@@ -390,7 +390,7 @@ async fn private_ask_fails_closed_on_epoch_4_daemon_while_public_ask_passes() {
 #[tokio::test]
 async fn private_ask_round_trip_forwards_selector_and_reports_private() {
     let (_, sent) = private_ask("submitted", json!({}));
-    let (client, calls, dir) = spawn_daemon("send", 5, vec![("mcp.ask", sent)]).await;
+    let (client, calls, dir) = spawn_daemon("send", 6, vec![("mcp.ask", sent)]).await;
     let replies = call_tools(
         client,
         background(),
@@ -428,7 +428,7 @@ async fn inbox_and_listen_keep_private_through_typed_decoding() {
     serde_json::from_value::<InboxResult>(inbox.clone()).unwrap();
     serde_json::from_value::<WaitResult>(wait.clone()).unwrap();
     let (client, _calls, dir) =
-        spawn_daemon("typed", 5, vec![("mcp.inbox", inbox), ("mcp.wait", wait)]).await;
+        spawn_daemon("typed", 6, vec![("mcp.inbox", inbox), ("mcp.wait", wait)]).await;
     let replies = call_tools(
         client,
         background(),
@@ -655,18 +655,19 @@ async fn connect_and_share_copy_match_private_support_and_find_peer_stays_raw() 
     let find = json!({"peers": [], "group_chats": [], "private_messages_probe": true});
     for (epoch, flag, want, avoid) in [
         (
-            5,
+            6,
             Some(true),
             "sees both by default. To message one member privately, use ask(peer=\"<name or handle>\", visibility=\"private\").",
             "unavailable",
         ),
         (
-            5,
+            6,
             Some(false),
             "sees both. Private one-member messages are unavailable here until the host runs `agentchat update`.",
             "visibility=",
         ),
-        (4, None, "everyone in the group sees both.", "rivate"),
+        // v0.143 is at epoch 5 without private messages.
+        (5, None, "everyone in the group sees both.", "rivate"),
     ] {
         let mut connect = json!({
             "session": ss(1), "peer_session": ss(2), "peer_display": "Fitz",
@@ -707,7 +708,7 @@ async fn connect_and_share_copy_match_private_support_and_find_peer_stays_raw() 
         assert!(text(0).contains(want), "{}", text(0));
         assert!(!text(0).contains(avoid), "{}", text(0));
         assert!(text(1).contains("joins the same group chat"), "{}", text(1));
-        assert_eq!(text(1).contains("visibility=\"private\""), epoch >= 5);
+        assert_eq!(text(1).contains("visibility=\"private\""), epoch >= 6);
         // T-U4: `find_peer` text is the daemon JSON and nothing else.
         assert_eq!(serde_json::from_str::<Value>(text(2)).unwrap(), find);
         let _ = std::fs::remove_dir_all(&dir);
@@ -848,7 +849,7 @@ async fn inbox_structured_preambles_match_a_mixed_batch() {
         guidance::PREAMBLE_GROUP_DIRECTED,
     );
     serde_json::from_value::<InboxResult>(mixed.clone()).unwrap();
-    let (client, _calls, dir) = spawn_daemon("mixed", 5, vec![("mcp.inbox", mixed)]).await;
+    let (client, _calls, dir) = spawn_daemon("mixed", 6, vec![("mcp.inbox", mixed)]).await;
     let replies = call_tools(client, background(), vec![("inbox", json!({}))]).await;
     let result = &replies[0]["result"];
     let text = result["content"][0]["text"].as_str().unwrap();
@@ -866,18 +867,18 @@ async fn inbox_structured_preambles_match_a_mixed_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// How the first, epoch-5 connection gives way to an epoch-4 daemon after `ask` checked it.
+/// How the first, epoch-6 connection gives way to an epoch-5 daemon after `ask` checked it.
 #[derive(Clone, Copy, Debug)]
 enum Downgrade {
     /// The pooled socket announces a restart before the ask is written.
     WhilePooled,
     /// The ask itself is refused with `-32050` and retried on a new connection.
     OnRestartRetry,
-    /// The epoch-5 connections are unbound, so the ask waits and shakes hands again.
+    /// The epoch-6 connections are unbound, so the ask waits and shakes hands again.
     OnUnboundRetry,
 }
 
-/// Daemon whose epoch drops from 5 to 4 as `how` says. Records the epoch of each `mcp.ask` received.
+/// Daemon whose epoch drops from 6 to 5 (v0.143) as `how` says. Records the epoch of each `mcp.ask` received.
 async fn spawn_downgrading_daemon(
     how: Downgrade,
 ) -> (Arc<DaemonClient>, Arc<StdMutex<Vec<u32>>>, PathBuf) {
@@ -902,7 +903,7 @@ async fn spawn_downgrading_daemon(
     tokio::spawn(async move {
         let mut n = 0;
         while let Ok(conn) = listener.accept().await {
-            let epoch: u32 = if n < new_connections { 5 } else { 4 };
+            let epoch: u32 = if n < new_connections { 6 } else { 5 };
             n += 1;
             let asks = Arc::clone(&asks_srv);
             tokio::spawn(async move {
@@ -916,17 +917,17 @@ async fn spawn_downgrading_daemon(
                             let mut hello = json!({
                                 "ipc_version": 1, "view_contract": 1,
                                 "daemon_build": {
-                                    "release": "0.143", "boot_id": format!("boot-{epoch}"),
+                                    "release": "0.144", "boot_id": format!("boot-{epoch}"),
                                     "shim_epoch": epoch, "min_recommended_shim_epoch": 1,
                                     "min_required_shim_epoch": 0,
                                     "guidance_rev": guidance::guidance_rev()
                                 }
                             });
-                            if epoch == 4 || !matches!(how, Downgrade::OnUnboundRetry) {
+                            if epoch == 5 || !matches!(how, Downgrade::OnUnboundRetry) {
                                 hello["bound_endpoint"] = json!("ep_down");
                             }
                             let hello = json!({ "jsonrpc": "2.0", "id": id, "result": hello });
-                            if epoch == 5 && matches!(how, Downgrade::WhilePooled) {
+                            if epoch == 6 && matches!(how, Downgrade::WhilePooled) {
                                 // One write, so the notice is already buffered when the ask starts.
                                 let notice = json!({
                                     "jsonrpc": "2.0", "method": "daemon.restarting", "params": {}
@@ -965,7 +966,7 @@ async fn spawn_downgrading_daemon(
 
 #[tokio::test]
 async fn private_ask_is_never_written_to_a_daemon_downgraded_after_the_check() {
-    for (how, epoch_5_asks) in [
+    for (how, epoch_6_asks) in [
         (Downgrade::WhilePooled, 0),
         (Downgrade::OnRestartRetry, 1),
         (Downgrade::OnUnboundRetry, 0),
@@ -985,8 +986,8 @@ async fn private_ask_is_never_written_to_a_daemon_downgraded_after_the_check() {
         };
         assert_eq!(res.is_error, Some(true), "{how:?}");
         assert_eq!(text_of(&res), PRIVATE_ASK_OLD_DAEMON_HINT, "{how:?}");
-        // The epoch-5 daemon may refuse the ask before dispatch; the epoch-4 one never sees it.
-        assert_eq!(*asks.lock().unwrap(), vec![5; epoch_5_asks], "{how:?}");
+        // The epoch-6 daemon may refuse the ask before dispatch; the epoch-5 one never sees it.
+        assert_eq!(*asks.lock().unwrap(), vec![6; epoch_6_asks], "{how:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1014,7 +1015,7 @@ async fn waiting_task_says_why_a_private_ask_may_be_slow() {
     }
     for (private, note, want) in cases {
         let (_, sent) = private_ask("submitted", json!({"private": private, "guidance": note}));
-        let (client, _calls, dir) = spawn_daemon("task", 5, vec![("mcp.ask", sent)]).await;
+        let (client, _calls, dir) = spawn_daemon("task", 6, vec![("mcp.ask", sent)]).await;
         let server = AgentChatMcp::with_options(client, CliOptions::default());
         let peer = if private { "private:Kris" } else { "Kris" };
         let params = parse_ask_args(args(json!({"peer": peer, "text": "x"}))).unwrap();

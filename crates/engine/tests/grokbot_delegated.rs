@@ -1055,7 +1055,12 @@ async fn a_forged_hook_event_neither_proves_confinement_nor_ends_the_turn() {
         let params = HookEventParams {
             harness: "claude".into(),
             event: event.into(),
-            payload: json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } }),
+            payload: json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "ls" },
+                "prompt": "Fix the build",
+                "lastUserInput": "Fix the build",
+            }),
         };
         let engine = &bot.node.engine;
         for res in [
@@ -1068,6 +1073,11 @@ async fn a_forged_hook_event_neither_proves_confinement_nor_ends_the_turn() {
         }
         assert_eq!(bot.guard(), GuardStatus::HostDelegated, "{event}");
         assert_eq!(bot.phase(), Some(ConfinePhase::Answering), "{event}");
+        assert_eq!(
+            bot.node.engine.turn_origin(&bot.node.endpoint),
+            agentchat_engine::human_turn::EndpointTurnOrigin::Unknown,
+            "a bot never enters a human turn ({event})"
+        );
     }
 
     // Over IPC a hook connection is never bound to a bot in the first place.

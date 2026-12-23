@@ -2608,7 +2608,7 @@ impl Engine {
                         !(turn.phase == agentchat_policy::confine::ConfinePhase::Cooling
                             && turn_route == incoming_route)
                     }
-                };
+                } || self.is_human_turn_active(&session.endpoint);
                 if !busy {
                     let topic = room_meta.as_ref().map(|(_, t, _, _, _, _)| {
                         if private_room.is_some() {

@@ -13,6 +13,7 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+use agentchat_policy::confine::reasons::human_turn_reason;
 use agentchat_policy::confine::{
     ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict, HarnessKind, ReadScope,
     evaluate_tool_with_scope, is_external_read_protected_path, is_harness_spill_read_path,
@@ -171,6 +172,8 @@ struct MarkerFile {
     #[serde(default)]
     cwd: Option<String>,
     expires_at: u64,
+    #[serde(default)]
+    started_in_human_turn: bool,
 }
 
 fn under(path: &Path, root: &Path) -> bool {
@@ -453,8 +456,16 @@ pub fn marker_denies(
                 false,
                 path_ok,
             );
-            if verdict != ConfineVerdict::Allow {
-                return Some(DAEMON_UNREACHABLE_REASON);
+            match verdict {
+                ConfineVerdict::Allow => {}
+                // Same wording as the daemon: the user opened this content in their own turn and
+                // needs to know when the fence lifts.
+                ConfineVerdict::HardDeny(reason) if marker.started_in_human_turn => {
+                    return Some(human_turn_reason(reason));
+                }
+                ConfineVerdict::HardDeny(_) | ConfineVerdict::NeedsOwnerApproval(_) => {
+                    return Some(DAEMON_UNREACHABLE_REASON);
+                }
             }
         }
     }
@@ -759,5 +770,37 @@ mod tests {
             Some(MALFORMED_PAYLOAD_REASON)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn offline_denials_explain_a_turn_the_user_opened() {
+        use agentchat_policy::confine::reasons;
+        let dir =
+            std::env::temp_dir().join(format!("agentchat-human-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut marker = json!({
+            "endpoint": "ep", "harness": "claude", "phase": "answering",
+            "capability": "workspace_actions", "repo_root": "/work/repo", "cwd": "/work/repo",
+            "ticket": "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "expires_at": 5_000
+        });
+        let deny = |marker: &Value| {
+            std::fs::write(dir.join("a.json"), marker.to_string()).unwrap();
+            marker_denies(
+                std::slice::from_ref(&dir),
+                "Bash",
+                &json!({ "command": "agentchat hook claude UserPromptSubmit" }),
+                &json!({ "cwd": "/work/repo" }),
+                1_000,
+            )
+        };
+        // A marker written by an older daemon has no flag.
+        assert_eq!(deny(&marker), Some(DAEMON_UNREACHABLE_REASON));
+        marker["started_in_human_turn"] = json!(true);
+        assert_eq!(
+            deny(&marker),
+            Some(reasons::human_turn_reason(reasons::SELF_PROTECTED_COMMAND))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

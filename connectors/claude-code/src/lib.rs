@@ -236,7 +236,9 @@ impl ClaudeCodeConnector {
             SessionState::Blocked | SessionState::HumanDrafting => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            SessionState::Busy if options.mode == RingMode::IdleOnly => {
+            // No readable hook state means nothing showed the session idle: an `IdleOnly` wake
+            // is not owed (#469).
+            SessionState::Busy | SessionState::Unknown if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
             _ => {}

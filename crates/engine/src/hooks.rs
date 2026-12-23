@@ -4,17 +4,20 @@
 //! - Outside a lease, `SessionStart` / `UserPromptSubmit` / `PreInvocation` emit daemon-authored
 //!   `Doorbell::render()` context lines for unread inbox items (Law L6: zero peer free text), and
 //!   `Stop` fires a one-shot nudge per undelivered pull-floor ticket (`last_ring_floor && !nudged`).
+//! - During a human turn, requests waiting for their own turn collapse into one static notice that
+//!   names no peer, and `Stop` hands the endpoint over to them (ICR HUMAN-TURN-DEFER-001).
 
 use agentchat_ipc_contract::{HookEventParams, WakePath};
 use agentchat_platform_api::Pid;
-use agentchat_policy::{Doorbell, SafeLabel};
+use agentchat_policy::{Doorbell, SafeLabel, guidance};
 use serde_json::{Value, json};
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry};
+use crate::human_turn::{is_deferrable, is_stop_continuation, is_stop_event};
 use crate::tripwire::tainted_payload_block_reason;
 use crate::wait::classify_inbox_doorbell;
 
-fn doorbell_for_entry(entry: &InboxEntry) -> String {
+pub(crate) fn doorbell_for_entry(entry: &InboxEntry) -> String {
     let (kind, thread_label) = classify_inbox_doorbell(entry);
     Doorbell {
         kind,
@@ -46,7 +49,7 @@ impl Engine {
                         "ticket": lease.ticket,
                     }));
                 }
-            } else if event == "stop" || event == "turn_stop" || event == "turnstop" {
+            } else if is_stop_event(&event) {
                 let remaining = {
                     let mut st = self.state();
                     if let Some(active) = st.leases.get_mut(endpoint) {
@@ -77,7 +80,12 @@ impl Engine {
 
         // No active tainted-turn lease.
         let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
-        if event == "stop" || event == "turn_stop" || event == "turnstop" {
+        if is_stop_event(&event) {
+            // The harness ignores a second continuation; keep the one nudge for a `Stop` that can
+            // still use it.
+            if is_stop_continuation(&params.payload) {
+                return Ok(json!({ "decision": "allow" }));
+            }
             let nudge = {
                 let mut st = self.state();
                 let found = st.inbox.iter_mut().find(|entry| {
@@ -121,8 +129,11 @@ impl Engine {
                 | "preinvocation"
                 | "pre_invocation"
         ) {
+            let now = self.now();
             let lines: Vec<String> = {
                 let st = self.state();
+                let human_turn = st.human_turn_active(endpoint, now);
+                let mut deferred_shown = false;
                 st.inbox
                     .iter()
                     .filter(|entry| {
@@ -133,7 +144,14 @@ impl Engine {
                             && !entry.quiet_ride_along
                             && entry.lease.is_none()
                     })
-                    .map(doorbell_for_entry)
+                    .filter_map(|entry| {
+                        if human_turn && is_deferrable(entry) {
+                            let first = !std::mem::replace(&mut deferred_shown, true);
+                            return first
+                                .then(|| guidance::HUMAN_TURN_HOOK_DEFER_NOTICE.to_string());
+                        }
+                        Some(doorbell_for_entry(entry))
+                    })
                     .collect()
             };
             if !lines.is_empty() {
@@ -216,10 +234,26 @@ impl Engine {
         {
             return Ok(resp);
         }
+        let leased = if let Some(endpoint) = caller.endpoint.as_ref()
+            && is_stop_event(&event)
+        {
+            let leased = self.active_lease(endpoint).is_some();
+            if !leased
+                && let Some(resp) = self.hand_over_human_turn(endpoint, &params.payload).await
+            {
+                return Ok(resp);
+            }
+            leased
+        } else {
+            false
+        };
         let mut resp = self.hook_event(caller, params)?;
         let Some(endpoint) = caller.endpoint.as_ref() else {
             return Ok(resp);
         };
+        if leased {
+            self.hand_over_fenced_human_turn(endpoint);
+        }
         let is_prompt_hook = matches!(
             event.as_str(),
             "sessionstart"
@@ -232,6 +266,7 @@ impl Engine {
         if is_prompt_hook
             && resp.get("context").is_none()
             && self.active_lease(endpoint).is_none()
+            && !self.is_human_turn_active(endpoint)
             && self.has_active_interest(endpoint).await
             && self.endpoint_wake_path(Some(endpoint)).await == WakePath::NextTurn
             && let Some(obj) = resp.as_object_mut()

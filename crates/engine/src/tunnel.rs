@@ -1018,10 +1018,19 @@ impl Engine {
         let safe_title = sanitize_label(session_title, MAX_LABEL_CHARS, "a shared session");
         if let Some(bell) = bell {
             for ep in endpoints {
+                // "Session ended; no further replies needed" is informational (#469): it never
+                // rings into a confined peer turn or a busy session, and it takes the same
+                // per-endpoint ring lock as every other wake. A busy session reads it from its
+                // inbox, and `bump` below still lets a parked listener exit.
+                if self.confined_turn(ep).is_some() {
+                    continue;
+                }
+                let ep_lock = self.endpoint_ring_lock(ep);
+                let _ep_guard = ep_lock.lock().await;
                 let _ = self
                     .inner
                     .endpoints
-                    .ring(ep, bell.clone(), RingMode::IdleOrQueue)
+                    .ring(ep, bell.clone(), RingMode::IdleOnly)
                     .await;
             }
         }

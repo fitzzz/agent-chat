@@ -24,8 +24,9 @@ use agentchat_ports::ListenerWake;
 use agentchat_protocol::Intent;
 use futures_util::StreamExt as _;
 
-use crate::ask::{WaitGuard, preambles_for_items, preambles_for_reply};
+use crate::ask::{HumanTurnGate, LeasedBatch, WaitGuard, preambles_for_items, preambles_for_reply};
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
+use crate::human_turn::is_deferrable;
 use crate::live::{LiveBatchState, live_entry_visible};
 use crate::room::private::private_failure_guidance;
 
@@ -413,6 +414,7 @@ impl Engine {
                 )
                 .await
             {
+                self.arm_peer_wake(&ep, None, true);
                 let has_active_interest = self.has_active_interest(&ep).await;
                 let notices = notices
                     .into_iter()
@@ -447,7 +449,22 @@ impl Engine {
                 wake = listener.wakes.next() => match wake {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
                         // Wrap immediately so any cancellation before IPC write flushes sends `false`.
-                        let guard = WakeAcceptGuard::new(accept);
+                        let mut guard = WakeAcceptGuard::new(accept);
+                        if bell.get().kind == DoorbellKind::LiveQuestion
+                            && self.state().holds_live_wake(&ep, self.now())
+                        {
+                            // The user started typing while this ring was on its way. Swallow it
+                            // (a refusal would send it to the terminal instead) and keep waiting;
+                            // the request opens after the user's turn.
+                            guard.confirm_delivered();
+                            listener = self
+                                .inner
+                                .endpoints
+                                .attach_listener(&ep, peer, params.kind)
+                                .await
+                                .map_err(|e| EngineError::Unavailable(e.to_string()))?;
+                            continue;
+                        }
                         let (delivery, notices, mut items, confine_rollback) = match self
                             .collect_ready_for_wait(
                                 &ep,
@@ -470,6 +487,7 @@ impl Engine {
                                 (d, vec![notice], Vec::new(), None)
                             }
                         };
+                        self.arm_peer_wake(&ep, None, true);
                         let has_active_interest = self.has_active_interest(&ep).await;
                         let notices = notices
                             .into_iter()
@@ -517,10 +535,13 @@ impl Engine {
         let filter = self.live_filter(ep);
         let guard_admits_live = self.guard_status(ep).admits_live();
         let me = self.me();
+        let now = self.now();
         let st = self.state();
+        let held = st.holds_live_wake(ep, now);
         let mut batch = LiveBatchState::default();
         st.inbox.iter().any(|entry| {
             entry.endpoint.as_ref() == Some(ep)
+                && !(held && is_deferrable(entry))
                 && entry.lease.is_none()
                 && !entry.human_only
                 && (!entry.awaiting_hook_proof || guard_admits_live)
@@ -551,7 +572,12 @@ impl Engine {
             if explicit_bell.is_none() && !self.has_eligible_inbox(ep, kind, include_notes) {
                 return None;
             }
-            let (entries, items, confine_rollback) = self
+            let LeasedBatch {
+                entries,
+                items,
+                confine_rollback,
+                ..
+            } = self
                 .collect_leased_inbox_batch(
                     ep,
                     conn,
@@ -561,6 +587,7 @@ impl Engine {
                     None,
                     true,
                     320,
+                    HumanTurnGate::Listener,
                 )
                 .await;
             let mut notices = Vec::new();
@@ -586,6 +613,7 @@ impl Engine {
         let filter = self.live_filter(ep);
         let guard_admits_live = self.guard_status(ep).admits_live();
         let me = self.me();
+        let now = self.now();
         let mut notices = Vec::new();
         let mut batch = LiveBatchState::default();
         let mut matched_any = false;
@@ -595,8 +623,13 @@ impl Engine {
 
         {
             let mut st = self.state();
+            let held = st.holds_live_wake(ep, now);
             let mut matched_indices: Vec<usize> = Vec::new();
             for (idx, entry) in st.inbox.iter().enumerate() {
+                if held && is_deferrable(entry) {
+                    // Not nudged either: this listener still has to wake for it later.
+                    continue;
+                }
                 if entry.endpoint.as_ref() != Some(ep)
                     || entry.lease.is_some()
                     || entry.human_only

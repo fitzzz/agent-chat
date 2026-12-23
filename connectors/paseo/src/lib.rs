@@ -2,11 +2,13 @@
 
 //! WP-4 Paseo host connector (verified against Paseo 0.20.3).
 //!
-//! Every wake goes through `paseo send --behavior steer --no-wait --json` — external callers
-//! without `PASEO_AGENT_ID` default to `interrupt`, so the connector ALWAYS passes explicit
-//! `--behavior steer` to join an active turn immediately (never queuing by default and never
-//! interrupting/replacing a turn). Paseo is the single writer for every nested agent it owns:
-//! the host never writes to a child's socket or pipe (see `connector-host::SessionGraph`).
+//! Every wake goes through `paseo send --behavior <steer|queue> --no-wait --json` and never
+//! `interrupt` (the default for external callers without `PASEO_AGENT_ID`). Providers that take a
+//! prompt into a running turn natively get `steer`; every other provider (Antigravity over ACP,
+//! unknown ones) ALWAYS gets `queue`, idle or busy: Paseo treats an external caller as a person and
+//! replaces the running turn when a person's steer is refused, cancelling the tool in flight (Fitz
+//! #469). Paseo is the single writer for every nested agent it owns: the host never writes to a
+//! child's socket or pipe (see `connector-host::SessionGraph`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -320,6 +322,41 @@ pub fn map_status(raw: Option<&str>) -> SessionState {
     }
 }
 
+const STEER: &str = "steer";
+const QUEUE: &str = "queue";
+
+/// Paseo providers whose sessions normally take a prompt INTO a running turn without ending it
+/// (Claude's queued `next` message, Codex `turn/steer`, Pi `steer`, OpenCode `delivery: "steer"`).
+/// A provider can still refuse a single steer, and Paseo then replaces the turn, so this default
+/// is overridable through the manifest's `native_steer_providers` (signed hot-patch step-down).
+///
+/// Every other provider, including Antigravity over ACP (which Paseo can only steer while it waits
+/// on deferred background tools), refuses a mid-turn steer. Paseo treats an external caller as a
+/// person, and a person's refused steer REPLACES the running turn, cancelling the tool in flight.
+const NATIVE_STEER_PROVIDERS: &[&str] = &["claude", "codex", "pi", "opencode"];
+
+/// The provider id as `paseo ls --json` reports it, which is `<provider>/<model>` once a model is
+/// chosen (`claude/opus`), reduced to the lowercase provider.
+fn provider_id(raw: &str) -> String {
+    raw.split('/')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// `steer` only for a provider that steers natively. Every other provider, including an unknown
+/// one, always gets `queue`, idle or busy: an idle agent starts the queued prompt after Paseo's
+/// ~2 s quiet window, and a turn that started in the meantime is never replaced (the `ls` read
+/// and the `send` are two separate CLI runs, so the idle state can be stale).
+fn active_turn_behavior(provider: Option<&str>, natives: &[String]) -> &'static str {
+    let native = provider.is_some_and(|p| {
+        let id = provider_id(p);
+        natives.contains(&id)
+    });
+    if native { STEER } else { QUEUE }
+}
+
 pub struct PaseoConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
@@ -329,8 +366,10 @@ pub struct PaseoConnector {
     discover_cache_cfg: Option<(Option<PathBuf>, Duration)>,
     discover_cache: Mutex<Option<CachedDiscover>>,
     /// Set once an older Paseo rejects `ls --background`, so later polls use the legacy listing
-    /// instead of failing on every tick.
+    /// instead of failing on every tick. Cleared when `probe` sees another Paseo version.
     legacy_listing: AtomicBool,
+    /// The version `probe` last saw, so an in-place Paseo upgrade retries `ls --background`.
+    probed_version: Mutex<Option<String>>,
 }
 
 /// Lists every live agent, including **background** agents (and agents in background
@@ -368,6 +407,7 @@ impl PaseoConnector {
             discover_cache_cfg: None,
             discover_cache: Mutex::new(None),
             legacy_listing: AtomicBool::new(false),
+            probed_version: Mutex::new(None),
         }
     }
 
@@ -385,6 +425,7 @@ impl PaseoConnector {
             discover_cache_cfg: Some((paseo_dir, safety_ttl)),
             discover_cache: Mutex::new(None),
             legacy_listing: AtomicBool::new(false),
+            probed_version: Mutex::new(None),
         }
     }
 
@@ -429,6 +470,36 @@ impl PaseoConnector {
             .ok_or_else(|| ConnectorError::Drift("`paseo ls -g --json` lacks `agents`".to_string()))
     }
 
+    /// Providers that get `steer`: the manifest's `native_steer_providers` when present (an empty
+    /// list steers none), else [`NATIVE_STEER_PROVIDERS`].
+    fn native_steer_providers(&self) -> Vec<String> {
+        match self
+            .manifest
+            .params
+            .get("native_steer_providers")
+            .and_then(Value::as_array)
+        {
+            Some(list) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(provider_id)
+                .collect(),
+            None => NATIVE_STEER_PROVIDERS
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+        }
+    }
+
+    /// One agent's live `ls` entry (never the discover cache).
+    async fn agent(&self, session: &NativeSessionId) -> Result<Value, ConnectorError> {
+        self.agents()
+            .await?
+            .into_iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
+            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))
+    }
+
     pub(crate) async fn ring_doorbell(
         &self,
         session: &NativeSessionId,
@@ -439,7 +510,8 @@ impl PaseoConnector {
         if session.0.is_empty() || session.0.starts_with('-') {
             return Err(ConnectorError::SessionNotFound(session.0.clone()));
         }
-        let state = Connector::state(self, session).await?;
+        let agent = self.agent(session).await?;
+        let state = map_status(agent.get("status").and_then(Value::as_str));
         match state {
             SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
@@ -449,28 +521,41 @@ impl PaseoConnector {
             }
             SessionState::Idle | SessionState::Busy => {}
         }
+        let provider = agent.get("provider").and_then(Value::as_str);
+        let behavior = active_turn_behavior(provider, &self.native_steer_providers());
         let text = doorbell.render();
-        // ALWAYS explicit steer + --no-wait: external callers without `PASEO_AGENT_ID` default to
-        // `interrupt` (which replaces the turn), `--behavior queue` defers behind the active turn,
-        // and omitting `--no-wait` blocks until turn completion (tripping the CLI timeout).
+        // Always an explicit behavior + --no-wait: a caller without `PASEO_AGENT_ID` is a person to
+        // Paseo and defaults to `interrupt` (which replaces the turn), and omitting `--no-wait`
+        // blocks until turn completion (tripping the CLI timeout).
         let args = [
             "send",
             "--behavior",
-            "steer",
+            behavior,
             "--no-wait",
             "--json",
             session.0.as_str(),
             text.as_str(),
         ];
         match self.run(&args).await {
-            Ok(v) => Ok(DeliveryOutcome::Delivered {
-                native_turn: v.get("turn").and_then(|t| {
-                    t.as_str()
-                        .map(str::to_string)
-                        .or_else(|| t.as_u64().map(|n| n.to_string()))
-                }),
-            }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Ok(v) => {
+                let paseo_queued = v.get("deliveryStatus").and_then(Value::as_str)
+                    == Some("queued")
+                    || v.get("queued").and_then(Value::as_bool) == Some(true);
+                if paseo_queued || (behavior == QUEUE && state == SessionState::Busy) {
+                    Ok(DeliveryOutcome::Queued)
+                } else {
+                    Ok(DeliveryOutcome::Delivered {
+                        native_turn: v.get("turn").and_then(|t| {
+                            t.as_str()
+                                .map(str::to_string)
+                                .or_else(|| t.as_u64().map(|n| n.to_string()))
+                        }),
+                    })
+                }
+            }
+            // `send` already ran: a timeout or an unreadable reply leaves the delivery unknown,
+            // which is terminal (never retried as if nothing happened).
+            Err(DoorError::Timeout | DoorError::Drift(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -498,6 +583,24 @@ impl Connector for PaseoConnector {
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
         let v = self.run(&["--version"]).await;
+        if let Ok(seen) = &v
+            && let Some(ver) = seen.get("version").and_then(Value::as_str)
+        {
+            let mut last = self
+                .probed_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.as_deref().is_some_and(|prev| prev != ver) {
+                // Paseo changed under a running daemon: try `ls --background` again and drop any
+                // listing cached under the old version.
+                self.legacy_listing.store(false, Ordering::Relaxed);
+                *self
+                    .discover_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            *last = Some(ver.to_string());
+        }
         let (available, version, detail) = match v {
             Ok(v) => (
                 true,
@@ -647,12 +750,8 @@ impl Connector for PaseoConnector {
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        let agents = self.agents().await?;
-        agents
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
-            .map(|a| map_status(a.get("status").and_then(Value::as_str)))
-            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))
+        let agent = self.agent(session).await?;
+        Ok(map_status(agent.get("status").and_then(Value::as_str)))
     }
 
     async fn ring(
@@ -886,9 +985,42 @@ mod tests {
                 ["send", "--behavior", "steer"],
                 "{stem}: explicit steer first"
             );
-            assert!(!args.contains(&"queue"), "{stem}: must never queue");
+            assert!(
+                !args.contains(&"queue"),
+                "{stem}: native-steer providers never queue"
+            );
             assert!(!args.contains(&"interrupt"), "{stem}: must never interrupt");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_after_send_is_uncertain_not_an_error() {
+        struct DriftAfterSend;
+        #[async_trait]
+        impl Door for DriftAfterSend {
+            async fn call(&self, method: &str, _params: Value) -> Result<Value, DoorError> {
+                if method == "send" {
+                    // `paseo send` exited 0 (so it ran) but printed something we cannot parse.
+                    return Err(DoorError::Drift("paseo output is not JSON".into()));
+                }
+                Ok(json!([{"id": "ag-1", "status": "idle", "provider": "antigravity"}]))
+            }
+        }
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn =
+            PaseoConnector::with_door(bundled_manifest().unwrap(), env, Arc::new(DriftAfterSend));
+        let outcome = conn
+            .ring_doorbell(
+                &NativeSessionId("ag-1".into()),
+                &doorbell(),
+                RingOptions {
+                    mode: RingMode::IdleOrQueue,
+                    timeout_ms: 5_000,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Uncertain);
     }
 
     #[tokio::test]
@@ -961,6 +1093,51 @@ mod tests {
                 .unwrap(),
             json!([{"id": "a1", "name": "demo", "status": "idle"}])
         );
+    }
+
+    #[test]
+    fn providers_without_native_steer_are_always_queued_never_steered() {
+        let natives: Vec<String> = NATIVE_STEER_PROVIDERS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        // `paseo ls --json` reports `<provider>/<model>` once a model is chosen.
+        for provider in [
+            "claude",
+            "codex",
+            "pi",
+            "opencode",
+            " Claude ",
+            "claude/opus",
+            "codex/gpt-5",
+        ] {
+            assert_eq!(
+                active_turn_behavior(Some(provider), &natives),
+                STEER,
+                "{provider}"
+            );
+        }
+        // Idle or busy, never a person-steer: the idle read may already be stale.
+        for provider in [
+            Some("antigravity"),
+            Some("antigravity/gemini-3"),
+            Some("gemini"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(
+                active_turn_behavior(provider, &natives),
+                QUEUE,
+                "{provider:?}"
+            );
+        }
+        // A manifest step-down removes a provider from the steer list.
+        let stepped_down = vec!["codex".to_string()];
+        assert_eq!(
+            active_turn_behavior(Some("claude/opus"), &stepped_down),
+            QUEUE
+        );
+        assert_eq!(active_turn_behavior(Some("codex"), &stepped_down), STEER);
     }
 
     #[test]

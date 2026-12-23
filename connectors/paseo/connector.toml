@@ -1,4 +1,5 @@
-# Paseo host connector — fixture-first until Phase-0 spike S-5 confirms the live CLI/WS shapes.
+# Paseo host connector: CLI shapes verified live on Paseo 0.20.3; `ls --background`, the `<provider>/<model>`
+# `provider` field, and person-steer replacement verified against Paseo 0.20.3's bundled source (Fitz #469).
 # `single_writer = true`: Paseo owns every write to its nested agents.
 schema = 1
 id = "paseo"
@@ -23,9 +24,12 @@ kind = "builtin"
 binary = "paseo"
 cli_timeout_ms = 10000
 single_writer = true
+# Providers whose running turns take a `steer`; every other provider always gets `queue` (a refused
+# person-steer replaces the turn). A signed manifest update can remove one without a release.
+native_steer_providers = ["claude", "codex", "pi", "opencode"]
 
 [used_surface]
-commands = ["paseo ls -g --json", "paseo send --behavior steer --no-wait --json", "paseo logs --json", "paseo --version"]
+commands = ["paseo ls -g --background --json", "paseo ls -g --json", "paseo send --behavior steer --no-wait --json", "paseo send --behavior queue --no-wait --json", "paseo logs --json", "paseo --version"]
 env_vars = ["PASEO_AGENT_ID"]
 
 [[rungs]]

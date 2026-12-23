@@ -378,7 +378,7 @@ async fn cli_ask_private_reaches_one_member_or_nobody() {
         ["ask", "--private", "Kris", "hi"].as_slice(),
         &["ask", "private:Kris", "hi"],
     ] {
-        let (output, peers) = ask_against_epoch(Some(5), args).await;
+        let (output, peers) = ask_against_epoch(Some(6), args).await;
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(peers, [json!("private:Kris")]);
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -387,7 +387,7 @@ async fn cli_ask_private_reaches_one_member_or_nobody() {
             "{stdout}"
         );
 
-        for old in [None, Some(4)] {
+        for old in [None, Some(4), Some(5)] {
             let (output, peers) = ask_against_epoch(old, args).await;
             assert!(!output.status.success(), "{output:?}");
             assert!(peers.is_empty(), "{old:?}: {peers:?}");
@@ -397,7 +397,7 @@ async fn cli_ask_private_reaches_one_member_or_nobody() {
         }
     }
 
-    let (output, peers) = ask_against_epoch(Some(4), &["ask", "--all", "Kris", "hi"]).await;
+    let (output, peers) = ask_against_epoch(Some(5), &["ask", "--all", "Kris", "hi"]).await;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(peers, [json!("Kris")]);
 }

@@ -24,10 +24,10 @@ use agentchat_engine::room::PEER_GRANT_CAPS_SECRET_KEY;
 use agentchat_engine::room::persist::GRANT_GROUP_ELIGIBLE_SECRET_KEY;
 use agentchat_engine::{Caller, ConnId, DaemonConfig, EngineError};
 use agentchat_ipc_contract::{
-    AckParams, AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_MESSAGE_V1, CAP_ROOM_PRESENCE_V1,
-    CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, CloseParams, GroupChatSummary,
-    HookEventParams, InboxItem, InboxParams, InboxResult, ReplyParams, ShareSessionParams,
-    TicketStatusParams,
+    AckParams, AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_INBOX_DEFER_V1, CAP_MESSAGE_V1,
+    CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind,
+    CloseParams, GroupChatSummary, HookEventParams, InboxItem, InboxParams, InboxResult,
+    ReplyParams, ShareSessionParams, TicketStatusParams,
 };
 use agentchat_platform_api::SecretStore as _;
 use agentchat_policy::confine::ConfinePhase;
@@ -134,6 +134,7 @@ fn shim_ep(ep: EndpointId) -> Caller {
         CAP_ROOM_V1,
         CAP_DAEMON_GUIDANCE_V1,
         CAP_MESSAGE_V1,
+        CAP_INBOX_DEFER_V1,
         CAP_ROOM_PRIVATE_V1,
     ] {
         c.capabilities.insert(cap.to_string());
@@ -145,10 +146,17 @@ fn shim(node: &Node) -> Caller {
     shim_ep(node.endpoint.clone())
 }
 
-/// A shim still running from before `room_private_v1` (`SHIM_EPOCH = 4`).
-fn epoch4_shim(node: &Node) -> Caller {
+/// A v0.143 shim (`SHIM_EPOCH = 5`): `inbox_defer_v1`, but no `room_private_v1`.
+fn epoch5_shim(node: &Node) -> Caller {
     let mut c = shim(node);
     c.capabilities.remove(CAP_ROOM_PRIVATE_V1);
+    c
+}
+
+/// A v0.142 shim (`SHIM_EPOCH = 4`), which has neither.
+fn epoch4_shim(node: &Node) -> Caller {
+    let mut c = epoch5_shim(node);
+    c.capabilities.remove(CAP_INBOX_DEFER_V1);
     c
 }
 
@@ -760,7 +768,7 @@ async fn same_revision_roster_refreshes_who_is_up_to_date() {
 #[tokio::test]
 async fn older_shims_are_only_taught_the_private_prefix() {
     let g = Group::new().await;
-    let (old, new) = (epoch4_shim(&g.b), shim(&g.b));
+    let (v142, v143, new) = (epoch4_shim(&g.b), epoch5_shim(&g.b), shim(&g.b));
     for (peer, wait, selector, current) in [
         (
             "Kris",
@@ -775,8 +783,11 @@ async fn older_shims_are_only_taught_the_private_prefix() {
             guidance::PREAMBLE_GROUP_OPTIONAL,
         ),
     ] {
-        for (caller, expected) in [(&old, selector), (&new, current)] {
-            let text = format!("{wait} {}", expected.len());
+        for (i, (caller, expected)) in [(&v142, selector), (&v143, selector), (&new, current)]
+            .into_iter()
+            .enumerate()
+        {
+            let text = format!("{wait} {i}");
             send(&g.a, peer, &text).await;
             let (batch, _) = receive_as(&g.b, caller, &text).await;
             assert_eq!(batch.preamble_peer.as_deref(), Some(expected));
@@ -784,11 +795,13 @@ async fn older_shims_are_only_taught_the_private_prefix() {
         }
     }
 
-    let served = serde_json::to_string(&g.b.engine.guidance_bundle_for(&old)).unwrap();
-    assert!(!served.contains("visibility"), "{served}");
-    for peer in ["private:everyone", "private:Kris, Lum", "private:Nobody"] {
-        let err = g.b.engine.ask(&old, ask(peer, "x", 0)).await.unwrap_err();
-        assert!(!err.to_string().contains("visibility"), "{err}");
+    for old in [&v142, &v143] {
+        let served = serde_json::to_string(&g.b.engine.guidance_bundle_for(old)).unwrap();
+        assert!(!served.contains("visibility"), "{served}");
+        for peer in ["private:everyone", "private:Kris, Lum", "private:Nobody"] {
+            let err = g.b.engine.ask(old, ask(peer, "x", 0)).await.unwrap_err();
+            assert!(!err.to_string().contains("visibility"), "{err}");
+        }
     }
     let bundle = g.b.engine.guidance_bundle_for(&new).tool_descriptions;
     assert_eq!(bundle, guidance::tool_descriptions());
@@ -823,10 +836,14 @@ async fn hook_stops_a_privacy_argument_an_old_shim_would_drop() {
     assert!(node.engine.confined_turn(&node.endpoint).is_none());
     check(ASK_TOOL, &leaks, true).await;
 
-    connect_shim(node, 1, 4, &[CAP_ROOM_V1, CAP_MESSAGE_V1]);
-    for tool in [ASK_TOOL, "mcp__agentchat__message", "mcp_agent_chat_ask"] {
-        check(tool, &leaks, false).await;
-        check(tool, &fine, true).await;
+    let v142 = [CAP_ROOM_V1, CAP_MESSAGE_V1].as_slice();
+    let v143 = [CAP_ROOM_V1, CAP_MESSAGE_V1, CAP_INBOX_DEFER_V1].as_slice();
+    for (epoch, caps) in [(4, v142), (5, v143)] {
+        connect_shim(node, 1, epoch, caps);
+        for tool in [ASK_TOOL, "mcp__agentchat__message", "mcp_agent_chat_ask"] {
+            check(tool, &leaks, false).await;
+            check(tool, &fine, true).await;
+        }
     }
     let decision = pre_tool(node, ASK_TOOL, leaks[0].clone()).await;
     assert_eq!(
@@ -845,10 +862,63 @@ async fn hook_stops_a_privacy_argument_an_old_shim_would_drop() {
     assert!(allowed(&pre_tool(&g.a, ASK_TOOL, leaks[0].clone()).await));
 
     // A shim that has the argument handles all of these itself.
-    connect_shim(node, 2, 5, &[CAP_ROOM_V1, CAP_ROOM_PRIVATE_V1]);
+    connect_shim(node, 2, 6, &[CAP_ROOM_V1, CAP_ROOM_PRIVATE_V1]);
     check(ASK_TOOL, &leaks, true).await;
     node.engine.unregister_connected_shim(ConnId(2));
     check(ASK_TOOL, &leaks, false).await;
+}
+
+// =================================================================================================
+// Together with ICR HUMAN-TURN-DEFER-001
+// =================================================================================================
+
+/// A private message waits for the user's own turn like any other, says nothing about its sender
+/// meanwhile, and is still private when it opens. The user's own private message is not held up.
+#[tokio::test]
+async fn private_message_waits_for_the_users_turn_and_opens_privately() {
+    let g = Group::new().await;
+    let ep = &g.b.endpoint;
+    for (sender, name) in [(&g.a, "Ann"), (&g.h, "Fitz")] {
+        hook(&g.b, "UserPromptSubmit", json!({ "prompt": "Fix it" })).await;
+        assert!(g.b.engine.is_human_turn_active(ep));
+
+        let text = format!("only for Kris from {name}");
+        let sent = send(sender, "private:Kris", &text).await;
+        assert!(sent.private);
+        quiesce(&g.nodes()).await;
+        let held = take_inbox(&g.b, &shim(&g.b)).await;
+        assert!(held.items.is_empty(), "{:?}", held.items);
+        assert_eq!(held.deferred_count, 1);
+        assert_eq!(
+            held.guidance.as_deref(),
+            Some(guidance::INBOX_DEFERRED_HUMAN_TURN_GUIDANCE)
+        );
+        assert!(g.b.engine.confined_turn(ep).is_none());
+        // The user's turn stays free to message anyone, publicly or privately.
+        for peer in ["everyone", "private:Lum"] {
+            assert!(pre_ask(&g.b, peer).await, "{peer}");
+        }
+
+        hook(&g.b, "Stop", json!({})).await;
+        let (batch, item) = receive(&g.b, &text).await;
+        assert!(item.private);
+        assert_eq!(
+            batch.preamble_peer.as_deref(),
+            Some(guidance::PREAMBLE_GROUP_PRIVATE)
+        );
+        // Its turn may answer the sender, and nobody else.
+        assert!(!pre_ask(&g.b, "everyone").await);
+        answer(&g.b, &item.ticket, "a private answer").await;
+        let (_, reply) = receive(sender, "a private answer").await;
+        assert!(reply.private);
+        quiesce(&g.nodes()).await;
+        for other in g.nodes() {
+            if other.name != g.b.name && other.name != sender.name {
+                assert!(drain(other).await.is_empty(), "{} saw it", other.name);
+            }
+        }
+        settle(&g.nodes()).await;
+    }
 }
 
 // =================================================================================================

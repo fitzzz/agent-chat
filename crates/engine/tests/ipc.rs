@@ -1173,7 +1173,7 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
         json!(agentchat_policy::guidance::TOOL_DESC_ASK_LEGACY_INTENT)
     );
 
-    // 2. Epoch-2 shim advertising `CAP_MESSAGE_V1` with `CAP_ROOM_PRIVATE_V1` receives `TOOL_DESC_ASK`
+    // 2. A current shim advertising `CAP_MESSAGE_V1` with `CAP_ROOM_PRIVATE_V1` receives `TOOL_DESC_ASK`
     //    with zero mention of the retired `intent` argument.
     let mut modern = connect(&f.server, peer(4002));
     let mut modern_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
@@ -1206,37 +1206,66 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
         json!(agentchat_policy::guidance::TOOL_DESC_ASK)
     );
 
-    // 3. An epoch-4 shim still running after a daemon update has no `visibility` argument, so it is
-    //    taught the `private:` prefix, and it is not told to restart.
-    let mut epoch4 = connect(&f.server, peer(4003));
-    let mut epoch4_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
-    epoch4_hello["client_build"] = json!({
-        "release": "0.142",
-        "shim_epoch": 4,
-        "capabilities": [
+    // 3. Shims still running after a daemon update have no `visibility` argument, so they are taught
+    //    the `private:` prefix, and they are not told to restart. A v0.143 shim is newer in that it
+    //    can send `inbox(now)`, which must not be mistaken for private message support.
+    for (pid, release, epoch, extra_cap, inbox) in [
+        (
+            4003,
+            "0.142",
+            4,
+            None,
+            agentchat_policy::guidance::TOOL_DESC_INBOX_LEGACY,
+        ),
+        (
+            4004,
+            "0.143",
+            5,
+            Some(agentchat_ipc_contract::CAP_INBOX_DEFER_V1),
+            agentchat_policy::guidance::TOOL_DESC_INBOX,
+        ),
+    ] {
+        let mut old = connect(&f.server, peer(pid));
+        let mut old_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
+        let mut caps = vec![
             agentchat_ipc_contract::CAP_DAEMON_GUIDANCE_V1,
             agentchat_ipc_contract::CAP_TOOL_CATALOG_V1,
             agentchat_ipc_contract::CAP_MESSAGE_V1,
-            agentchat_ipc_contract::CAP_ROOM_V1
-        ]
-    });
-    let hello = epoch4
-        .call("daemon.hello", epoch4_hello)
-        .await
-        .unwrap()
-        .result
-        .unwrap();
-    assert_eq!(hello["daemon_build"]["restart_level"], json!("none"));
-    let bundle = epoch4
-        .call("mcp.guidance", json!({}))
-        .await
-        .unwrap()
-        .result
-        .unwrap();
-    assert_eq!(
-        bundle["tool_descriptions"]["ask"],
-        json!(agentchat_policy::guidance::TOOL_DESC_ASK_PRIVATE_SELECTOR)
-    );
+            agentchat_ipc_contract::CAP_ROOM_V1,
+        ];
+        caps.extend(extra_cap);
+        old_hello["client_build"] =
+            json!({ "release": release, "shim_epoch": epoch, "capabilities": caps });
+        let hello = old
+            .call("daemon.hello", old_hello)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            hello["daemon_build"]["restart_level"],
+            json!("none"),
+            "{release}"
+        );
+        let bundle = old
+            .call("mcp.guidance", json!({}))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let descriptions = &bundle["tool_descriptions"];
+        assert_eq!(
+            descriptions["ask"],
+            json!(agentchat_policy::guidance::TOOL_DESC_ASK_PRIVATE_SELECTOR),
+            "{release}"
+        );
+        assert_eq!(
+            descriptions["reply"],
+            json!(agentchat_policy::guidance::TOOL_DESC_REPLY_PRIVATE_SELECTOR),
+            "{release}"
+        );
+        assert_eq!(descriptions["inbox"], json!(inbox), "{release}");
+    }
 }
 
 #[tokio::test]

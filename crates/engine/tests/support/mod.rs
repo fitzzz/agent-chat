@@ -619,12 +619,19 @@ type ListenerMap = Arc<Mutex<BTreeMap<EndpointId, ListenerSlot>>>;
 pub struct RecordingEndpoints {
     pub endpoints: Mutex<Vec<EndpointSummary>>,
     pub rings: Mutex<Vec<(EndpointId, Doorbell)>>,
+    /// Every ring's endpoint, doorbell kind, and `RingMode` (Fix B: notices ring `IdleOnly`).
+    pub ring_log: Mutex<Vec<(EndpointId, agentchat_policy::DoorbellKind, RingMode)>>,
     pub notes: Mutex<Vec<(EndpointId, QuietNote)>>,
     pub context: Mutex<SessionContext>,
     pub pid_bindings: Mutex<BTreeMap<Pid, EndpointId>>,
     pub ring_outcome: Mutex<DeliveryOutcome>,
+    pub ring_modes: Mutex<Vec<RingMode>>,
+    /// While set, a ring stays in flight until this is notified.
+    pub ring_gate: Mutex<Option<Arc<Notify>>>,
     pub context_reads: AtomicUsize,
     pub listeners: ListenerMap,
+    /// The kind of the listener parked on each endpoint (mirrors `ConnectorHost` Step 1).
+    pub listener_kinds: Arc<Mutex<BTreeMap<EndpointId, ListenerKind>>>,
     pub next_listener: AtomicU64,
     pub wake_path_override: Mutex<Option<WakePath>>,
 }
@@ -642,12 +649,16 @@ impl RecordingEndpoints {
                 repo_root: None,
             }]),
             rings: Mutex::new(Vec::new()),
+            ring_log: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
             context: Mutex::new(SessionContext::default()),
             pid_bindings: Mutex::new(BTreeMap::new()),
             ring_outcome: Mutex::new(DeliveryOutcome::Delivered { native_turn: None }),
+            ring_modes: Mutex::new(Vec::new()),
+            ring_gate: Mutex::new(None),
             context_reads: AtomicUsize::new(0),
             listeners: Arc::new(Mutex::new(BTreeMap::new())),
+            listener_kinds: Arc::new(Mutex::new(BTreeMap::new())),
             next_listener: AtomicU64::new(1),
             wake_path_override: Mutex::new(None),
         }
@@ -702,7 +713,7 @@ impl Endpoints for RecordingEndpoints {
         &'a self,
         endpoint: &'e EndpointId,
         doorbell: Cleared<Doorbell>,
-        _mode: RingMode,
+        mode: RingMode,
     ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
     where
         'a: 'b,
@@ -710,16 +721,33 @@ impl Endpoints for RecordingEndpoints {
         Self: 'b,
     {
         Box::pin(async move {
+            self.ring_modes.lock().unwrap().push(mode);
+            self.ring_log
+                .lock()
+                .unwrap()
+                .push((endpoint.clone(), doorbell.get().kind, mode));
             self.rings
                 .lock()
                 .unwrap()
                 .push((endpoint.clone(), doorbell.get().clone()));
-            let listener_tx = self
-                .listeners
-                .lock()
-                .unwrap()
-                .remove(endpoint)
-                .map(|(_, tx)| tx);
+            let gate = self.ring_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            // Like `ConnectorHost` Step 1, an `IdleOnly` ring is never pushed down a channel
+            // listener, which cannot tell whether the session is mid-turn.
+            let channel_skips = mode == RingMode::IdleOnly
+                && self.listener_kinds.lock().unwrap().get(endpoint)
+                    == Some(&ListenerKind::Channel);
+            let listener_tx = if channel_skips {
+                None
+            } else {
+                self.listeners
+                    .lock()
+                    .unwrap()
+                    .remove(endpoint)
+                    .map(|(_, tx)| tx)
+            };
             if let Some(tx) = listener_tx {
                 let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                 if tx
@@ -789,13 +817,17 @@ impl Endpoints for RecordingEndpoints {
         &'a self,
         endpoint: &'e EndpointId,
         _peer: Option<Pid>,
-        _kind: ListenerKind,
+        kind: ListenerKind,
     ) -> BoxFuture<'b, Result<LiveListener, ConnectorError>>
     where
         'a: 'b,
         'e: 'b,
         Self: 'b,
     {
+        self.listener_kinds
+            .lock()
+            .unwrap()
+            .insert(endpoint.clone(), kind);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let id = ListenerId(self.next_listener.fetch_add(1, Ordering::Relaxed));
         let ep = endpoint.clone();
