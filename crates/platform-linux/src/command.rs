@@ -122,12 +122,22 @@ pub(crate) mod fake {
         }
 
         pub(crate) fn script(&self, program: &str, status: i32, stdout: &str) {
+            self.script_with_stderr(program, status, stdout, "");
+        }
+
+        pub(crate) fn script_with_stderr(
+            &self,
+            program: &str,
+            status: i32,
+            stdout: &str,
+            stderr: &str,
+        ) {
             self.outputs.lock().unwrap().insert(
                 program.to_string(),
                 CommandOutput {
                     status: Some(status),
                     stdout: stdout.to_string(),
-                    stderr: String::new(),
+                    stderr: stderr.to_string(),
                 },
             );
         }

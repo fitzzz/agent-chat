@@ -425,6 +425,13 @@ pub enum PanelCommand {
         hold: HoldId,
         message: String,
     },
+    /// The shell failed to deliver a non-hold panel action (such as a Law L8 setting
+    /// confirmation, policy dial change, or share-link connect); display `message` visibly in the
+    /// popover (scoped to `setting_request_id` when applicable, or as a panel-wide error notice).
+    DispatchFailed {
+        setting_request_id: Option<String>,
+        message: String,
+    },
 }
 
 /// Events a native desktop panel reports back to the shell.

@@ -132,6 +132,31 @@ window.agentchat-panel {
   margin-top: 2px;
 }
 
+.card-error {
+  background-color: #F7F7F7;
+  border: 1px solid #E5E5E5;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #111111;
+  margin-top: 2px;
+}
+
+.panel-error {
+  background-color: #F7F7F7;
+  border: 1px solid #E5E5E5;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 10px 12px 2px 12px;
+}
+
+.panel-error-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: #111111;
+}
+
 .card-done {
   font-size: 13px;
   font-weight: 600;

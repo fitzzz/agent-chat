@@ -72,9 +72,15 @@ With a panel (`ShellPlatform.panel.available()` after a successful `start`):
 - A left click (`TrayEvent::Activated`) sends `TogglePopover`. The right-click menu is the crisp
   fallback from `projection::minimal`: headline, `Open panel` (`ShowPopover`), `Pause sharing` /
   `Resume sharing` (`SetPaused`), `Open Web Portal` (`OpenWeb { path: "/" }`), `Quit tray`.
-- `PanelEvent::Intent` dispatches over `view.dispatch` (returned `http(s)` URLs open in the browser),
-  `OpenWeb(path)` resolves the portal URL through the daemon and opens it, `QuitRequested` quits,
-  `CopyText` and `PopoverClosed` are informational (the host already used the system clipboard).
+- `PanelEvent::Intent` dispatches over `view.dispatch` (returned `http(s)` URLs open in the browser);
+  rejected dispatches surface presenter-owned plain-English feedback instead of failing silently
+  (`PanelCommand::ActionFailed` restores approval cards/drafts, `PanelCommand::DispatchFailed` shows
+  inline selectable feedback on Law L8 setting confirmation cards or a dismissible popover banner
+  for other actions, including the exact Linux polkit policy install hint when
+  `/usr/share/polkit-1/actions/dev.agentchat.policy` is missing; right-click menu/notification
+  failures show a desktop notification). `OpenWeb(path)` resolves the portal URL through the daemon
+  and opens it, `QuitRequested` quits, `CopyText` and `PopoverClosed` are informational (the host
+  already used the system clipboard).
 - Presenter `Open` buttons: `Approvals` and `Setup` show the popover, `Sessions` and `Activity` open
   `/sessions` and `/activity` in the web portal.
 - When the daemon goes away the panel receives a calm offline view (`panel::offline_view`) and every

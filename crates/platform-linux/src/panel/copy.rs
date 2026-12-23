@@ -33,6 +33,7 @@ pub const ACTIONS_ACCOUNT_DEFAULT: &str = "Use account default";
 
 pub const SETTING_ACCEPT: &str = "Allow this change";
 pub const SETTING_DECLINE: &str = "Keep my setting";
+pub const DISMISS: &str = "Dismiss";
 
 pub const QUICK_CONNECT_PLACEHOLDER: &str = "Paste a share link…";
 pub const QUICK_CONNECT_BUTTON: &str = "Connect";
@@ -221,6 +222,7 @@ mod tests {
             ACTIONS_ACCOUNT_DEFAULT,
             SETTING_ACCEPT,
             SETTING_DECLINE,
+            DISMISS,
             QUICK_CONNECT_PLACEHOLDER,
             QUICK_CONNECT_BUTTON,
             QUICK_CONNECT_SENT,

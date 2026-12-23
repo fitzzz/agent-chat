@@ -34,6 +34,8 @@ struct RenderKey {
     replying: BTreeSet<HoldId>,
     completed: BTreeMap<HoldId, &'static str>,
     errors: BTreeMap<HoldId, String>,
+    setting_errors: BTreeMap<String, String>,
+    panel_error: Option<String>,
     copied: Option<String>,
 }
 
@@ -205,10 +207,15 @@ impl TrayPopover {
         self.window.set_visible(false);
         self.replying.borrow_mut().clear();
         *self.copied.borrow_mut() = None;
+        ui.clear_transient_errors();
         if notify {
             ui.emit(PanelEvent::PopoverClosed);
         }
         ui.popover_visibility_changed();
+    }
+
+    pub fn clear_connect_note(&self) {
+        self.connect_note.set_visible(false);
     }
 
     fn focus_changed(&self, ui: &Rc<PanelUi>, active: bool) {
@@ -282,12 +289,22 @@ impl TrayPopover {
             .iter()
             .filter_map(|c| ui.action_error(&c.hold).map(|e| (c.hold.clone(), e)))
             .collect();
+        let setting_errors = model
+            .settings
+            .iter()
+            .filter_map(|s| {
+                ui.setting_error(&s.request_id)
+                    .map(|e| (s.request_id.clone(), e))
+            })
+            .collect();
         let key = RenderKey {
             model,
             expanded: self.expanded.borrow().clone(),
             replying: self.replying.borrow().clone(),
             completed,
             errors,
+            setting_errors,
+            panel_error: ui.panel_error(),
             copied: self.copied.borrow().clone(),
         };
         if self.last.borrow().as_ref() == Some(&key) {
@@ -319,6 +336,10 @@ impl TrayPopover {
             self.body.append(&strip);
         }
 
+        if let Some(err) = &key.panel_error {
+            self.body.append(&panel_error_banner(err));
+        }
+
         let mut focus = None;
         if !model.settings.is_empty() || !model.waiting.is_empty() {
             self.body.append(&widgets::single_line(
@@ -327,7 +348,12 @@ impl TrayPopover {
             ));
         }
         for setting in &model.settings {
-            self.body.append(&setting_card(setting));
+            self.body.append(&setting_card(
+                setting,
+                key.setting_errors
+                    .get(&setting.request_id)
+                    .map(String::as_str),
+            ));
         }
         for card in &model.waiting {
             let replying = key.replying.contains(&card.hold);
@@ -399,10 +425,29 @@ fn header(model: &PopoverModel) -> gtk4::Box {
     header
 }
 
-fn setting_card(setting: &model::SettingModel) -> gtk4::Box {
+fn panel_error_banner(message: &str) -> gtk4::Box {
+    let banner = gtk4::Box::new(Orientation::Vertical, 6);
+    banner.add_css_class("panel-error");
+    let text = widgets::label(message, "panel-error-text");
+    text.set_selectable(true);
+    banner.append(&text);
+    let dismiss = widgets::button(copy::DISMISS, ButtonKind::Subtle);
+    dismiss.add_css_class("link");
+    dismiss.set_halign(Align::End);
+    dismiss.connect_clicked(|_| super::ui::with(|u| u.clear_panel_error()));
+    banner.append(&dismiss);
+    banner
+}
+
+fn setting_card(setting: &model::SettingModel, error: Option<&str>) -> gtk4::Box {
     let card = gtk4::Box::new(Orientation::Vertical, 8);
     card.add_css_class("card");
     card.append(&widgets::label(&setting.summary, "card-title"));
+    if let Some(err) = error {
+        let notice = widgets::label(err, "card-error");
+        notice.set_selectable(true);
+        card.append(&notice);
+    }
     let row = gtk4::Box::new(Orientation::Horizontal, 6);
     let accept = widgets::button(copy::SETTING_ACCEPT, ButtonKind::Primary);
     let keep = widgets::button(copy::SETTING_DECLINE, ButtonKind::Secondary);
@@ -410,6 +455,7 @@ fn setting_card(setting: &model::SettingModel) -> gtk4::Box {
         let id = setting.request_id.clone();
         button.connect_clicked(move |_| {
             super::ui::with(|u| {
+                u.clear_setting_error(&id);
                 if let Some(event) = u
                     .view()
                     .and_then(|v| model::setting_event(&v, &id, accept_it))

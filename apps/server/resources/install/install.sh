@@ -870,6 +870,11 @@ EOF
       fi
     fi
   fi
+  if [ ! -f /usr/share/polkit-1/actions/dev.agentchat.policy ]; then
+    printf '  %s·%s %s%-10s%s %s\n' "$M" "$R" "$M" "Polkit" "$R" "Optional OS confirmation policy is not installed yet."
+    printf '    %-10s %s\n' "" "To confirm standing permission changes in the tray, run:"
+    printf '    %-10s %s print-polkit-policy | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy\n' "" "$(sh_quote "${BIN_DIR}/${DAEMON}")"
+  fi
 fi
 
 case ":${PATH}:" in

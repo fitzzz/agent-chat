@@ -28,8 +28,8 @@ use agentchat_ipc_contract::{
     ClientKind, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
 };
 use agentchat_platform_api::{
-    NotificationEvent, PanelCommand, PanelEvent, ShellPlatform, SurfaceRequest, TrayEvent,
-    TrayModel,
+    Notification, NotificationEvent, Os, PanelCommand, PanelEvent, ShellPlatform, SurfaceRequest,
+    TrayEvent, TrayModel,
 };
 use agentchat_viewmodel::{
     Screen, ScreenState, TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
@@ -280,6 +280,23 @@ impl Shell {
         }
     }
 
+    fn is_linux(&self) -> bool {
+        self.platform.caps.os == Os::Linux
+    }
+
+    async fn show_error_notification(&self, message: &str) {
+        let note = Notification {
+            key: "dispatch-error".to_string(),
+            title: format!("{} could not apply change", self.brand.display_name),
+            body: message.to_string(),
+            urgent: false,
+            actions: Vec::new(),
+        };
+        if let Err(e) = self.platform.notifier.show(note).await {
+            tracing::debug!(error = %e, "error notification unavailable");
+        }
+    }
+
     async fn open_web_or(
         &self,
         path: &str,
@@ -291,6 +308,7 @@ impl Shell {
             ViewIntent::OpenWeb {
                 path: path.to_string(),
             },
+            self.is_linux(),
         )
         .await
             && let Some(url) = openable_web_url(&resp)
@@ -340,11 +358,16 @@ impl Shell {
                 let _ = self.panel_send(PanelCommand::ShowPopover).await;
             }
             MenuTarget::Dispatch(intent) => {
-                if let Some(resp) = dispatch(client, intent).await {
-                    if let Some(url) = openable_web_url(&resp) {
-                        self.open(SurfaceRequest::Web { url }).await;
-                    } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
-                        self.open_screen_surface(snapshot.state, client).await;
+                match dispatch_result(client, intent, self.is_linux()).await {
+                    Ok(resp) => {
+                        if let Some(url) = openable_web_url(&resp) {
+                            self.open(SurfaceRequest::Web { url }).await;
+                        } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
+                            self.open_screen_surface(snapshot.state, client).await;
+                        }
+                    }
+                    Err(message) => {
+                        self.show_error_notification(&message).await;
                     }
                 }
             }
@@ -420,11 +443,25 @@ impl Shell {
         }
     }
 
+    fn intent_setting_request_id(&self, intent: &ViewIntent) -> Option<String> {
+        match intent {
+            ViewIntent::ConfirmServerRequest { request_id, .. } => Some(request_id.clone()),
+            ViewIntent::InvokeToken { token } => self.tray_view.as_ref().and_then(|v| {
+                v.setting_requests
+                    .iter()
+                    .find(|req| &req.accept_token == token || &req.decline_token == token)
+                    .map(|req| req.request_id.clone())
+            }),
+            _ => None,
+        }
+    }
+
     async fn on_panel(&mut self, event: PanelEvent, client: Option<&DaemonClient>) -> bool {
         match event {
             PanelEvent::Intent(intent) => {
                 let hold = self.intent_hold_id(&intent);
-                match dispatch_result(client, intent).await {
+                let setting_request_id = self.intent_setting_request_id(&intent);
+                match dispatch_result(client, intent, self.is_linux()).await {
                     Ok(resp) => {
                         if let Some(url) = openable_web_url(&resp) {
                             self.open(SurfaceRequest::Web { url }).await;
@@ -434,9 +471,23 @@ impl Shell {
                     }
                     Err(message) => {
                         if let Some(hold) = hold {
-                            let _ = self
-                                .panel_send(PanelCommand::ActionFailed { hold, message })
-                                .await;
+                            if !self
+                                .panel_send(PanelCommand::ActionFailed {
+                                    hold,
+                                    message: message.clone(),
+                                })
+                                .await
+                            {
+                                self.show_error_notification(&message).await;
+                            }
+                        } else if !self
+                            .panel_send(PanelCommand::DispatchFailed {
+                                setting_request_id,
+                                message: message.clone(),
+                            })
+                            .await
+                        {
+                            self.show_error_notification(&message).await;
                         }
                     }
                 }
@@ -536,6 +587,7 @@ impl Shell {
 async fn dispatch_result(
     client: Option<&DaemonClient>,
     intent: ViewIntent,
+    is_linux: bool,
 ) -> Result<serde_json::Value, String> {
     let Some(client) = client else {
         tracing::info!("daemon offline; view intent dropped");
@@ -546,6 +598,12 @@ async fn dispatch_result(
         .await
     {
         Ok(val) => Ok(val),
+        Err(ShellError::Rejected { code, message }) => {
+            tracing::warn!(code, message = %message, "view.dispatch rejected");
+            Err(agentchat_presenter::copy::dispatch_error_message(
+                &message, is_linux,
+            ))
+        }
         Err(e) => {
             tracing::warn!(error = %e, "view.dispatch failed");
             Err("Action did not go through. Try again.".to_string())
@@ -553,8 +611,12 @@ async fn dispatch_result(
     }
 }
 
-async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) -> Option<serde_json::Value> {
-    dispatch_result(client, intent).await.ok()
+async fn dispatch(
+    client: Option<&DaemonClient>,
+    intent: ViewIntent,
+    is_linux: bool,
+) -> Option<serde_json::Value> {
+    dispatch_result(client, intent, is_linux).await.ok()
 }
 
 fn openable_web_url(resp: &serde_json::Value) -> Option<String> {

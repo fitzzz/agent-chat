@@ -192,7 +192,9 @@ pub fn card(
     }
 
     if let Some(err) = &state.error {
-        root.append(&label(err, "card-caution"));
+        let notice = label(err, "card-error");
+        notice.set_selectable(true);
+        root.append(&notice);
     }
 
     if state.replying {

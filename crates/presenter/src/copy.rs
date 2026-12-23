@@ -78,6 +78,55 @@ pub const ACTION_POLICIES: [ActionPolicy; 3] = [
     ActionPolicy::AllowEveryoneHere,
 ];
 
+/// Linux polkit policy path required for OS presence confirmation.
+pub const LINUX_POLKIT_POLICY_PATH: &str = "/usr/share/polkit-1/actions/dev.agentchat.policy";
+
+/// One-line Linux command to install the polkit policy from the installed daemon binary.
+pub const LINUX_POLKIT_INSTALL_HINT: &str = "agentchatd print-polkit-policy | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy";
+
+/// Plain-English feedback shown in desktop views when `view.dispatch` is rejected by the daemon.
+///
+/// Translates presence and policy errors into clear, actionable guidance instead of swallowing
+/// failures or exposing raw JSON-RPC errors.
+#[must_use]
+pub fn dispatch_error_message(raw_message: &str, is_linux: bool) -> String {
+    let cleaned = strip_controls(raw_message, false);
+    let trimmed = cleaned.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("user presence verification is unavailable")
+        || lower.contains("polkit approval action is not installed")
+    {
+        if is_linux {
+            return format!(
+                "OS confirmation is unavailable because {LINUX_POLKIT_POLICY_PATH} is not installed. Run: {LINUX_POLKIT_INSTALL_HINT}"
+            );
+        }
+        return "OS confirmation is unavailable on this computer. Apply this change from a terminal with `agentchat`.".to_string();
+    }
+    if lower.contains("user presence was not verified")
+        || lower.contains("user presence verification cancelled")
+        || lower.contains("polkit denied")
+        || lower.contains("pkcheck")
+    {
+        if is_linux {
+            return "OS confirmation was cancelled, denied, or failed. Try again, or run `agentchat doctor` to check polkit setup.".to_string();
+        }
+        return "OS confirmation was cancelled or denied. Try again to apply this change."
+            .to_string();
+    }
+    if lower.contains("stale or forged action token") {
+        return "This item just updated. Click again to confirm.".to_string();
+    }
+    if lower.contains("session is no longer shared") {
+        return "This session is no longer shared.".to_string();
+    }
+    let scrubbed = humane_label(trimmed, "");
+    if scrubbed.is_empty() {
+        return "Action did not go through. Try again.".to_string();
+    }
+    format!("Could not apply change: {}", truncate_chars(&scrubbed, 180))
+}
+
 /// Tray headline while the shell has no snapshot yet.
 #[must_use]
 pub fn shell_connecting(display_name: &str) -> String {
@@ -833,6 +882,42 @@ mod tests {
                 true
             ),
             "hixok"
+        );
+    }
+
+    #[test]
+    fn dispatch_error_message_explains_polkit_and_never_uses_em_dashes() {
+        let missing_linux = dispatch_error_message(
+            "user presence verification is unavailable on this device",
+            true,
+        );
+        assert!(missing_linux.contains(LINUX_POLKIT_POLICY_PATH));
+        assert!(missing_linux.contains("agentchatd print-polkit-policy"));
+        assert!(!missing_linux.contains('\u{2014}'));
+
+        let missing_other = dispatch_error_message(
+            "user presence verification is unavailable on this device",
+            false,
+        );
+        assert!(missing_other.contains("OS confirmation is unavailable"));
+        assert!(!missing_other.contains("polkit"));
+
+        let failed_linux = dispatch_error_message("user presence was not verified", true);
+        assert!(failed_linux.contains("cancelled, denied, or failed"));
+        assert!(failed_linux.contains("agentchat doctor"));
+
+        let stale = dispatch_error_message("stale or forged action token", true);
+        assert!(stale.contains("Click again"));
+
+        let generic = dispatch_error_message("repository policy caps actions", true);
+        assert_eq!(
+            generic,
+            "Could not apply change: repository policy caps actions"
+        );
+
+        assert_eq!(
+            dispatch_error_message("   ", true),
+            "Action did not go through. Try again."
         );
     }
 }

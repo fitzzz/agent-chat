@@ -1080,6 +1080,11 @@ URL_HANDLER
       more "Run: xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat"
     fi
   fi
+  if [ ! -f /usr/share/polkit-1/actions/dev.agentchat.policy ]; then
+    note "Polkit" "Optional OS confirmation policy is not installed yet."
+    more "To confirm standing permission changes in the tray, run:"
+    more "$(sh_quote "$BIN_DIR/agentchatd") print-polkit-policy | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy"
+  fi
   fi
 fi
 

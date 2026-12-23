@@ -50,6 +50,8 @@ enum Command {
     },
     /// Print Hyprland window rules for review popups (never edits your config).
     PrintHyprlandRules,
+    /// Print the Linux polkit policy XML for OS confirmation of standing permissions.
+    PrintPolkitPolicy,
     /// Print the directories and endpoint this daemon uses.
     Paths,
 }
@@ -138,6 +140,13 @@ async fn run(args: Args) -> Result<(), String> {
                 Ok(())
             }
             None => Err("Hyprland rules only apply to Linux desktops".to_string()),
+        },
+        Command::PrintPolkitPolicy => match platform_select::polkit_policy(&brand) {
+            Some(policy) => {
+                print!("{policy}");
+                Ok(())
+            }
+            None => Err("Polkit policy only applies to Linux".to_string()),
         },
         Command::Paths => {
             let p = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;

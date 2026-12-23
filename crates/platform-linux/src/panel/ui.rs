@@ -68,6 +68,8 @@ pub struct PanelUi {
     drafts: RefCell<BTreeMap<HoldId, String>>,
     pending_reply: RefCell<BTreeMap<HoldId, Surface>>,
     action_errors: RefCell<BTreeMap<HoldId, String>>,
+    setting_errors: RefCell<BTreeMap<String, String>>,
+    panel_error: RefCell<Option<String>>,
     pub(crate) popover: TrayPopover,
     pub(crate) decision: DecisionWindow,
 }
@@ -95,6 +97,8 @@ pub fn install(emitter: Emitter, product: &str, layer_shell: bool) -> Rc<PanelUi
         drafts: RefCell::new(BTreeMap::new()),
         pending_reply: RefCell::new(BTreeMap::new()),
         action_errors: RefCell::new(BTreeMap::new()),
+        setting_errors: RefCell::new(BTreeMap::new()),
+        panel_error: RefCell::new(None),
         popover: TrayPopover::new(product, layer_shell),
         decision: DecisionWindow::new(product, layer_shell),
     });
@@ -125,6 +129,10 @@ impl PanelUi {
             PanelCommand::ShowDecision(card) => self.decision.show(self, card),
             PanelCommand::HideDecision(hold) => self.decision.hide(self, &hold),
             PanelCommand::ActionFailed { hold, message } => self.action_failed(&hold, message),
+            PanelCommand::DispatchFailed {
+                setting_request_id,
+                message,
+            } => self.dispatch_failed(setting_request_id, message),
         }
     }
 
@@ -139,10 +147,29 @@ impl PanelUi {
             self.action_errors
                 .borrow_mut()
                 .retain(|h, _| live.contains(h));
+            let live_settings: std::collections::BTreeSet<&str> = view
+                .setting_requests
+                .iter()
+                .map(|r| r.request_id.as_str())
+                .collect();
+            self.setting_errors
+                .borrow_mut()
+                .retain(|id, _| live_settings.contains(id.as_str()));
         }
         *self.view.borrow_mut() = Some(view);
         self.popover.render(self);
         self.decision.refresh(self);
+    }
+
+    fn dispatch_failed(self: &Rc<Self>, setting_request_id: Option<String>, message: String) {
+        self.popover.clear_connect_note();
+        if let Some(id) = setting_request_id {
+            *self.panel_error.borrow_mut() = None;
+            self.setting_errors.borrow_mut().insert(id, message);
+        } else {
+            *self.panel_error.borrow_mut() = Some(message);
+        }
+        self.popover.render(self);
     }
 
     fn action_failed(self: &Rc<Self>, hold: &HoldId, message: String) {
@@ -208,6 +235,37 @@ impl PanelUi {
     #[must_use]
     pub fn action_error(&self, hold: &HoldId) -> Option<String> {
         self.action_errors.borrow().get(hold).cloned()
+    }
+
+    #[must_use]
+    pub fn setting_error(&self, request_id: &str) -> Option<String> {
+        self.setting_errors.borrow().get(request_id).cloned()
+    }
+
+    #[must_use]
+    pub fn panel_error(&self) -> Option<String> {
+        self.panel_error.borrow().clone()
+    }
+
+    pub fn clear_setting_error(self: &Rc<Self>, request_id: &str) {
+        if self
+            .setting_errors
+            .borrow_mut()
+            .remove(request_id)
+            .is_some()
+        {
+            self.popover.render(self);
+        }
+    }
+
+    pub fn clear_panel_error(self: &Rc<Self>) {
+        if self.panel_error.borrow_mut().take().is_some() {
+            self.popover.render(self);
+        }
+    }
+
+    pub fn clear_transient_errors(&self) {
+        *self.panel_error.borrow_mut() = None;
     }
 
     #[must_use]

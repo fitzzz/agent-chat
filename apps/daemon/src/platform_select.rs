@@ -186,6 +186,19 @@ pub fn hyprland_rules(brand: &Brand) -> Option<String> {
     }
 }
 
+/// Polkit policy XML for Linux approval presence checks (Linux only).
+pub fn polkit_policy(brand: &Brand) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(agentchat_platform_linux::presence::polkit_policy(brand))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = brand;
+        None
+    }
+}
+
 /// Resolves when the service manager asks the daemon to stop (SIGTERM on Unix, Ctrl-C everywhere).
 pub async fn terminate_requested() {
     #[cfg(unix)]
@@ -370,6 +383,16 @@ mod tests {
     fn hyprland_rules_are_linux_only() {
         let rules = hyprland_rules(&Brand::CURRENT);
         assert_eq!(rules.is_some(), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn polkit_policy_is_linux_only() {
+        let policy = polkit_policy(&Brand::CURRENT);
+        assert_eq!(policy.is_some(), cfg!(target_os = "linux"));
+        if let Some(xml) = policy {
+            assert!(xml.contains("dev.agentchat.approve-action"));
+            assert!(xml.contains("<allow_active>auth_self</allow_active>"));
+        }
     }
 
     #[test]

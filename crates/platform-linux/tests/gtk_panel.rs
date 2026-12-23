@@ -520,6 +520,51 @@ fn broadway_panel_surfaces() {
             token: ActionToken("t-accept".into())
         })
     );
+    // Visible inline feedback when a setting confirmation fails (e.g. polkit missing/cancelled).
+    let setting_err = "OS confirmation is unavailable because /usr/share/polkit-1/actions/dev.agentchat.policy is not installed.";
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: Some("req-1".into()),
+        message: setting_err.into(),
+    });
+    pump(20);
+    assert!(
+        texts(&surface(false)).iter().any(|t| t == setting_err),
+        "setting card should show inline error: {:?}",
+        texts(&surface(false))
+    );
+    // Retrying clears the stale error immediately before re-emitting.
+    button(&surface(false), "Allow this change").emit_clicked();
+    assert_eq!(
+        next_event(&mut rx),
+        PanelEvent::Intent(ViewIntent::InvokeToken {
+            token: ActionToken("t-accept".into())
+        })
+    );
+    pump(20);
+    assert!(
+        !texts(&surface(false)).iter().any(|t| t == setting_err),
+        "setting error should clear on retry"
+    );
+
+    // Panel-wide error banner for non-setting dispatch failures, dismissible via Dismiss.
+    let panel_err = "OS confirmation was cancelled, denied, or failed.";
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: None,
+        message: panel_err.into(),
+    });
+    pump(20);
+    assert!(
+        texts(&surface(false)).iter().any(|t| t == panel_err),
+        "popover should show panel-wide error banner: {:?}",
+        texts(&surface(false))
+    );
+    button(&surface(false), "Dismiss").emit_clicked();
+    pump(20);
+    assert!(
+        !texts(&surface(false)).iter().any(|t| t == panel_err),
+        "panel error banner should disappear on Dismiss"
+    );
+    let popover = surface(false);
     find::<gtk4::Switch>(&popover, |_| true).set_active(false);
     assert_eq!(
         next_event(&mut rx),
