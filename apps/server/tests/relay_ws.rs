@@ -717,3 +717,123 @@ async fn ready_state_rev_and_presence_push_and_45s_touch_preserve_90s_windows(ap
     assert!(withdrawn.presence_at.is_none());
     assert!(!withdrawn.has_fresh_presence(app::domain::now_ms()));
 }
+
+#[laravel::test]
+async fn ping_pongs_promptly_and_throttles_touch_to_30s_within_the_90s_window(app: Application) {
+    async fn last_seen(device: i64) -> i64 {
+        app::store::devices::find(device)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen_at
+    }
+    /// Two rounds: the serial session loop finishes the first Ping's touch before the second Pong.
+    async fn ping(session: &mut Session) {
+        for _ in 0..2 {
+            session.send(&ClientFrame::Ping).await;
+            assert_eq!(session.next().await, ServerFrame::Pong);
+        }
+    }
+
+    let p = pair(&app).await;
+    let device = p.alice.device_pk;
+    let (mut alice, _) = connect(&p.alice, 0).await;
+
+    // Backdate the row so the store's own 45 s throttle never hides a session-level touch.
+    let backdated = app::domain::now_ms() - 60_000;
+    laravel::db::query!("UPDATE devices SET last_seen_at = {backdated} WHERE id = {device}")
+        .update()
+        .await
+        .unwrap();
+    app.travel(20.seconds());
+    ping(&mut alice).await;
+    assert_eq!(last_seen(device).await, backdated, "touched before 30 s");
+
+    app.travel(11.seconds());
+    ping(&mut alice).await;
+    let touched = last_seen(device).await;
+    assert!(touched > backdated, "touched once 30 s have passed");
+
+    // Pings 50 s apart keep the device online past the original 90 s window.
+    for _ in 0..2 {
+        app.travel(50.seconds());
+        ping(&mut alice).await;
+        let row = app::store::devices::find(device).await.unwrap().unwrap();
+        assert!(row.is_online(app::domain::now_ms()));
+    }
+    assert!(last_seen(device).await >= touched + 100_000);
+}
+
+/// Runs one authenticated session for `device` behind `pump_with_timeouts` on a real socket.
+async fn pumped_session(device: &TestDevice, read_idle_timeout: Duration) -> ws_client::WsClient {
+    use laravel::axum::extract::ws::WebSocketUpgrade;
+
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let (in_tx, in_rx) = mpsc::channel::<String>(64);
+    let (out_tx, out_rx) = mpsc::channel::<Outbound>(64);
+    laravel::task::spawn(session::run(in_rx, out_tx, hub, NONCE, ORIGIN.to_owned()));
+    let channels = Arc::new(std::sync::Mutex::new(Some((in_tx, out_rx))));
+    let router = laravel::axum::Router::new().route(
+        "/pump",
+        laravel::axum::routing::get(move |ws: WebSocketUpgrade| async move {
+            let (in_tx, out_rx) = channels.lock().unwrap().take().unwrap();
+            ws.on_upgrade(move |socket| {
+                app::relay::ws::pump_with_timeouts(
+                    socket,
+                    in_tx,
+                    out_rx,
+                    Duration::from_millis(50),
+                    read_idle_timeout,
+                )
+            })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(listener, router).await;
+    });
+
+    let mut socket = ws_client::WsClient::connect(addr, "/pump").await;
+    assert_eq!(socket.recv_json().await["type"], "challenge");
+    for frame in [hello(device, 0), prove(device, &NONCE, ORIGIN)] {
+        socket
+            .send_text(&serde_json::to_string(&frame).unwrap())
+            .await;
+    }
+    assert_eq!(socket.recv_json().await["type"], "ready");
+    socket
+}
+
+#[laravel::test]
+async fn read_idle_timeout_drops_a_silent_client_but_keeps_a_pinging_one(app: Application) {
+    let p = pair(&app).await;
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let idle = Duration::from_millis(500);
+
+    // `WsClient` never answers RFC Pings, so it stands in for a half-open connection.
+    let mut silent = pumped_session(&p.alice, idle).await;
+    assert!(hub.is_connected(p.alice.device_pk));
+    let closed = tokio::time::timeout(Duration::from_secs(5), silent.recv())
+        .await
+        .expect("an idle socket is closed");
+    assert_eq!(closed, ws_client::Frame::Close(session::CLOSE_NORMAL));
+    let mut connected = true;
+    for _ in 0..100 {
+        connected = hub.is_connected(p.alice.device_pk);
+        if !connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!connected, "the dead socket must leave the hub");
+
+    // A client that Pings outlives several idle windows.
+    let mut pinging = pumped_session(&p.bob, idle).await;
+    for _ in 0..15 {
+        tokio::time::sleep(idle / 5).await;
+        pinging.send_text(r#"{"type":"ping"}"#).await;
+        assert_eq!(pinging.recv_json().await["type"], "pong");
+    }
+    assert!(hub.is_connected(p.bob.device_pk));
+}

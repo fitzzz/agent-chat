@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use laravel::axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use laravel::container::Inject;
@@ -14,7 +15,7 @@ use laravel::rate_limit::{self, Limit};
 use tokio::sync::mpsc;
 
 use super::hub::Hub;
-use super::session::{self, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound};
+use super::session::{self, CLOSE_NORMAL, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound};
 use crate::config::ServerSettings;
 use crate::domain::limits::{MAX_ENVELOPE_BYTES, WS_UPGRADES_PER_MINUTE_PER_IP};
 use crate::domain::secrets::random_bytes32;
@@ -28,6 +29,17 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// RFC 6455 protocol-level WebSocket `Ping` keepalive interval (keeps connections alive past
 /// 20 s / 60 s reverse-proxy idle timeouts without application-layer DB traffic).
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Closes a socket that sends nothing for this long (three [`WS_PING_INTERVAL`]s), so a half-open
+/// connection stops counting as live in the [`Hub`]. Clients Ping every 15 s, and every RFC 6455
+/// client also answers the protocol Pings above.
+pub const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Bound on a best-effort close frame to a peer that may no longer be reading.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// RFC 6455 "going away", sent when an outbound write stalls.
+const CLOSE_GOING_AWAY: u16 = 1001;
 
 /// Computes the canonical ASCII origin (`scheme://host[:port]`, default ports stripped) for the
 /// upgrade request, honoring trusted reverse-proxy `X-Forwarded-Proto` / `X-Forwarded-Host`
@@ -115,21 +127,69 @@ pub async fn pump(
     in_tx: mpsc::Sender<String>,
     out_rx: mpsc::Receiver<Outbound>,
 ) {
-    pump_with_ping_interval(socket, in_tx, out_rx, WS_PING_INTERVAL).await;
+    pump_with_timeouts(
+        socket,
+        in_tx,
+        out_rx,
+        WS_PING_INTERVAL,
+        WS_READ_IDLE_TIMEOUT,
+    )
+    .await;
 }
 
 /// Like [`pump`] with an explicit RFC 6455 `Message::Ping` keepalive interval (used by tests).
 pub async fn pump_with_ping_interval(
     socket: WebSocket,
     in_tx: mpsc::Sender<String>,
+    out_rx: mpsc::Receiver<Outbound>,
+    ping_interval: Duration,
+) {
+    // The floor keeps very short test intervals from closing sockets under scheduler jitter.
+    let read_idle_timeout = ping_interval.saturating_mul(3).max(Duration::from_secs(1));
+    pump_with_timeouts(socket, in_tx, out_rx, ping_interval, read_idle_timeout).await;
+}
+
+/// Sends a close frame, giving up after [`WS_CLOSE_TIMEOUT`].
+async fn close_bounded(
+    ws_sink: &mut SplitSink<WebSocket, Message>,
+    code: u16,
+    reason: &'static str,
+) {
+    let _ = tokio::time::timeout(
+        WS_CLOSE_TIMEOUT,
+        ws_sink.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
+
+/// Like [`pump`] with explicit keepalive and read-idle timeouts.
+///
+/// A socket that yields no frame of any kind for `read_idle_timeout` is closed with
+/// `1000 "idle timeout"`. Time spent waiting for the session to accept a frame does not count.
+pub async fn pump_with_timeouts(
+    socket: WebSocket,
+    in_tx: mpsc::Sender<String>,
     mut out_rx: mpsc::Receiver<Outbound>,
     ping_interval: Duration,
+    read_idle_timeout: Duration,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (close_tx, mut close_rx) = mpsc::channel::<(u16, &'static str)>(1);
 
     let reader = async move {
-        while let Some(incoming) = ws_stream.next().await {
+        loop {
+            let Ok(incoming) = tokio::time::timeout(read_idle_timeout, ws_stream.next()).await
+            else {
+                let _ = close_tx.try_send((CLOSE_NORMAL, "idle timeout"));
+                // End the session now, even if the dead socket never accepts the close frame.
+                drop(in_tx);
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, close_tx.closed()).await;
+                return;
+            };
+            let Some(incoming) = incoming else { return };
             match incoming {
                 Ok(Message::Text(text)) => {
                     if in_tx.send(text.as_str().to_owned()).await.is_err() {
@@ -155,12 +215,7 @@ pub async fn pump_with_ping_interval(
             tokio::select! {
                 biased;
                 Some((code, reason)) = close_rx.recv() => {
-                    let _ = ws_sink
-                        .send(Message::Close(Some(CloseFrame {
-                            code,
-                            reason: reason.into(),
-                        })))
-                        .await;
+                    close_bounded(&mut ws_sink, code, reason).await;
                     return;
                 }
                 _ = keepalive.tick() => {
@@ -169,6 +224,9 @@ pub async fn pump_with_ping_interval(
                         ws_sink.send(Message::Ping(laravel::axum::body::Bytes::new())),
                     )
                     .await;
+                    if sent.is_err() {
+                        close_bounded(&mut ws_sink, CLOSE_GOING_AWAY, "write timeout").await;
+                    }
                     if !matches!(sent, Ok(Ok(()))) {
                         return;
                     }
@@ -189,6 +247,9 @@ pub async fn pump_with_ping_interval(
                             ws_sink.send(Message::Text(text.into())),
                         )
                         .await;
+                        if sent.is_err() {
+                            close_bounded(&mut ws_sink, CLOSE_GOING_AWAY, "write timeout").await;
+                        }
                         if !matches!(sent, Ok(Ok(()))) {
                             return;
                         }

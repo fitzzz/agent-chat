@@ -3,7 +3,9 @@
 //! fallback. The server mailbox is the source of truth; rows are deleted individually when this
 //! client ACKs each durably processed cursor (`WHERE id = cursor`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::Url;
@@ -40,6 +43,13 @@ const MAX_CARRY_OVER_ACKS: usize = 4_096;
 const MAX_PROXY_HEADER_BYTES: usize = 8_192;
 /// Maximum pages fetched in one retry pass so the WS loop stays responsive to pings and ACKs.
 const MAX_RETRY_PAGES_PER_PASS: usize = 16;
+
+/// A Ping is lost once both it and the socket's last inbound frame are this many
+/// `ping_interval`s old (30 s in production).
+const PONG_SILENCE_MULTIPLIER: u32 = 2;
+/// Hard cap in `ping_interval`s on an unanswered Ping (60 s in production), even while other
+/// frames arrive: the server's RFC 6455 Ping writer can outlive a wedged protocol session.
+const PONG_HARD_CAP_MULTIPLIER: u32 = 4;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type PendingWaiter = (u64, oneshot::Sender<ServerFrame>);
@@ -100,6 +110,68 @@ struct SessionOutcome {
     uptime: Duration,
     close_code: Option<u16>,
     reason: &'static str,
+    ws: WsDiagnostics,
+}
+
+/// WebSocket keepalive state captured when a session ends (empty for SSE and long-poll).
+#[derive(Clone, Debug, Default)]
+struct WsDiagnostics {
+    pongs_received: u32,
+    since_last_rx_ms: Option<u64>,
+    since_ping_ms: Option<u64>,
+    /// Sanitized read-error kind from [`ws_error_kind`].
+    err_kind: Option<Cow<'static, str>>,
+}
+
+/// The single outstanding application-level `ClientFrame::Ping`.
+struct PendingPing {
+    /// When the Ping finished writing, so write latency never shrinks the Pong window.
+    sent_at: tokio::time::Instant,
+    /// In-flight ACKs written before this Ping, confirmed by its `ServerFrame::Pong`.
+    ack_mark: usize,
+}
+
+impl PendingPing {
+    /// When this Ping counts as missed: after [`PONG_SILENCE_MULTIPLIER`] intervals without any
+    /// inbound frame, or after [`PONG_HARD_CAP_MULTIPLIER`] intervals regardless of traffic.
+    fn deadline(
+        &self,
+        last_rx_at: tokio::time::Instant,
+        ping_interval: Duration,
+    ) -> tokio::time::Instant {
+        let silence =
+            self.sent_at.max(last_rx_at) + ping_interval.saturating_mul(PONG_SILENCE_MULTIPLIER);
+        let hard_cap = self.sent_at + ping_interval.saturating_mul(PONG_HARD_CAP_MULTIPLIER);
+        silence.min(hard_cap)
+    }
+}
+
+fn elapsed_ms(since: tokio::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Classifies a WebSocket error for logs using fixed names only. The error's own text is never
+/// used because it can carry URLs, headers, or frame payloads.
+fn ws_error_kind(err: &tokio_tungstenite::tungstenite::Error) -> Cow<'static, str> {
+    use tokio_tungstenite::tungstenite::Error;
+    Cow::Borrowed(match err {
+        // `ErrorKind`'s `Debug` output is only the variant name.
+        Error::Io(io) => return Cow::Owned(format!("io:{:?}", io.kind())),
+        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            "reset_without_closing_handshake"
+        }
+        Error::Protocol(_) => "protocol",
+        Error::ConnectionClosed => "connection_closed",
+        Error::AlreadyClosed => "already_closed",
+        Error::Tls(_) => "tls",
+        Error::Capacity(_) => "capacity",
+        Error::WriteBufferFull(_) => "write_buffer_full",
+        Error::Utf8(_) => "utf8",
+        Error::AttackAttempt => "attack_attempt",
+        Error::Url(_) => "url",
+        Error::Http(_) => "http",
+        Error::HttpFormat(_) => "http_format",
+    })
 }
 
 /// Full-jitter backoff delay in `[min_delay, cap]` without external RNG dependencies.
@@ -137,6 +209,9 @@ struct CursorBook {
     delivered_ids: HashMap<u64, EnvelopeId>,
     /// Lowest cursor deferred when the bounded incoming channel was full during WS replay.
     deferred_min_cursor: Option<u64>,
+    /// Counts [`CursorBook::defer_cursor`] calls so a scan can tell whether a live `Deliver` was
+    /// deferred after it started.
+    deferrals: u64,
     /// Cursors durably acked by the daemon that sit above an older unacked/retried cursor.
     acked_pending: BTreeSet<u64>,
     /// Highest contiguous cursor durably acked (every delivered cursor `<= contiguous_acked` is done).
@@ -149,6 +224,14 @@ struct CursorBook {
     ws_in_flight_acks: VecDeque<u64>,
     /// Cursors whose `Ack` failed delivery or was interrupted by disconnect and must be re-sent.
     carry_over_acks: BTreeSet<u64>,
+}
+
+/// What the client knew when a mailbox scan started. Live deliveries continue during the scan, so
+/// only cursors known up front can be judged absent from the pages it fetched.
+struct ScanSnapshot {
+    after: u64,
+    known: BTreeSet<u64>,
+    deferrals: u64,
 }
 
 impl CursorBook {
@@ -219,6 +302,7 @@ impl CursorBook {
         if !self.should_deliver(cursor) {
             return;
         }
+        self.deferrals = self.deferrals.wrapping_add(1);
         self.deferred_min_cursor = Some(match self.deferred_min_cursor {
             Some(existing) => existing.min(cursor),
             None => cursor,
@@ -286,16 +370,26 @@ impl CursorBook {
         true
     }
 
-    /// After an authoritative full page scan starting at `scan_after` that reached
-    /// `has_more == false` with no backpressure stops, retires any `needs_retry` cursors above
-    /// `scan_after` that were absent from the server (e.g., expired by TTL) and clears
-    /// `deferred_min_cursor` if no deferred rows remain.
-    fn reconcile_authoritative_scan(&mut self, scan_after: u64, seen_cursors: &BTreeSet<u64>) {
+    /// Captures the state a mailbox scan starts from. Take it before fetching the first page.
+    fn begin_scan(&self) -> ScanSnapshot {
+        ScanSnapshot {
+            after: self.resume_after(),
+            known: self.delivered_ids.keys().copied().collect(),
+            deferrals: self.deferrals,
+        }
+    }
+
+    /// After an authoritative full page scan that reached `has_more == false` with no
+    /// backpressure stops, retires any `needs_retry` cursors above the scan start that were
+    /// absent from the server (e.g., expired by TTL) and clears `deferred_min_cursor` if no
+    /// deferred rows remain. Cursors first delivered or deferred while the scan ran may postdate
+    /// the fetched pages, so they stay pending for the next scan.
+    fn reconcile_authoritative_scan(&mut self, scan: &ScanSnapshot, seen_cursors: &BTreeSet<u64>) {
         let absent: Vec<u64> = self
             .needs_retry
             .iter()
             .copied()
-            .filter(|&c| c > scan_after && !seen_cursors.contains(&c))
+            .filter(|&c| c > scan.after && scan.known.contains(&c) && !seen_cursors.contains(&c))
             .collect();
         for c in absent {
             self.needs_retry.remove(&c);
@@ -304,7 +398,9 @@ impl CursorBook {
                 self.acked_pending.insert(c);
             }
         }
-        if self.deferred_min_cursor.is_some_and(|c| c > scan_after) {
+        if self.deferrals == scan.deferrals
+            && self.deferred_min_cursor.is_some_and(|c| c > scan.after)
+        {
             self.deferred_min_cursor = None;
         }
         self.advance_contiguous();
@@ -745,8 +841,12 @@ pub(crate) async fn run(core: Arc<Core>) {
                     target: "agentchat::relay",
                     mode = ?outcome.mode,
                     close_code = ?outcome.close_code,
-                    uptime_s = outcome.uptime.as_secs(),
+                    uptime_ms = u64::try_from(outcome.uptime.as_millis()).unwrap_or(u64::MAX),
                     reason = outcome.reason,
+                    pongs_received = outcome.ws.pongs_received,
+                    since_last_rx_ms = outcome.ws.since_last_rx_ms,
+                    since_ping_ms = outcome.ws.since_ping_ms,
+                    err_kind = outcome.ws.err_kind.as_deref(),
                     suppressed = suppressed_disconnects,
                     "relay session disconnected"
                 );
@@ -758,8 +858,12 @@ pub(crate) async fn run(core: Arc<Core>) {
                     target: "agentchat::relay",
                     mode = ?outcome.mode,
                     close_code = ?outcome.close_code,
-                    uptime_s = outcome.uptime.as_secs(),
+                    uptime_ms = u64::try_from(outcome.uptime.as_millis()).unwrap_or(u64::MAX),
                     reason = outcome.reason,
+                    pongs_received = outcome.ws.pongs_received,
+                    since_last_rx_ms = outcome.ws.since_last_rx_ms,
+                    since_ping_ms = outcome.ws.since_ping_ms,
+                    err_kind = outcome.ws.err_kind.as_deref(),
                     "relay session disconnected"
                 );
             }
@@ -1073,14 +1177,16 @@ async fn connect_ws(
     }
 }
 
-/// Paginates `GET /api/v1/mailbox` to drain NACKed or backpressure-deferred cursors without
-/// blocking the WebSocket loop indefinitely, and retires confirmed-absent expired cursors after
+/// Paginates `GET /api/v1/mailbox` to drain NACKed or backpressure-deferred cursors, and retires confirmed-absent expired cursors after
 /// a complete authoritative scan (`!has_more`).
+///
+/// The WebSocket loop polls this alongside the socket (`nonblocking = true`), so live deliveries,
+/// ACKs, and NACKs may interleave with every fetch.
 ///
 /// Returns `true` if a complete scan finished cleanly with no remaining deferred/retry work.
 async fn retry_pending_pages(core: &Core, epoch: u64, mailbox_gen: u64, nonblocking: bool) -> bool {
-    let scan_after = core.relay.resume_after();
-    let mut after = scan_after;
+    let scan = lock(&core.relay.book).begin_scan();
+    let mut after = scan.after;
     let mut seen_cursors = BTreeSet::new();
     let mut hit_backpressure = false;
 
@@ -1136,7 +1242,7 @@ async fn retry_pending_pages(core: &Core, epoch: u64, mailbox_gen: u64, nonblock
             return false;
         }
         if !has_more || last_cursor <= after {
-            lock(&core.relay.book).reconcile_authoritative_scan(scan_after, &seen_cursors);
+            lock(&core.relay.book).reconcile_authoritative_scan(&scan, &seen_cursors);
             return !lock(&core.relay.book).has_retry_pending();
         }
         after = last_cursor;
@@ -1211,6 +1317,7 @@ async fn ws_session(
             uptime: Duration::ZERO,
             close_code: None,
             reason: "reset",
+            ws: WsDiagnostics::default(),
         });
     }
 
@@ -1249,6 +1356,7 @@ async fn ws_session(
             uptime: established_at.elapsed(),
             close_code: None,
             reason: "carry_over_failed",
+            ws: WsDiagnostics::default(),
         });
     }
     *lock(&core.relay.ws_out) = Some(out_tx);
@@ -1262,12 +1370,17 @@ async fn ws_session(
     );
 
     let mut ping = tokio::time::interval(tuning.ping_interval);
+    // `Burst` would replay ticks missed during a stall and judge a Ping sent moments earlier.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
-    let mut awaiting_pong = false;
+    let mut pending_ping: Option<PendingPing> = None;
+    let mut last_rx_at = tokio::time::Instant::now();
     let mut pongs_received: u32 = 0;
-    let mut ping_ack_mark: usize = 0;
+    let mut err_kind: Option<Cow<'static, str>> = None;
     let mut retry_backoff = tuning.reconnect_min;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
+    // At most one retry pass, polled by the `select!` below and dropped with the session.
+    let mut retry_inflight: Option<Pin<Box<dyn Future<Output = bool> + Send + '_>>> = None;
     let mut close_code: Option<u16> = None;
     let reason: &'static str;
     loop {
@@ -1276,7 +1389,10 @@ async fn ws_session(
             reason = "reset";
             break;
         }
-        if retry_deadline.is_none() && lock(&core.relay.book).has_retry_pending() {
+        if retry_inflight.is_none()
+            && retry_deadline.is_none()
+            && lock(&core.relay.book).has_retry_pending()
+        {
             retry_deadline = Some(tokio::time::Instant::now() + retry_backoff);
         }
         let retry_sleep = async {
@@ -1285,21 +1401,31 @@ async fn ws_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let retry_pass = async {
+            match retry_inflight.as_mut() {
+                Some(pass) => pass.await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            // Buffered frames are read before any timer runs, so a Pong that already arrived
+            // always beats the tick that would declare it missed.
+            biased;
             () = wait_reset(core, epoch) => {
                 reason = "reset";
                 break;
             }
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    last_rx_at = tokio::time::Instant::now();
                     match serde_json::from_str::<ServerFrame>(text.as_str()) {
                         Ok(frame) => {
                             if matches!(frame, ServerFrame::Pong) {
-                                awaiting_pong = false;
                                 pongs_received = pongs_received.saturating_add(1);
-                                if ping_ack_mark > 0 {
-                                    core.relay.confirm_ws_acks(ping_ack_mark);
-                                    ping_ack_mark = 0;
+                                if let Some(pending) = pending_ping.take()
+                                    && pending.ack_mark > 0
+                                {
+                                    core.relay.confirm_ws_acks(pending.ack_mark);
                                 }
                             }
                             handle_ws_frame(core, frame, epoch, mailbox_gen);
@@ -1308,6 +1434,7 @@ async fn ws_session(
                     }
                 }
                 Some(Ok(Message::Ping(p))) => {
+                    last_rx_at = tokio::time::Instant::now();
                     if send_pong_bounded(&mut ws, p, tuning.send_timeout, core, epoch)
                         .await
                         .is_err()
@@ -1317,6 +1444,7 @@ async fn ws_session(
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {
+                    last_rx_at = tokio::time::Instant::now();
                     pongs_received = pongs_received.saturating_add(1);
                 }
                 Some(Ok(Message::Close(frame))) => {
@@ -1328,7 +1456,8 @@ async fn ws_session(
                     reason = "eof";
                     break;
                 }
-                Some(Err(_)) => {
+                Some(Err(err)) => {
+                    err_kind = Some(ws_error_kind(&err));
                     reason = "read_error";
                     break;
                 }
@@ -1359,28 +1488,43 @@ async fn ws_session(
                     break;
                 }
             },
+            finished = retry_pass => {
+                retry_inflight = None;
+                if finished {
+                    retry_backoff = tuning.reconnect_min;
+                } else {
+                    retry_backoff = (retry_backoff * 2).min(tuning.reconnect_max);
+                    retry_deadline = Some(tokio::time::Instant::now() + retry_backoff);
+                }
+            },
             () = core.relay.retry_notify.notified() => {
-                if lock(&core.relay.book).has_retry_pending() && retry_deadline.is_none() {
+                if retry_inflight.is_none()
+                    && retry_deadline.is_none()
+                    && lock(&core.relay.book).has_retry_pending()
+                {
                     retry_backoff = tuning.reconnect_min;
                     retry_deadline = Some(tokio::time::Instant::now() + retry_backoff);
                 }
             },
             () = retry_sleep => {
                 retry_deadline = None;
-                if lock(&core.relay.book).has_retry_pending() {
-                    if retry_pending_pages(core, epoch, mailbox_gen, true).await {
-                        retry_backoff = tuning.reconnect_min;
-                    } else {
-                        retry_backoff = (retry_backoff * 2).min(tuning.reconnect_max);
-                        retry_deadline = Some(tokio::time::Instant::now() + retry_backoff);
-                    }
+                if retry_inflight.is_none() && lock(&core.relay.book).has_retry_pending() {
+                    retry_inflight =
+                        Some(Box::pin(retry_pending_pages(core, epoch, mailbox_gen, true)));
                 }
             },
             _ = ping.tick() => {
-                if awaiting_pong {
-                    tracing::debug!("relay websocket missed pong; reconnecting");
-                    reason = "missed_pong";
-                    break;
+                if let Some(pending) = &pending_ping {
+                    let now = tokio::time::Instant::now();
+                    let deadline = pending.deadline(last_rx_at, tuning.ping_interval);
+                    if now >= deadline {
+                        reason = "missed_pong";
+                        break;
+                    }
+                    // Keep waiting on the same Ping and its ACK mark. Ticks land just short of a
+                    // deadline measured from the end of the write, so check again exactly then.
+                    ping.reset_at(deadline.min(now + tuning.ping_interval));
+                    continue;
                 }
                 // Snapshot only ACKs already written to the socket before this Ping.
                 let mark = core.relay.ws_in_flight_len();
@@ -1391,11 +1535,20 @@ async fn ws_session(
                     reason = "ping_write_error";
                     break;
                 }
-                ping_ack_mark = mark;
-                awaiting_pong = true;
+                pending_ping = Some(PendingPing {
+                    sent_at: tokio::time::Instant::now(),
+                    ack_mark: mark,
+                });
             }
         }
     }
+    drop(retry_inflight);
+    let diagnostics = WsDiagnostics {
+        pongs_received,
+        since_last_rx_ms: Some(elapsed_ms(last_rx_at)),
+        since_ping_ms: pending_ping.as_ref().map(|p| elapsed_ms(p.sent_at)),
+        err_kind,
+    };
     let mut unsent_acks = Vec::new();
     while let Ok(frame) = out_rx.try_recv() {
         if let ClientFrame::Ack { cursor } = frame {
@@ -1413,6 +1566,7 @@ async fn ws_session(
         uptime,
         close_code,
         reason,
+        ws: diagnostics,
     })
 }
 
@@ -1550,6 +1704,7 @@ async fn sse_session(
             uptime: Duration::ZERO,
             close_code: None,
             reason: "reset",
+            ws: WsDiagnostics::default(),
         });
     }
 
@@ -1639,6 +1794,7 @@ async fn sse_session(
         uptime,
         close_code: None,
         reason,
+        ws: WsDiagnostics::default(),
     })
 }
 
@@ -1674,10 +1830,10 @@ async fn poll_session(
     mailbox_gen: u64,
 ) -> Result<SessionOutcome, String> {
     let started_without_prover = core.prover().is_none();
-    let first_after = core.relay.resume_after();
+    let scan = lock(&core.relay.book).begin_scan();
     // First page (no hold) proves the endpoint works and replays anything unacked.
     let first = core
-        .fetch_page(first_after, 0)
+        .fetch_page(scan.after, 0)
         .await
         .map_err(|e| e.to_string())?;
     if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
@@ -1687,6 +1843,7 @@ async fn poll_session(
             uptime: Duration::ZERO,
             close_code: None,
             reason: "reset",
+            ws: WsDiagnostics::default(),
         });
     }
     let established_at = tokio::time::Instant::now();
@@ -1701,7 +1858,7 @@ async fn poll_session(
     let mut has_more = first.has_more;
     let seen = surface_page(core, first, epoch, mailbox_gen).await;
     if !has_more {
-        lock(&core.relay.book).reconcile_authoritative_scan(first_after, &seen);
+        lock(&core.relay.book).reconcile_authoritative_scan(&scan, &seen);
     }
     let body = async {
         let mut retry_backoff = core.tuning.reconnect_min;
@@ -1770,6 +1927,7 @@ async fn poll_session(
         uptime,
         close_code: None,
         reason,
+        ws: WsDiagnostics::default(),
     })
 }
 
@@ -1872,9 +2030,84 @@ mod tests {
         assert!(book.nack(1, &e1));
         assert!(book.ack(2, &e2));
         assert_eq!(book.resume_after(), 0);
-        book.reconcile_authoritative_scan(0, &BTreeSet::new());
+        let scan = book.begin_scan();
+        book.reconcile_authoritative_scan(&scan, &BTreeSet::new());
         assert!(!book.has_retry_pending());
         assert_eq!(book.resume_after(), 2);
+    }
+
+    #[test]
+    fn scan_reconcile_keeps_cursors_that_arrived_while_the_scan_was_in_flight() {
+        let mut book = CursorBook::default();
+        assert!(book.deliver(1, eid(1)));
+        assert!(book.nack(1, &eid(1)));
+        let scan = book.begin_scan();
+        // Live traffic during the fetch: cursor 2 is delivered and nacked, cursor 3 is deferred.
+        assert!(book.deliver(2, eid(2)));
+        assert!(book.nack(2, &eid(2)));
+        book.defer_cursor(3);
+        // The page was cut before 2 and 3 existed, so only the expired cursor 1 is retired.
+        book.reconcile_authoritative_scan(&scan, &BTreeSet::new());
+        assert!(!book.needs_retry.contains(&1));
+        assert!(book.needs_retry.contains(&2));
+        assert_eq!(book.deferred_min_cursor, Some(3));
+        assert_eq!(book.resume_after(), 1);
+        // The next scan sees both and settles them.
+        let scan = book.begin_scan();
+        assert!(book.deliver(2, eid(2)));
+        assert!(book.deliver(3, eid(3)));
+        book.reconcile_authoritative_scan(&scan, &BTreeSet::from([2, 3]));
+        assert!(!book.has_retry_pending());
+    }
+
+    #[test]
+    fn pong_deadline_extends_with_traffic_up_to_the_hard_cap() {
+        let interval = Duration::from_secs(15);
+        let sent_at = tokio::time::Instant::now();
+        let ping = PendingPing {
+            sent_at,
+            ack_mark: 0,
+        };
+        let at = |secs| sent_at + Duration::from_secs(secs);
+        // Traffic older than the Ping does not shorten its window.
+        assert_eq!(ping.deadline(sent_at, interval), at(30));
+        assert_eq!(ping.deadline(at(10), interval), at(40));
+        assert_eq!(ping.deadline(at(59), interval), at(60));
+    }
+
+    #[test]
+    fn read_error_kinds_never_expose_error_text() {
+        use tokio_tungstenite::tungstenite::Error;
+        use tokio_tungstenite::tungstenite::error::UrlError;
+
+        const SECRET: &str = "wss://chat.test/relay?token=secret-bearer-sentinel";
+        let cases = [
+            (
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    SECRET,
+                )),
+                "io:ConnectionReset",
+            ),
+            (Error::Io(std::io::Error::other(SECRET)), "io:Other"),
+            (
+                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                "reset_without_closing_handshake",
+            ),
+            (Error::Protocol(ProtocolError::WrongHttpMethod), "protocol"),
+            (Error::Utf8(SECRET.into()), "utf8"),
+            (Error::Url(UrlError::UnableToConnect(SECRET.into())), "url"),
+            (
+                Error::WriteBufferFull(Box::new(Message::text(SECRET))),
+                "write_buffer_full",
+            ),
+            (Error::ConnectionClosed, "connection_closed"),
+        ];
+        for (err, expected) in cases {
+            let kind = ws_error_kind(&err);
+            assert_eq!(kind, expected);
+            assert!(!kind.contains("sentinel"));
+        }
     }
 
     #[test]

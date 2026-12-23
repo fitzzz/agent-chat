@@ -38,6 +38,13 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(120);
 /// Upper bound on sending one frame to a stalled outbound channel before disconnecting.
 pub const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Minimum spacing between `devices::touch` calls driven by one session's Pings. Uses the
+/// application clock and stays well inside `ONLINE_WINDOW_MS` (90 s).
+const PING_TOUCH_THROTTLE_MS: i64 = 30_000;
+
+/// Upper bound on one Ping-driven `devices::touch`, so a slow database cannot stall the session.
+const PING_TOUCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// WebSocket close codes the pump sends (RFC 6455 §7.4).
 pub const CLOSE_POLICY: u16 = 1008;
 pub const CLOSE_PROTOCOL: u16 = 1002;
@@ -221,22 +228,41 @@ async fn drain_reconcile(
     drain_inner(device, cursor, tx, true).await
 }
 
+/// Refreshes the device's online window at most once per [`PING_TOUCH_THROTTLE_MS`]. Errors and
+/// timeouts are logged and retried on the next Ping; they never end the session.
+async fn touch_on_ping(device: i64, last_touched_ms: &mut i64) {
+    if crate::domain::now_ms().saturating_sub(*last_touched_ms) < PING_TOUCH_THROTTLE_MS {
+        return;
+    }
+    match tokio::time::timeout(PING_TOUCH_TIMEOUT, devices::touch(device)).await {
+        Ok(Ok(())) => *last_touched_ms = crate::domain::now_ms(),
+        Ok(Err(err)) => tracing::warn!(
+            target: "agentchat::relay",
+            device,
+            error = %err,
+            "transient device touch error on relay ping; keeping session alive"
+        ),
+        Err(_) => tracing::warn!(
+            target: "agentchat::relay",
+            device,
+            "device touch timed out on relay ping; keeping session alive"
+        ),
+    }
+}
+
 async fn on_frame(
     me: &DeviceUser,
     frame: ClientFrame,
     hub: &Hub,
     tx: &mpsc::Sender<Outbound>,
+    last_touched_ms: &mut i64,
 ) -> Result<(), Abort> {
     if matches!(frame, ClientFrame::Ping) {
-        if let Err(err) = devices::touch(me.device_pk()).await {
-            tracing::warn!(
-                target: "agentchat::relay",
-                device = me.device_pk(),
-                error = %err,
-                "transient device touch error on relay ping; keeping session alive"
-            );
-        }
-        return send(tx, ServerFrame::Pong).await;
+        // Pong before the database write. The serial session loop still orders it after every
+        // earlier `Ack`, which is what lets the client treat it as an ACK barrier.
+        send(tx, ServerFrame::Pong).await?;
+        touch_on_ping(me.device_pk(), last_touched_ms).await;
+        return Ok(());
     }
     ensure_active(me.device_pk()).await?;
     match frame {
@@ -308,6 +334,8 @@ async fn serve(
             .await
             .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??
     };
+    // Authentication just touched the device.
+    let mut last_touched_ms = crate::domain::now_ms();
     let device = me.device_pk();
     // Subscribe BEFORE revalidating so a revocation or mailbox insert between auth and Ready is
     // never missed.
@@ -334,7 +362,7 @@ async fn serve(
                 let Some(text) = frame else { return Ok(()) };
                 let frame: ClientFrame = serde_json::from_str(&text)
                     .map_err(|_| abort(CLOSE_PROTOCOL, "malformed frame"))?;
-                on_frame(&me, frame, hub, tx).await?;
+                on_frame(&me, frame, hub, tx, &mut last_touched_ms).await?;
             }
             _ = reconcile.tick() => {
                 cursor = drain_reconcile(device, cursor, tx).await?;

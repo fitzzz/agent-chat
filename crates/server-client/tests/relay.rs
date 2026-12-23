@@ -5,8 +5,8 @@
 
 mod support;
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentchat_connector_api::BoxStream;
@@ -16,13 +16,18 @@ use agentchat_protocol::{
     ParticipantId, SealedEnvelope, SharedSessionId, Timestamp,
 };
 use agentchat_server_client::{RelayMode, RelayTuning, ServerClient, ServerClientConfig};
+use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::{
     ActivityEventDto, ActivityEventKind, CreateShareRequest, DeviceLoginPollResponse,
-    DeviceLoginStartRequest, DirectoryParticipant, PresenceUpdate, RedeemShareRequest,
-    SharePublicMeta, UpdateDeviceKeysRequest,
+    DeviceLoginStartRequest, DirectoryParticipant, MailboxEnvelopeItem, MailboxPage,
+    PresenceUpdate, RedeemShareRequest, SharePublicMeta, UpdateDeviceKeysRequest,
 };
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::routing::get;
 use futures_util::StreamExt as _;
 use support::{FakeServer, NOW, device_addr, device_keys};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 fn tuning() -> RelayTuning {
@@ -892,4 +897,320 @@ async fn large_ws_backlog_beyond_incoming_capacity_does_not_deadlock_outbound_se
     }
     assert_eq!(received, total);
     bob.stop_relay();
+}
+
+/// Ping interval for the scripted keepalive tests: long enough that the gaps between the 1x, 2x,
+/// and 4x thresholds absorb scheduler jitter.
+const PING: Duration = Duration::from_millis(200);
+
+/// A relay that finishes the handshake and then hands the raw socket to the test, so keepalive
+/// tests decide exactly which frames the client sees and when.
+struct ScriptedRelay {
+    client: ServerClient,
+    sockets: mpsc::UnboundedReceiver<WebSocket>,
+    /// Rows returned by `GET /api/v1/mailbox`, read when the request arrives.
+    rows: Arc<Mutex<Vec<MailboxEnvelopeItem>>>,
+    /// Each mailbox page waits for one permit before responding.
+    page_gate: Arc<Semaphore>,
+    page_requests: Arc<AtomicUsize>,
+}
+
+impl ScriptedRelay {
+    async fn start() -> Self {
+        let (socket_tx, sockets) = mpsc::unbounded_channel();
+        let rows: Arc<Mutex<Vec<MailboxEnvelopeItem>>> = Arc::default();
+        let page_gate = Arc::new(Semaphore::new(0));
+        let page_requests = Arc::new(AtomicUsize::new(0));
+        let mailbox = {
+            let (rows, gate, requests) = (rows.clone(), page_gate.clone(), page_requests.clone());
+            move || async move {
+                let items = rows.lock().unwrap().clone();
+                requests.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.unwrap().forget();
+                axum::Json(MailboxPage {
+                    head: items.last().map_or(0, |i| i.cursor),
+                    items,
+                    has_more: false,
+                })
+            }
+        };
+        let relay = move |ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut socket| async move {
+                push(
+                    &mut socket,
+                    &ServerFrame::Challenge {
+                        nonce: B64(vec![7; 32]),
+                    },
+                )
+                .await;
+                assert!(matches!(
+                    client_frame(&mut socket).await,
+                    ClientFrame::Hello { .. }
+                ));
+                assert!(matches!(
+                    client_frame(&mut socket).await,
+                    ClientFrame::Prove { .. }
+                ));
+                push(
+                    &mut socket,
+                    &ServerFrame::Ready {
+                        head: 0,
+                        state_rev: None,
+                    },
+                )
+                .await;
+                let _ = socket_tx.send(socket);
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/relay/v1/ws", get(relay))
+            .route("/api/v1/mailbox", get(mailbox));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = ServerClient::with_tuning(
+            ServerClientConfig {
+                base_url: origin,
+                device_id: None,
+                bearer_token: None,
+                allow_insecure_http: true,
+            },
+            RelayTuning {
+                ping_interval: PING,
+                ..tuning()
+            },
+        )
+        .unwrap();
+        client.set_credentials(device_addr(1).device, Zeroizing::new("tok".into()));
+        client.set_relay_prover(Arc::new(device_keys(1)));
+        assert!(client.start_relay());
+        Self {
+            client,
+            sockets,
+            rows,
+            page_gate,
+            page_requests,
+        }
+    }
+
+    /// The next socket to complete the handshake.
+    async fn accept(&mut self) -> WebSocket {
+        tokio::time::timeout(Duration::from_secs(5), self.sockets.recv())
+            .await
+            .expect("client connects within 5s")
+            .unwrap()
+    }
+
+    fn sessions(&self) -> u64 {
+        self.client.relay_sessions(RelayMode::WebSocket)
+    }
+}
+
+async fn push(socket: &mut WebSocket, frame: &ServerFrame) {
+    let text = serde_json::to_string(frame).unwrap();
+    socket.send(Message::Text(text.into())).await.unwrap();
+}
+
+/// The next application frame from the client, skipping RFC 6455 control frames.
+async fn client_frame(socket: &mut WebSocket) -> ClientFrame {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.recv().await.expect("socket open").unwrap() {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected client message {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("client frame within 5s")
+}
+
+/// Closes cleanly, reading to the end so buffered server frames are never lost to a TCP reset.
+async fn close(mut socket: WebSocket) {
+    socket.send(Message::Close(None)).await.unwrap();
+    while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pong_slower_than_one_ping_interval_does_not_disconnect() {
+    let mut relay = ScriptedRelay::start().await;
+    let mut socket = relay.accept().await;
+    for _ in 0..3 {
+        assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+        tokio::time::sleep(PING * 3 / 2).await;
+        push(&mut socket, &ServerFrame::Pong).await;
+    }
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    assert_eq!(relay.sessions(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_server_is_dropped_after_two_ping_intervals() {
+    let mut relay = ScriptedRelay::start().await;
+    let mut socket = relay.accept().await;
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    let pinged = Instant::now();
+    let _next = relay.accept().await;
+    let elapsed = pinged.elapsed();
+    // The lower bound allows for the gap between the client's write and this test's read.
+    assert!(elapsed >= PING * 7 / 4, "dropped too early: {elapsed:?}");
+    assert!(elapsed < PING * 4, "dropped too late: {elapsed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_traffic_extends_the_pong_window_only_up_to_the_hard_cap() {
+    let mut relay = ScriptedRelay::start().await;
+    let mut socket = relay.accept().await;
+
+    // Three intervals without a Pong, but with RFC Pings and data frames still arriving.
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    for _ in 0..3 {
+        tokio::time::sleep(PING / 2).await;
+        socket.send(Message::Ping("rfc".into())).await.unwrap();
+        tokio::time::sleep(PING / 2).await;
+        let what = "sessions".into();
+        push(&mut socket, &ServerFrame::Changed { what }).await;
+    }
+    push(&mut socket, &ServerFrame::Pong).await;
+    // Only one Ping was outstanding: the next one follows the Pong and the session survived.
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    assert_eq!(relay.sessions(), 1);
+
+    // RFC Pings alone (a live socket writer behind a wedged session) hit the hard cap.
+    let pinged = Instant::now();
+    while socket.send(Message::Ping("rfc".into())).await.is_ok() {
+        assert!(
+            pinged.elapsed() < PING * 10,
+            "a wedged session must be dropped"
+        );
+        tokio::time::sleep(PING / 4).await;
+    }
+    let elapsed = pinged.elapsed();
+    assert!(elapsed >= PING * 3, "dropped too early: {elapsed:?}");
+    let _next = relay.accept().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_retry_fetch_blocks_neither_keepalive_nor_live_delivery() {
+    let mut relay = ScriptedRelay::start().await;
+    let link = relay.client.relay_link();
+    let mut inbox = link.incoming();
+    let mut socket = relay.accept().await;
+    let (me, peer) = (device_addr(1), device_addr(2));
+    let row = |cursor: u8| MailboxEnvelopeItem {
+        cursor: u64::from(cursor),
+        envelope: envelope(cursor, &peer, &me),
+    };
+    let deliver = |item: MailboxEnvelopeItem| ServerFrame::Deliver {
+        cursor: item.cursor,
+        envelope: item.envelope,
+    };
+
+    // A NACK starts a retry pass whose HTTP page hangs on the gate.
+    relay.rows.lock().unwrap().push(row(1));
+    push(&mut socket, &deliver(row(1))).await;
+    link.nack(next(&mut inbox).await.ack).await.unwrap();
+    eventually("retry fetch in flight", || {
+        relay.page_requests.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // Meanwhile the socket still answers RFC Pings and completes Ping/Pong rounds.
+    socket.send(Message::Ping("probe".into())).await.unwrap();
+    let mut answered = false;
+    let mut rounds = 0;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !answered || rounds < 2 {
+            match socket.recv().await.unwrap().unwrap() {
+                Message::Pong(payload) => answered |= payload.as_ref() == b"probe",
+                Message::Text(text) => {
+                    assert_eq!(
+                        serde_json::from_str::<ClientFrame>(text.as_str()).unwrap(),
+                        ClientFrame::Ping
+                    );
+                    push(&mut socket, &ServerFrame::Pong).await;
+                    rounds += 1;
+                }
+                other => panic!("unexpected client message {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("keepalive runs during a slow retry fetch");
+
+    // A row that arrives and is NACKed after the page was cut must not be mistaken for expired.
+    relay.rows.lock().unwrap().push(row(2));
+    push(&mut socket, &deliver(row(2))).await;
+    let live = next(&mut inbox).await;
+    assert_eq!(live.ack.cursor, 2);
+    link.nack(live.ack).await.unwrap();
+    assert_eq!(relay.page_requests.load(Ordering::SeqCst), 1);
+
+    relay.page_gate.add_permits(100);
+    assert_eq!(next(&mut inbox).await.ack.cursor, 1);
+    assert_eq!(next(&mut inbox).await.ack.cursor, 2);
+    assert_eq!(relay.sessions(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_application_pong_confirms_the_acks_written_before_its_ping() {
+    let mut relay = ScriptedRelay::start().await;
+    let link = relay.client.relay_link();
+    let mut inbox = link.incoming();
+    let mut socket = relay.accept().await;
+    let (me, peer) = (device_addr(1), device_addr(2));
+    for cursor in [1u8, 2] {
+        push(
+            &mut socket,
+            &ServerFrame::Deliver {
+                cursor: u64::from(cursor),
+                envelope: envelope(cursor, &peer, &me),
+            },
+        )
+        .await;
+    }
+    let a = next(&mut inbox).await.ack;
+    let b = next(&mut inbox).await.ack;
+
+    // Ack A -> Ping -> Ack B. Pings that beat Ack A are answered and do not count.
+    link.ack(a).await.unwrap();
+    loop {
+        match client_frame(&mut socket).await {
+            ClientFrame::Ping => push(&mut socket, &ServerFrame::Pong).await,
+            frame => {
+                assert_eq!(frame, ClientFrame::Ack { cursor: 1 });
+                break;
+            }
+        }
+    }
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    link.ack(b).await.unwrap();
+    assert_eq!(
+        client_frame(&mut socket).await,
+        ClientFrame::Ack { cursor: 2 }
+    );
+    // RFC Pong -> application Pong -> disconnect: A is confirmed and only B carries over.
+    socket.send(Message::Pong("rfc".into())).await.unwrap();
+    push(&mut socket, &ServerFrame::Pong).await;
+    close(socket).await;
+
+    let mut socket = relay.accept().await;
+    assert_eq!(
+        client_frame(&mut socket).await,
+        ClientFrame::Ack { cursor: 2 }
+    );
+    assert_eq!(client_frame(&mut socket).await, ClientFrame::Ping);
+    // An RFC Pong alone confirms nothing, so B carries over again.
+    socket.send(Message::Pong("rfc".into())).await.unwrap();
+    close(socket).await;
+
+    let mut socket = relay.accept().await;
+    assert_eq!(
+        client_frame(&mut socket).await,
+        ClientFrame::Ack { cursor: 2 }
+    );
 }
