@@ -543,11 +543,15 @@ impl Engine {
                 let target_grant = target.member_grant.clone().ok_or_else(|| {
                     EngineError::NotFound("group member grant missing".to_string())
                 })?;
-                let (target_member, bystanders) = {
-                    let st = self.state();
-                    let hr = st.host_rooms.get(&room_session).ok_or_else(|| {
-                        EngineError::NotFound("group chat no longer active".to_string())
-                    })?;
+                let (target_member, bystanders, target_label) = {
+                    let hr = self
+                        .state()
+                        .host_rooms
+                        .get(&room_session)
+                        .cloned()
+                        .ok_or_else(|| {
+                            EngineError::NotFound("group chat no longer active".to_string())
+                        })?;
                     let target_member =
                         hr.members.get(&target_grant).cloned().ok_or_else(|| {
                             EngineError::NotFound(
@@ -560,7 +564,9 @@ impl Engine {
                         .filter(|m| m.grant != target_grant)
                         .cloned()
                         .collect();
-                    (target_member, bystanders)
+                    let roster = self.host_room_roster_members(&hr);
+                    let target_label = super::format_host_member_in_roster(&target_member, &roster);
+                    (target_member, bystanders, target_label)
                 };
 
                 if target_member.legacy && target_member.participant == me.participant {
@@ -598,7 +604,6 @@ impl Engine {
                 let task = self.inner.ids.task();
                 let is_local = target_member.local_pair;
                 let send_grant = target_member.send_grant().clone();
-                let target_label = target_member.label();
 
                 // Allocate per-recipient seq (`T-20`) & advance auto-streak (`T-15`) after preflight DLP.
                 let preflight_body = EnvelopeBody {
@@ -1071,7 +1076,10 @@ impl Engine {
                         .filter_map(|t| t.member_session.clone())
                         .collect(),
                     false,
-                    targets.iter().map(RoomTargetMember::label).collect(),
+                    targets
+                        .iter()
+                        .map(|t| room.format_target_label(t))
+                        .collect(),
                     None,
                 ),
                 ResolvedRoomTarget::Directed { target, .. } => (
@@ -1079,7 +1087,7 @@ impl Engine {
                     target.member_session.iter().cloned().collect(),
                     true,
                     Vec::new(),
-                    Some(target.label()),
+                    Some(room.format_target_label(target)),
                 ),
             };
 

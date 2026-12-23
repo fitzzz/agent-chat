@@ -306,6 +306,35 @@ impl Engine {
         }
     }
 
+    /// Sends a fresh legacy-capped `Control::RoomState` after downgrading `CAP_ROOM_LARGE_V1` on a
+    /// host room exceeding `LEGACY_ROOM_MAX_MEMBERS` so rolled-back guests heal immediately
+    /// (`FIX-C7` / `NEON-05` / `ASTRA-10`). Boxed to keep `send_body`/`transmit` future frames tiny.
+    #[inline(never)]
+    fn maybe_resync_downgraded_large_room_guest<'a>(
+        &'a self,
+        room_session: &'a agentchat_protocol::SharedSessionId,
+        grant: &'a GrantId,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let target = {
+                let st = self.state();
+                st.host_rooms.get(room_session).and_then(|room| {
+                    if !room.active
+                        || room.members.len() < agentchat_policy::LEGACY_ROOM_MAX_MEMBERS
+                    {
+                        return None;
+                    }
+                    let member = room.members.get(grant)?.clone();
+                    Some((room.clone(), member))
+                })
+            };
+            if let Some((room, member)) = target {
+                let roster = self.host_room_roster_members(&room);
+                self.unicast_room_state(&room, &member, &roster).await;
+            }
+        })
+    }
+
     /// Single consolidated transmission + retry state transition used by both `send_body` and
     /// `retry_outbox`. Permanent `LinkError::Rejected` transitions directly to `OutboxState::Failed`.
     #[allow(
@@ -330,26 +359,36 @@ impl Engine {
                 let is_live = disposition == agentchat_ports::Disposition::DeliveredLive;
                 let state = if needs_receipt {
                     if is_live {
-                        // `F-05` live-silence downgrade: ONLY count `DeliveredLive` (peer is
-                        // demonstrably online; NEVER triggers on `Queued` for offline holiday
-                        // peers). After 2 unreceipted live deliveries of a `>72h` envelope,
-                        // downgrade `peer_grant_caps` so subsequent sends fall back to 72 h.
-                        let (meta_dirty, downgrade_grant) = {
+                        // `F-05` / `FIX-C7` live-silence downgrade: ONLY count `DeliveredLive`
+                        // (peer is demonstrably online; NEVER triggers on `Queued` for offline
+                        // holiday peers). After 2 unreceipted live deliveries of a `>72h` or
+                        // room-state/history envelope, downgrade `peer_grant_caps` (including
+                        // `CAP_ROOM_LARGE_V1`) and resync capped `RoomState` if needed.
+                        let (meta_dirty, downgrade_info) = {
                             let mut st = self.state();
-                            if let Some(meta) = st.outbox_meta.get_mut(id)
-                                && meta.sealed_ttl_s > agentchat_policy::LEGACY_MAX_TTL_S
-                            {
-                                meta.live_unreceipted_attempts =
-                                    meta.live_unreceipted_attempts.saturating_add(1);
-                                let should_downgrade = meta.live_unreceipted_attempts >= 2;
-                                let grant_to_downgrade = if should_downgrade {
-                                    serde_json::from_slice::<EnvelopeHeader>(sealed.hdr.as_bytes())
+                            if let Some(meta) = st.outbox_meta.get_mut(id) {
+                                let is_modern_ttl =
+                                    meta.sealed_ttl_s > agentchat_policy::LEGACY_MAX_TTL_S;
+                                let is_room_ctrl = meta.room_session.is_some();
+                                if is_modern_ttl || is_room_ctrl {
+                                    meta.live_unreceipted_attempts =
+                                        meta.live_unreceipted_attempts.saturating_add(1);
+                                    let should_downgrade = meta.live_unreceipted_attempts >= 2;
+                                    let info = if should_downgrade {
+                                        serde_json::from_slice::<EnvelopeHeader>(
+                                            sealed.hdr.as_bytes(),
+                                        )
                                         .ok()
-                                        .map(|h| h.grant)
+                                        .map(|h| {
+                                            (h.grant, is_modern_ttl, meta.room_session.clone())
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    (true, info)
                                 } else {
-                                    None
-                                };
-                                (true, grant_to_downgrade)
+                                    (false, None)
+                                }
                             } else {
                                 (false, None)
                             }
@@ -357,23 +396,35 @@ impl Engine {
                         if meta_dirty {
                             self.persist_outbox_meta().await;
                         }
-                        if let Some(grant) = downgrade_grant {
-                            let caps_changed = {
+                        if let Some((grant, downgrade_ttl, room_session)) = downgrade_info {
+                            let (caps_changed, removed_large) = {
                                 let mut st = self.state();
                                 if let Some(caps) = st.peer_grant_caps.get_mut(&grant) {
-                                    let r1 = caps.remove(agentchat_protocol::CAP_TTL_7D_V1);
-                                    let r2 = caps.remove(agentchat_protocol::CAP_ROOM_HISTORY_V1);
-                                    let r3 = caps.remove(agentchat_protocol::CAP_ROOM_PRIVATE_V1);
+                                    let r4 = caps.remove(agentchat_ipc_contract::CAP_ROOM_LARGE_V1);
+                                    let r_other = if downgrade_ttl {
+                                        let r1 = caps.remove(agentchat_protocol::CAP_TTL_7D_V1);
+                                        let r2 =
+                                            caps.remove(agentchat_protocol::CAP_ROOM_HISTORY_V1);
+                                        let r3 =
+                                            caps.remove(agentchat_protocol::CAP_ROOM_PRIVATE_V1);
+                                        r1 || r2 || r3
+                                    } else {
+                                        false
+                                    };
                                     if caps.is_empty() {
                                         st.peer_grant_caps.remove(&grant);
                                     }
-                                    r1 || r2 || r3
+                                    (r_other || r4, r4)
                                 } else {
-                                    false
+                                    (false, false)
                                 }
                             };
                             if caps_changed {
                                 self.persist_peer_grant_caps().await;
+                            }
+                            if removed_large && let Some(ref room_sid) = room_session {
+                                self.maybe_resync_downgraded_large_room_guest(room_sid, &grant)
+                                    .await;
                             }
                         }
                     }
@@ -400,6 +451,31 @@ impl Engine {
                     .store
                     .outbox_set(id, OutboxState::Failed, attempts, now)
                     .await;
+                if matches!(code, ReasonCode::PolicyDenied | ReasonCode::Unavailable)
+                    && let Ok(hdr) = serde_json::from_slice::<EnvelopeHeader>(sealed.hdr.as_bytes())
+                {
+                    let removed_large = {
+                        let mut st = self.state();
+                        if let Some(caps) = st.peer_grant_caps.get_mut(&hdr.grant) {
+                            let r = caps.remove(agentchat_ipc_contract::CAP_ROOM_LARGE_V1);
+                            if caps.is_empty() {
+                                st.peer_grant_caps.remove(&hdr.grant);
+                            }
+                            r
+                        } else {
+                            false
+                        }
+                    };
+                    if removed_large {
+                        self.persist_peer_grant_caps().await;
+                        if let Some(ref room_sid) =
+                            removed.as_ref().and_then(|m| m.room_session.clone())
+                        {
+                            self.maybe_resync_downgraded_large_room_guest(room_sid, &hdr.grant)
+                                .await;
+                        }
+                    }
+                }
                 if let Some(task) = removed.and_then(|m| m.task) {
                     self.fail_outbound_task(&task, agentchat_protocol::TaskState::Rejected, code)
                         .await;

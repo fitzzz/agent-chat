@@ -1416,7 +1416,9 @@ pub fn validate_control_envelope(
     }
 }
 
-fn valid_room_history_replay(
+/// Validates structural invariants of a `Control::RoomHistoryReplay` payload against `limits`.
+#[must_use]
+pub fn valid_room_history_replay(
     from_seq: u64,
     to_seq: u64,
     entries: &[agentchat_protocol::RoomHistoryEntry],

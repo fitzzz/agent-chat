@@ -59,7 +59,7 @@ Records retry with jittered exponential backoff (5 s initial base doubling per r
 
 ## Sharing and `#fragment` key pinning (`share.rs`)
 
-1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper` or widen `shared_paths` on an existing session, and `share_session` is blocked during any tainted or peer-triggered/confined turn; on a clean local human turn (non-managed-bot endpoint with no active delegated turn), an MCP shim may switch an existing session's answering mode (such as `AskMeFirst -> LiveReadOnly` / Auto-reply) when the user explicitly requests it, and repository policy can only clamp the mode down. The owner:
+1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper` or widen `shared_paths` on an existing session, and `share_session` is blocked during any tainted or peer-triggered/confined turn. On a clean local human turn (non-managed-bot endpoint with no active lease/confined/delegated turn and no post-peer widening fence armed in the current turn), an MCP shim may switch an existing session's answering mode (such as `AskMeFirst -> LiveReadOnly` / Auto-reply) when the user explicitly requests it, and repository policy can only clamp the mode down. Mode transitions also update and re-persist active `owner_shares` for that session and resolve any superseded local `WidenAnsweringMode` setting requests. **Post-peer widening fence (`peer_widening_fences`):** armed per endpoint whenever `reply()` clears a `TaintedTurnLease` or cools a `ConfinedTurn`, or whenever untrusted `PeerOrigin::Peer` content (peer requests or replies) is returned to an `McpShim` via `inbox`, `ask`, `ticket_status`, or `mcp.wait`; cleared only on a verified `Stop` or human `UserPromptSubmit` turn boundary for hooked endpoints (never auto-expiring mid-turn) or after `Limits::delegated_cooling_s` (15 s) on unhooked endpoints. The owner:
    - generates a random `k`;
    - seals the `ShareDescriptor` with `k_desc` (AES-256-GCM, WebCrypto compatible);
    - sends only `redeem_verifier = SHA-256(t_redeem)` to the directory;
@@ -68,8 +68,8 @@ Records retry with jittered exponential backoff (5 s initial base doubling per r
    The returned URL is `https://<server>/s/<share>#v=1&k=…`.
 2. **Grantee.** `open_share`:
    - decrypts the descriptor using the client-minted `link.share` HKDF salt (a wrong `k` fails);
-   - redeems with `t_redeem`;
-   - keeps the directory-observed owner keys tentative in `PendingRedeem` until the owner's `ShareAccept` proof verifies (never persisting an unverified pin beforehand);
+   - redeems with `t_redeem` (cleaning up any newly created grantee session if redemption or delivery fails, and refusing without mutating state if a legacy pre-`v0.145` server returns a `GrantId` already bound to a different local endpoint);
+   - keeps the directory-observed owner keys tentative in `PendingRedeem` (persisted in additive `GrantId`-keyed `agentchat/pending-redeem-index-v2` with `pair_on_accept` for restart recovery while keeping legacy `agentchat/pending-redeem-index` strictly `Vec<ShareId>` for `v0.144` rollback) until the owner's `ShareAccept` proof verifies (never persisting an unverified pin beforehand);
    - sends E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" ‖ owner ‖ grantee) }`.
 3. **Owner.** The owner enforces any `for_participant` restriction locally, fetches the grantee's keys from the directory, and checks identity binding under the pinned signing key (tolerating certified KEM rotation). It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
    - pins the grantee at `VerifiedByLink`;

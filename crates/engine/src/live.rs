@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use agentchat_connector_api::{ProcessRef, RingMode};
 use agentchat_ipc_contract::{ClientKind, WakePath};
-use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector, RuntimeProfile};
+use agentchat_platform_api::{Pid, PlatformError, ProcessInfo, ProcessInspector, RuntimeProfile};
 use agentchat_policy::confine::reasons::human_turn_reason;
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict,
@@ -1697,11 +1697,27 @@ impl Engine {
         // Fail closed for standing widenings (ES-55): unavailable presence never silently succeeds.
         if !presence.available().await {
             return Err(EngineError::Forbidden(
-                "user presence verification is unavailable on this device".to_string(),
+                match presence.unavailable_reason().await {
+                    Some(detail) => {
+                        format!(
+                            "user presence verification is unavailable on this device: {detail}"
+                        )
+                    }
+                    None => "user presence verification is unavailable on this device".to_string(),
+                },
             ));
         }
         match presence.verify(reason).await {
             Ok(proof) if proof.verified => Ok(()),
+            Err(PlatformError::PresenceCancelled) => Err(EngineError::Forbidden(
+                "user presence confirmation was cancelled".to_string(),
+            )),
+            Err(PlatformError::PermissionDenied(_)) => Err(EngineError::Forbidden(
+                "user presence was not verified: polkit denied the approval".to_string(),
+            )),
+            Err(PlatformError::Unsupported(detail)) => Err(EngineError::Forbidden(format!(
+                "user presence verification is unavailable on this device: {detail}"
+            ))),
             _ => Err(EngineError::Forbidden(
                 "user presence was not verified".to_string(),
             )),
@@ -3895,6 +3911,7 @@ impl Engine {
                 // local relay: peer content is in context, so the confinement stays.
                 return None;
             }
+            self.clear_peer_widening_fence(endpoint);
             self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                 .await;
             return None;
@@ -3917,6 +3934,7 @@ impl Engine {
                         PromptClass::AgentChatWake | PromptClass::MachineNotification => false,
                     };
                     if takes_over {
+                        self.clear_peer_widening_fence(endpoint);
                         self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                             .await;
                         return None;
@@ -3950,6 +3968,7 @@ impl Engine {
                     }
                     self.persist_confined_turns().await;
                 } else {
+                    self.clear_peer_widening_fence(endpoint);
                     self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                         .await;
                 }
@@ -3971,6 +3990,7 @@ impl Engine {
                     "ticket": turn.ticket,
                 }));
             }
+            self.clear_peer_widening_fence(endpoint);
             self.hand_over_fenced_human_turn(endpoint);
             self.release_confined_turn(endpoint, ReleaseReason::TurnEnded)
                 .await;
@@ -6078,5 +6098,332 @@ mod tests {
             second_empty.guidance.as_deref(),
             Some(agentchat_policy::guidance::INBOX_NOT_CONNECTED_GUIDANCE)
         );
+    }
+
+    #[tokio::test]
+    async fn verify_presence_surfaces_detailed_diagnostics() {
+        use std::sync::Arc;
+
+        use agentchat_platform_api::{PresenceProof, UserPresence};
+        use futures_util::future::BoxFuture;
+
+        #[derive(Debug)]
+        struct CustomPresence {
+            avail: bool,
+            reason: Option<&'static str>,
+            outcome: fn() -> Result<PresenceProof, PlatformError>,
+        }
+        impl UserPresence for CustomPresence {
+            fn available<'a, 'b>(&'a self) -> BoxFuture<'b, bool>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                let a = self.avail;
+                Box::pin(async move { a })
+            }
+            fn unavailable_reason<'a, 'b>(&'a self) -> BoxFuture<'b, Option<String>>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                let r = self.reason.map(str::to_string);
+                Box::pin(async move { r })
+            }
+            fn verify<'a, 'r, 'b>(
+                &'a self,
+                _reason: &'r str,
+            ) -> BoxFuture<'b, Result<PresenceProof, PlatformError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                let res = (self.outcome)();
+                Box::pin(async move { res })
+            }
+        }
+
+        async fn mk_engine(tag: &str, presence: Arc<dyn UserPresence>) -> Engine {
+            let store = Arc::new(agentchat_testkit::InMemoryStore::new());
+            let net = agentchat_testkit::SimNet::new();
+            let clock = Arc::new(agentchat_testkit::FakeClock::new(10_000));
+            let entropy: Arc<dyn agentchat_ports::Entropy> =
+                Arc::new(agentchat_testkit::SeededEntropy::new(71));
+            let ids = crate::rng::IdGen::new(
+                Arc::clone(&clock) as Arc<dyn agentchat_ports::Clock>,
+                Arc::clone(&entropy),
+            );
+            let root = std::env::temp_dir()
+                .join(format!("agentchat-presence-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let mut platform = agentchat_testkit::fake_daemon_platform(root);
+            platform.presence = presence;
+            let identity = crate::identity::LocalIdentity::load_or_create(
+                platform.secrets.as_ref(),
+                &ids,
+                "Test",
+            )
+            .await
+            .unwrap();
+            let link = Arc::new(net.attach(identity.me(), agentchat_ports::LinkKind::Relay));
+            Engine::new(
+                crate::DaemonParts {
+                    store: store as Arc<dyn agentchat_ports::Store>,
+                    link,
+                    directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                    endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(vec![])),
+                    answerers: vec![],
+                    platform,
+                    clock: clock as Arc<dyn agentchat_ports::Clock>,
+                    entropy,
+                },
+                crate::DaemonConfig::default(),
+                identity,
+            )
+        }
+
+        // 1. Unavailable with specific polkit reason
+        let eng1 = mk_engine(
+            "unavail",
+            Arc::new(CustomPresence {
+                avail: false,
+                reason: Some("polkit pkcheck is not installed"),
+                outcome: || unreachable!(),
+            }),
+        )
+        .await;
+        let err1 = eng1.verify_presence("test").await.unwrap_err();
+        assert!(
+            matches!(&err1, EngineError::Forbidden(m) if m.contains("polkit pkcheck is not installed")),
+            "err1={err1:?}"
+        );
+
+        // 2. Cancelled
+        let eng2 = mk_engine(
+            "cancel",
+            Arc::new(CustomPresence {
+                avail: true,
+                reason: None,
+                outcome: || Err(PlatformError::PresenceCancelled),
+            }),
+        )
+        .await;
+        let err2 = eng2.verify_presence("test").await.unwrap_err();
+        assert!(
+            matches!(&err2, EngineError::Forbidden(m) if m.contains("cancelled")),
+            "err2={err2:?}"
+        );
+
+        // 3. Polkit denied
+        let eng3 = mk_engine(
+            "denied",
+            Arc::new(CustomPresence {
+                avail: true,
+                reason: None,
+                outcome: || Err(PlatformError::PermissionDenied("denied".into())),
+            }),
+        )
+        .await;
+        let err3 = eng3.verify_presence("test").await.unwrap_err();
+        assert!(
+            matches!(&err3, EngineError::Forbidden(m) if m.contains("polkit denied")),
+            "err3={err3:?}"
+        );
+
+        // 4. Unsupported during verify
+        let eng4 = mk_engine(
+            "unsup",
+            Arc::new(CustomPresence {
+                avail: true,
+                reason: None,
+                outcome: || {
+                    Err(PlatformError::Unsupported(
+                        "no polkit authentication agent is available".into(),
+                    ))
+                },
+            }),
+        )
+        .await;
+        let err4 = eng4.verify_presence("test").await.unwrap_err();
+        assert!(
+            matches!(&err4, EngineError::Forbidden(m) if m.contains("no polkit authentication agent is available")),
+            "err4={err4:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_redeem_v2_keeps_v0144_legacy_index_clean_and_forgets_grant_safely() {
+        use std::sync::Arc;
+
+        use agentchat_protocol::{DeviceId, ParticipantId, ShareId};
+
+        let store = Arc::new(agentchat_testkit::InMemoryStore::new());
+        let net = agentchat_testkit::SimNet::new();
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-pending-redeem-v2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let base_platform = agentchat_testkit::fake_daemon_platform(root.clone());
+        let secrets = Arc::clone(&base_platform.secrets);
+        let mk_engine = || {
+            let store = Arc::clone(&store);
+            let secrets = Arc::clone(&secrets);
+            let root = root.clone();
+            let net = net.clone();
+            async move {
+                let clock = Arc::new(agentchat_testkit::FakeClock::new(10_000));
+                let entropy: Arc<dyn agentchat_ports::Entropy> =
+                    Arc::new(agentchat_testkit::SeededEntropy::new(72));
+                let ids = crate::rng::IdGen::new(
+                    Arc::clone(&clock) as Arc<dyn agentchat_ports::Clock>,
+                    Arc::clone(&entropy),
+                );
+                let mut platform = agentchat_testkit::fake_daemon_platform(root);
+                platform.secrets = secrets;
+                let identity = crate::identity::LocalIdentity::load_or_create(
+                    platform.secrets.as_ref(),
+                    &ids,
+                    "BotHost",
+                )
+                .await
+                .unwrap();
+                let link = Arc::new(net.attach(identity.me(), agentchat_ports::LinkKind::Relay));
+                Engine::new(
+                    crate::DaemonParts {
+                        store: store as Arc<dyn agentchat_ports::Store>,
+                        link,
+                        directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                        endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(vec![])),
+                        answerers: vec![],
+                        platform,
+                        clock: clock as Arc<dyn agentchat_ports::Clock>,
+                        entropy,
+                    },
+                    crate::DaemonConfig::default(),
+                    identity,
+                )
+            }
+        };
+        let eng = mk_engine().await;
+        let owner = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [1; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [2; 10]),
+        };
+        let share = ShareId::from_timestamp_and_random(1, [3; 10]);
+        let grant_a = GrantId::from_timestamp_and_random(1, [4; 10]);
+        let grant_b = GrantId::from_timestamp_and_random(1, [5; 10]);
+        let owner_sess = SharedSessionId::from_timestamp_and_random(1, [6; 10]);
+        let owner_keys = eng.public_keys();
+
+        // Seed a legacy v0.144 ShareId-keyed pending redeem for Bot A (`grant_a`) directly into
+        // `agentchat/pending-redeem-index` (`Vec<ShareId>`) and `agentchat/pending-redeem/{sh}`.
+        let legacy_stored = serde_json::json!({
+            "share": share,
+            "key_auth_hex": "11".repeat(32),
+            "grant": grant_a,
+            "session": owner_sess,
+            "owner": owner,
+            "owner_keys": owner_keys,
+            "grantee_keys": null,
+            "owner_display": "Fitz",
+            "title": "Group",
+            "expires_at": Timestamp(999_999),
+            "local_endpoint": "ep_bot_a",
+            "group": true,
+            "pair_on_accept": true,
+        });
+        eng.put_encrypted_secret(
+            &format!("agentchat/pending-redeem/{share}"),
+            b"agentchat/v1/pending-redeem",
+            &legacy_stored,
+        )
+        .await
+        .unwrap();
+        eng.put_encrypted_secret(
+            "agentchat/pending-redeem-index",
+            b"agentchat/v1/pending-redeem-index",
+            &vec![share.clone()],
+        )
+        .await
+        .unwrap();
+
+        // Persist a v0.145 v2 pending redeem for Bot B (`grant_b`) sharing the SAME `share`!
+        let pending_b = crate::engine::PendingRedeem {
+            share: share.clone(),
+            key_auth: zeroize::Zeroizing::new([0x22; 32]),
+            grant: grant_b.clone(),
+            session: owner_sess.clone(),
+            owner: owner.clone(),
+            owner_keys: owner_keys.clone(),
+            grantee_keys: None,
+            owner_display: "Fitz".into(),
+            title: "Group".into(),
+            expires_at: Timestamp(999_999),
+            local_endpoint: Some(EndpointId("ep_bot_b".into())),
+            group: true,
+            pair_on_accept: true,
+        };
+        eng.state()
+            .redeems
+            .insert(grant_b.clone(), pending_b.clone());
+        eng.put_encrypted_secret(
+            &format!("agentchat/pending-redeem-v2/{grant_b}"),
+            b"agentchat/v1/pending-redeem-v2",
+            &serde_json::json!({
+                "share": share,
+                "key_auth_hex": "22".repeat(32),
+                "grant": grant_b,
+                "session": owner_sess,
+                "owner": owner,
+                "owner_keys": owner_keys,
+                "grantee_keys": null,
+                "owner_display": "Fitz",
+                "title": "Group",
+                "expires_at": Timestamp(999_999),
+                "local_endpoint": "ep_bot_b",
+                "group": true,
+                "pair_on_accept": true,
+            }),
+        )
+        .await
+        .unwrap();
+        eng.put_encrypted_secret(
+            "agentchat/pending-redeem-index-v2",
+            b"agentchat/v1/pending-redeem-index-v2",
+            &vec![grant_b.clone()],
+        )
+        .await
+        .unwrap();
+
+        // (a) Verify legacy `agentchat/pending-redeem-index` still decodes cleanly as
+        //     `Option<Vec<ShareId>>` (zero `gr_` entries) for v0.144 rollback!
+        let legacy_idx: Option<Vec<ShareId>> = eng
+            .try_get_encrypted_secret(
+                "agentchat/pending-redeem-index",
+                b"agentchat/v1/pending-redeem-index",
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_idx, Some(vec![share.clone()]));
+
+        // (b) `ASTRA-11`: Forgetting Bot B (`grant_b`) MUST NOT delete Bot A's legacy `sh_` entry!
+        eng.load_pending_redeems().await;
+        assert!(eng.state().redeems.contains_key(&grant_a));
+        assert!(eng.state().redeems.contains_key(&grant_b));
+        eng.forget_pending_redeem(&grant_b).await;
+
+        let restarted = mk_engine().await;
+        restarted.load_pending_redeems().await;
+        assert!(
+            restarted.state().redeems.contains_key(&grant_a),
+            "Bot A's coexisting legacy entry must survive forgetting Bot B!"
+        );
+        assert!(
+            restarted.state().pending_pairs.get(&grant_a) == Some(&EndpointId("ep_bot_a".into())),
+            "Bot A's pair_on_accept must restore pending_pairs across restart!"
+        );
+        assert!(!restarted.state().redeems.contains_key(&grant_b));
     }
 }

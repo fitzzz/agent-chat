@@ -80,6 +80,9 @@ pub struct DirState {
     pub credentials_cleared: usize,
     pub seq: u64,
     pub mailbox_ttl_s: Option<u32>,
+    pub legacy_device_idempotent_redeem: bool,
+    pub legacy_redeemed_grants: BTreeMap<(ShareId, DeviceAddr), GrantId>,
+    pub fail_redeem_410: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -339,6 +342,9 @@ impl Directory for NodeDirectory {
             let mut rnd = [7u8; 10];
             rnd[..8].copy_from_slice(&st.seq.to_be_bytes());
             st.redeem_tokens.push(req.redeem_token.as_bytes().to_vec());
+            if st.fail_redeem_410 {
+                return Err(DirectoryError::NotFound("410 share link expired".into()));
+            }
             let record = st
                 .shares
                 .get(share)
@@ -347,9 +353,21 @@ impl Directory for NodeDirectory {
             if record.revoked {
                 return Err(DirectoryError::Forbidden("revoked".into()));
             }
+            let grant_id = if st.legacy_device_idempotent_redeem {
+                let key = (share.clone(), self.me.clone());
+                if let Some(existing) = st.legacy_redeemed_grants.get(&key) {
+                    existing.clone()
+                } else {
+                    let g = GrantId::from_timestamp_and_random(T0, rnd);
+                    st.legacy_redeemed_grants.insert(key, g.clone());
+                    g
+                }
+            } else {
+                GrantId::from_timestamp_and_random(T0, rnd)
+            };
             Ok(RedeemShareResponse {
                 share: record,
-                grant_id: GrantId::from_timestamp_and_random(T0, rnd),
+                grant_id,
             })
         })
     }

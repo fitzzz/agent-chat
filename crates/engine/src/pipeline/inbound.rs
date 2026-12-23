@@ -2722,16 +2722,22 @@ impl Engine {
                 // Only the addressed member can answer a private ask, so name them from the roster
                 // (exact session) rather than from the relayed author.
                 let private_label = private_room.as_ref().and_then(|p| {
-                    let roster = &gr_meta.as_ref()?.members;
-                    let m = roster
-                        .iter()
-                        .find(|m| m.session.as_ref() == Some(&p.peer_session))?;
-                    Some(crate::room::format_safe_peer_member_label(
-                        &m.handle,
-                        &m.display_name,
-                        crate::room::member_disambiguator(m, roster),
-                        &self.display_name(),
-                    ))
+                    if let Some(ref gr) = gr_meta {
+                        let roster = &gr.members;
+                        let m = roster
+                            .iter()
+                            .find(|m| m.session.as_ref() == Some(&p.peer_session))?;
+                        return Some(crate::room::format_safe_peer_member_label(
+                            &m.handle,
+                            &m.display_name,
+                            crate::room::member_disambiguator(m, roster),
+                            &self.display_name(),
+                        ));
+                    }
+                    let hr = hr_meta.as_ref()?;
+                    let roster = self.host_room_roster_members(hr);
+                    let m = hr.members.values().find(|m| m.session == p.peer_session)?;
+                    Some(crate::room::format_host_member_in_roster(m, &roster))
                 });
                 let from_label = if let Some(label) = private_label {
                     label

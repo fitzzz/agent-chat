@@ -966,34 +966,51 @@ async fn ambiguous_member_error_lists_ids_that_work() {
     let a = member_node(&world, "ann", "Ann", live_cfg()).await;
     let url = share(&h, TITLE, None).await;
     join(&a, &url).await;
+    // Two separate devices of Kris both running a session titled `"worker"` (same-device
+    // duplicates are disambiguated deterministically as `"worker #2"` per FABLE-08).
+    let kris_pid = ParticipantId::from_timestamp_and_random(T0, [0x99; 10]);
     let mut siblings = Vec::new();
-    for id in ["ep-fitz-2", "ep-fitz-3"] {
-        let ep = h.endpoints.add_endpoint(id, "worker");
-        hook_ep(&h, &ep, "SessionStart", json!({})).await;
+    for dev in ["kris-laptop", "kris-desktop"] {
+        let dev_node = world
+            .node_device_with(
+                kris_pid.clone(),
+                "kb",
+                "Kris",
+                dev,
+                Timestamp(T0),
+                None,
+                live_cfg(),
+                temp_root(dev),
+            )
+            .await;
+        let ep = dev_node
+            .endpoints
+            .add_endpoint(&format!("ep-worker-{dev}"), "worker");
+        hook_ep(&dev_node, &ep, "SessionStart", json!({})).await;
         let caller = shim_ep(ep);
-        h.engine.connect_share(&caller, &url).await.unwrap();
-        siblings.push(caller);
+        dev_node.engine.connect_share(&caller, &url).await.unwrap();
+        siblings.push((dev_node, caller));
     }
     until(3_000, "roster", async || {
         group_chat(&a).await.is_some_and(|g| g.members.len() == 4)
     })
     .await;
-    quiesce(&[&h, &a]).await;
+    quiesce(&[&h, &a, &siblings[0].0, &siblings[1].0]).await;
 
-    let err = refuses(&a, "private:fitz/worker").await.to_string();
+    let err = refuses(&a, "private:kb/worker").await.to_string();
     let ids: Vec<&str> = err.split('`').filter(|s| s.starts_with("ss_")).collect();
     assert_eq!(ids.len(), 2, "{err}");
     let mut reached = BTreeSet::new();
     for (n, id) in ids.iter().enumerate() {
         let text = format!("picked {n}");
         assert!(send(&a, &format!("private:{id}"), &text).await.private);
-        quiesce(&[&h, &a]).await;
-        for (who, caller) in siblings.iter().enumerate() {
-            let batch = take_inbox(&h, caller).await.items;
+        quiesce(&[&h, &a, &siblings[0].0, &siblings[1].0]).await;
+        for (who, (node, caller)) in siblings.iter().enumerate() {
+            let batch = take_inbox(node, caller).await.items;
             if batch.iter().any(|i| i.framed_text.contains(&text)) {
                 reached.insert(who);
             }
-            hook_ep(&h, caller.endpoint.as_ref().unwrap(), "Stop", json!({})).await;
+            hook_ep(node, caller.endpoint.as_ref().unwrap(), "Stop", json!({})).await;
         }
         assert_eq!(
             reached.len(),

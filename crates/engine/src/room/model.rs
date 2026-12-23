@@ -566,6 +566,34 @@ pub(crate) struct ActiveRoomView {
 }
 
 impl ActiveRoomView {
+    /// Formats `target`'s label within this room, appending ` - <session_title|device_name>` when
+    /// multiple members in this room share `target.participant` (`FIX-C9` / `ASTRA-08`).
+    #[must_use]
+    pub fn format_target_label(&self, target: &RoomTargetMember) -> String {
+        let base = target.label();
+        let same_pid_count = self
+            .other_members
+            .iter()
+            .filter(|m| m.participant == target.participant)
+            .count()
+            + usize::from(self.is_host && self.host.participant == target.participant);
+        if same_pid_count > 1 {
+            let disambig = if !target.session_title.trim().is_empty() {
+                Some(target.session_title.trim())
+            } else if !target.device_name.trim().is_empty() {
+                Some(target.device_name.trim())
+            } else {
+                None
+            };
+            if let Some(d) = disambig {
+                return agentchat_policy::SafeLabel::new(&format!("{base} - {d}"))
+                    .as_str()
+                    .to_string();
+            }
+        }
+        base
+    }
+
     #[must_use]
     pub fn private_ref(&self, peer_session: SharedSessionId) -> PrivateRoomRef {
         PrivateRoomRef {
@@ -701,6 +729,9 @@ pub(crate) struct MemberRegistration<'a> {
     /// The member's `room_private_v1` support changed with this connect, so the roster must be
     /// broadcast again (`ICR ROOM-PRIVATE-001`).
     pub private_caps_changed: bool,
+    /// The member's `room_large_v1` support changed with this connect, so in rooms exceeding
+    /// `LEGACY_ROOM_MAX_MEMBERS` the member needs an updated roster immediately (`FIX-C7`).
+    pub large_caps_changed: bool,
 }
 
 /// Typed Parameter Object for `Engine::deliver_room_entry_to_host_endpoint` (`T-26`).

@@ -217,7 +217,10 @@ impl Engine {
         }
 
         let sender_author = sender_member.to_room_author();
-        let sender_label = sender_member.label();
+        let sender_label = {
+            let roster = self.host_room_roster_members(&room_snapshot);
+            super::format_host_member_in_roster(&sender_member, &roster)
+        };
         let me = self.me();
         let (to_list, to_sessions, reply_expected, auto_opt, in_reply_to) = match &req.room {
             Some(rt) => (
@@ -797,7 +800,10 @@ impl Engine {
             target_member.device_addr()
         };
         let target_send_grant = target_member.send_grant().clone();
-        let target_label = target_member.label();
+        let target_label = {
+            let target_roster = self.host_room_roster_members(room_snapshot);
+            super::format_host_member_in_roster(&target_member, &target_roster)
+        };
 
         // Serialize per-member seq allocation through durable `send_body` (`T-23` / `AST-003`).
         let room_lock = self.room_send_lock(&room_snapshot.session);
@@ -1161,6 +1167,12 @@ impl Engine {
         // or gapped sequence numbers.
         let room_lock = self.room_send_lock(spec.room_session);
         let send_guard = room_lock.lock().await;
+        let roster = {
+            let hr = self.state().host_rooms.get(spec.room_session).cloned();
+            hr.as_ref()
+                .map(|r| self.host_room_roster_members(r))
+                .unwrap_or_default()
+        };
 
         for member in spec.recipients {
             if spec.exclude_grant == Some(&member.grant) {
@@ -1289,7 +1301,9 @@ impl Engine {
                     .await
                 {
                     Ok(SendOutcome::Sent { envelope, .. }) => {
-                        report.delivered_labels.push(member.label());
+                        report
+                            .delivered_labels
+                            .push(super::format_host_member_in_roster(member, &roster));
                         report.delivered_grants.push(member.grant.clone());
                         report
                             .delivered_envelopes
@@ -1451,7 +1465,9 @@ impl Engine {
                             }
                         }
                     }
-                    report.delivered_labels.push(member.label());
+                    report
+                        .delivered_labels
+                        .push(super::format_host_member_in_roster(member, &roster));
                     report.delivered_grants.push(member.grant.clone());
                     report
                         .delivered_envelopes
@@ -2908,10 +2924,13 @@ impl Engine {
                 .filter(|m| m.grant != member.grant)
                 .cloned()
                 .collect();
+            let hr_snap = hr.clone();
+            drop(st);
+            let roster = self.host_room_roster_members(&hr_snap);
             (
-                hr.title.clone(),
+                hr_snap.title.clone(),
                 member.to_room_author(),
-                member.label(),
+                super::format_host_member_in_roster(&member, &roster),
                 others,
             )
         };

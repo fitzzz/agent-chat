@@ -13,7 +13,10 @@ use agentchat_policy::{Doorbell, SafeLabel, guidance};
 use serde_json::{Value, json};
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry};
-use crate::human_turn::{is_deferrable, is_stop_continuation, is_stop_event};
+use crate::human_turn::{
+    PromptClass, classify_prompt, extract_prompt_input, is_deferrable, is_stop_continuation,
+    is_stop_event,
+};
 use crate::tripwire::tainted_payload_block_reason;
 use crate::wait::classify_inbox_doorbell;
 
@@ -63,6 +66,9 @@ impl Engine {
                         0
                     }
                 };
+                if remaining == 0 {
+                    self.clear_peer_widening_fence(endpoint);
+                }
                 if tokio::runtime::Handle::try_current().is_ok() {
                     let engine = self.clone();
                     self.inner.tasks.spawn(async move {
@@ -84,6 +90,7 @@ impl Engine {
             // The harness ignores a second continuation; keep the one nudge for a `Stop` that can
             // still use it.
             if is_stop_continuation(&params.payload) {
+                self.clear_peer_widening_fence(endpoint);
                 return Ok(json!({ "decision": "allow" }));
             }
             let nudge = {
@@ -117,7 +124,20 @@ impl Engine {
                     "ticket": ticket,
                 }));
             }
+            self.clear_peer_widening_fence(endpoint);
             return Ok(json!({ "decision": "allow" }));
+        }
+
+        if matches!(event.as_str(), "userpromptsubmit" | "user_prompt_submit") {
+            let is_daemon_or_machine = extract_prompt_input(&params.payload).is_some_and(|text| {
+                matches!(
+                    classify_prompt(&text),
+                    PromptClass::AgentChatWake | PromptClass::MachineNotification
+                )
+            });
+            if !is_daemon_or_machine {
+                self.clear_peer_widening_fence(endpoint);
+            }
         }
 
         if matches!(
@@ -241,6 +261,9 @@ impl Engine {
             if !leased
                 && let Some(resp) = self.hand_over_human_turn(endpoint, &params.payload).await
             {
+                if resp.get("decision").and_then(Value::as_str) != Some("block") {
+                    self.clear_peer_widening_fence(endpoint);
+                }
                 return Ok(resp);
             }
             leased

@@ -322,6 +322,61 @@ impl Engine {
         Ok(session)
     }
 
+    /// Updates and re-persists all active `owner_shares` for `session_id` to `mode` and resolves
+    /// any pending local `WidenMode` setting requests whose target mode is now `<= mode`
+    /// (`FIX-C12` / `NEON-08` / `ASTRA-13`).
+    pub(crate) async fn sync_owner_shares_and_settings_for_mode(
+        &self,
+        session_id: &SharedSessionId,
+        mode: AnsweringMode,
+    ) {
+        let (updated_shares, resolved_setting_ids) = {
+            let mut st = self.state();
+            let mut updated_shares = Vec::new();
+            for share in st.owner_shares.values_mut() {
+                if &share.session == session_id && share.mode != mode {
+                    share.mode = mode;
+                    updated_shares.push(share.clone());
+                }
+            }
+            let resolved_ids: Vec<String> = st
+                .settings
+                .iter()
+                .filter_map(|(id, pending)| match pending {
+                    PendingSetting::WidenMode {
+                        session,
+                        mode: target,
+                    } if session == session_id && *target <= mode => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            for id in &resolved_ids {
+                st.settings.remove(id);
+            }
+            (updated_shares, resolved_ids)
+        };
+        for share in &updated_shares {
+            if let Err(err) = self.persist_owner_share(share).await {
+                tracing::warn!(
+                    target: "agentchat::settings",
+                    share = %share.share,
+                    %err,
+                    "failed to re-persist owner share mode after mode transition"
+                );
+            }
+        }
+        for request_id in resolved_setting_ids {
+            let _ = self
+                .inner
+                .directory
+                .ack_setting_request(&request_id, true)
+                .await;
+            self.inner
+                .views
+                .emit(&DomainEvent::SettingRequestResolved { request_id });
+        }
+    }
+
     async fn apply_set_mode_local(
         &self,
         session: &agentchat_ports::SharedSessionRecord,
@@ -333,6 +388,8 @@ impl Engine {
         if mode < session.mode {
             self.cancel_jobs(session_id, Some(mode));
         }
+        self.sync_owner_shares_and_settings_for_mode(session_id, mode)
+            .await;
         if sync_to_server {
             match self
                 .inner

@@ -103,11 +103,12 @@ impl Engine {
             .find(|e| &e.id == endpoint)
     }
 
-    /// Creates or reuses this endpoint's local session (`S_B`) for a paired grant.
-    pub(crate) async fn ensure_local_session(
+    /// Creates or reuses this endpoint's local session (`S_B`) for a paired grant, returning
+    /// `(record, created)` so callers can clean up orphaned grantee sessions on failure (`FIX-C4`).
+    pub(crate) async fn ensure_local_session_ex(
         &self,
         endpoint: &EndpointId,
-    ) -> Result<SharedSessionRecord, EngineError> {
+    ) -> Result<(SharedSessionRecord, bool), EngineError> {
         let _create_guard = self.inner.session_create_lock.lock().await;
         if let Some(existing) = self
             .inner
@@ -117,7 +118,7 @@ impl Engine {
             .into_iter()
             .find(|s| &s.endpoint == endpoint && !s.stopped)
         {
-            return Ok(existing);
+            return Ok((existing, false));
         }
         let summary = self
             .endpoint_summary(endpoint)
@@ -137,7 +138,32 @@ impl Engine {
             is_grantee: true,
         };
         self.inner.store.put_shared_session(&record).await?;
-        Ok(record)
+        Ok((record, true))
+    }
+
+    /// Creates or reuses this endpoint's local session (`S_B`) for a paired grant.
+    pub(crate) async fn ensure_local_session(
+        &self,
+        endpoint: &EndpointId,
+    ) -> Result<SharedSessionRecord, EngineError> {
+        self.ensure_local_session_ex(endpoint)
+            .await
+            .map(|(rec, _)| rec)
+    }
+
+    /// Checks for and stops any orphaned grantee-only session bound to `endpoint` (`FIX-C4`).
+    pub(crate) async fn stop_orphaned_grantee_session_for_endpoint(&self, endpoint: &EndpointId) {
+        let sessions = self
+            .inner
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap_or_default();
+        for s in sessions {
+            if s.endpoint == *endpoint && s.is_grantee && !s.stopped {
+                self.stop_orphaned_grantee_session(&s.id).await;
+            }
+        }
     }
 
     /// Grantee side: pairs an accepted received share back to `endpoint` (idempotent).
@@ -181,7 +207,7 @@ impl Engine {
             .ok_or_else(|| {
                 EngineError::Forbidden("the owner device is not verified".to_string())
             })?;
-        let session = self.ensure_local_session(endpoint).await?;
+        let (session, created_session) = self.ensure_local_session_ex(endpoint).await?;
         let summary = self.endpoint_summary(endpoint).await;
         let mirror_expiry = self.state().grant_expiries.get(&record.grant).copied();
         let grant = GrantSnapshot {
@@ -230,31 +256,47 @@ impl Engine {
             .await
         {
             Ok(SendOutcome::Sent { delivered_live, .. }) => delivered_live,
-            Ok(SendOutcome::Blocked(code)) => return Err(EngineError::Policy(code)),
+            Ok(SendOutcome::Blocked(code)) => {
+                if created_session {
+                    self.stop_orphaned_grantee_session(&session.id).await;
+                }
+                return Err(EngineError::Policy(code));
+            }
             Ok(SendOutcome::Held { .. }) => {
+                if created_session {
+                    self.stop_orphaned_grantee_session(&session.id).await;
+                }
                 return Err(EngineError::Unavailable(
                     "session connect control message blocked by outbound policy".to_string(),
                 ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if created_session {
+                    self.stop_orphaned_grantee_session(&session.id).await;
+                }
+                return Err(err);
+            }
         };
         // Re-check revocation and connect-cancel generations after async awaits so a concurrent
         // `close_session` cannot race with late mirror grant creation (T-18).
-        {
+        let cancelled = {
             let st = self.state();
             let ep_gen_now = st
                 .endpoint_connect_cancel_gen
                 .get(endpoint)
                 .copied()
                 .unwrap_or(0);
-            if st.revoked_received.contains(&record.grant)
+            st.revoked_received.contains(&record.grant)
                 || st.connect_cancel_gen != cancel_gen_at_start
                 || ep_gen_now != ep_cancel_gen_at_start
-            {
-                return Err(EngineError::Forbidden(
-                    "connection cancelled by close".to_string(),
-                ));
+        };
+        if cancelled {
+            if created_session {
+                self.stop_orphaned_grantee_session(&session.id).await;
             }
+            return Err(EngineError::Forbidden(
+                "connection cancelled by close".to_string(),
+            ));
         }
         // `T-21` (`AST-041`, `OPUS-06`): Guard `record.grant` in `in_flight_pairings` across
         // local grant persistence and `directory.connect_grant` so concurrent `sync_server_sessions`
@@ -436,7 +478,11 @@ impl Engine {
             return Ok(local_result);
         }
         let (opened, grant_id) = self
-            .open_share_for_endpoint_with_grant(url, caller.endpoint.as_ref())
+            .open_share_for_endpoint_with_grant_opts(
+                url,
+                caller.endpoint.as_ref(),
+                caller.endpoint.is_some(),
+            )
             .await?;
         if is_cancelled(self) {
             self.forget_pending_redeem(&grant_id).await;
@@ -711,15 +757,21 @@ impl Engine {
         let _ = runs_in;
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
-        let had_private = self
-            .state()
-            .peer_grant_caps
-            .get(grant)
-            .is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_PRIVATE_V1));
+        let (had_private, had_large) = {
+            let st = self.state();
+            let prev = st.peer_grant_caps.get(grant);
+            (
+                prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_PRIVATE_V1)),
+                prev.is_some_and(|c| c.contains(agentchat_ipc_contract::CAP_ROOM_LARGE_V1)),
+            )
+        };
         self.record_peer_grant_caps(grant, caps).await;
         let has_private = caps
             .iter()
             .any(|c| c == agentchat_protocol::CAP_ROOM_PRIVATE_V1);
+        let has_large = caps
+            .iter()
+            .any(|c| c == agentchat_ipc_contract::CAP_ROOM_LARGE_V1);
         let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
         self.host_room_register_member(crate::room::MemberRegistration {
             owner_session: &owner_session,
@@ -735,6 +787,7 @@ impl Engine {
             outbound_grant: None,
             local_endpoint: None,
             private_caps_changed: had_private != has_private,
+            large_caps_changed: had_large != has_large,
         })
         .await;
         // `F-04`: On 1:1 targeted shares and 2-party shares where `HostRoom.active == false`,
@@ -1285,7 +1338,8 @@ impl Engine {
         }
     }
 
-    /// Stops a grantee-only paired session once no active grant uses it.
+    /// Stops a grantee-only paired session once no active grant or pending redeem/pair uses it
+    /// (`FIX-C4`).
     pub(crate) async fn stop_orphaned_grantee_session(&self, session: &SharedSessionId) {
         let Ok(Some(record)) = self.inner.store.get_shared_session(session).await else {
             return;
@@ -1293,7 +1347,19 @@ impl Engine {
         if !record.is_grantee || record.stopped {
             return;
         }
+        let has_pending_for_ep = {
+            let st = self.state();
+            st.redeems
+                .values()
+                .any(|p| p.local_endpoint.as_ref() == Some(&record.endpoint))
+                || st.pending_pairs.values().any(|ep| ep == &record.endpoint)
+        };
+        if has_pending_for_ep {
+            return;
+        }
         self.stop_session_if_no_grants(session).await;
+        self.refresh_sessions_view().await;
+        self.bump();
     }
 
     /// Grantee "Disconnect": tell the owner to drop this device's route, then forget locally.

@@ -168,14 +168,37 @@ impl Engine {
             return Ok(None);
         }
         let new_is_bot = crate::live::is_managed_bot_endpoint(new_endpoint);
-        let Some(mut record) = self
-            .inner
-            .store
-            .list_received_shares()
-            .await?
-            .into_iter()
-            .find(|r| {
-                if &r.share != share {
+        let received = self.inner.store.list_received_shares().await?;
+        let revoked = self.state().revoked_received.clone();
+        // `FIX-C11` (`OPUS-08`): Prefer an exact parked membership belonging to `new_endpoint`.
+        // Otherwise, if `new_endpoint` ALREADY holds an active (unparked) membership for `share`,
+        // return `Ok(None)` so it never hijacks a sibling session's parked grant!
+        let exact_match = received.iter().find(|r| {
+            &r.share == share
+                && !revoked.contains(&r.grant)
+                && parked_grants
+                    .get(&r.grant)
+                    .is_some_and(|p| p.endpoint == *new_endpoint)
+        });
+        let mut record = if let Some(exact) = exact_match {
+            exact.clone()
+        } else {
+            let mut caller_has_active_membership = false;
+            for r in &received {
+                if &r.share == share
+                    && !revoked.contains(&r.grant)
+                    && !parked_grants.contains_key(&r.grant)
+                    && self.received_share_owner_endpoint(r).await.as_ref() == Some(new_endpoint)
+                {
+                    caller_has_active_membership = true;
+                    break;
+                }
+            }
+            if caller_has_active_membership {
+                return Ok(None);
+            }
+            let Some(found) = received.into_iter().find(|r| {
+                if &r.share != share || revoked.contains(&r.grant) {
                     return false;
                 }
                 let Some(parked) = parked_grants.get(&r.grant) else {
@@ -188,9 +211,10 @@ impl Engine {
                 } else {
                     true
                 }
-            })
-        else {
-            return Ok(None);
+            }) else {
+                return Ok(None);
+            };
+            found
         };
         let grant = record.grant.clone();
         let old_endpoint = parked_grants[&grant].endpoint.clone();

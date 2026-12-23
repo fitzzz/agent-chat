@@ -525,6 +525,9 @@ pub struct PendingRedeem {
     pub local_endpoint: Option<EndpointId>,
     /// `true` iff the decrypted `ShareDescriptor` declared this link group-capable (`T-01`).
     pub group: bool,
+    /// `true` when opened via `connect_share` with a local endpoint so a daemon restart before
+    /// `ShareAccept` automatically restores `pending_pairs` and finishes pairing (`ASTRA-07`).
+    pub pair_on_accept: bool,
 }
 
 impl fmt::Debug for PendingRedeem {
@@ -673,6 +676,12 @@ pub struct State {
     pub holds: BTreeMap<HoldId, HoldEntry>,
     pub inbox: Vec<InboxEntry>,
     pub leases: BTreeMap<EndpointId, TaintedTurnLease>,
+    /// Post-peer mode-widening fence per endpoint (`FIX-C1`): armed whenever a turn finishes a
+    /// peer reply (`TaintedTurnLease` / `ConfinedTurn`) or reads untrusted `PeerOrigin::Peer`
+    /// content (`inbox`/`ask`/`status`/`wait`). Blocks `share_session` mode widening until a real
+    /// `Stop` or human `UserPromptSubmit` turn boundary (or `delegated_cooling_s` on unhooked
+    /// endpoints) without interfering with normal post-reply tool calls.
+    pub peer_widening_fences: BTreeMap<EndpointId, Timestamp>,
     pub owner_shares: BTreeMap<ShareId, OwnerShare>,
     pub redeems: BTreeMap<GrantId, PendingRedeem>,
     pub session_grants: BTreeMap<SharedSessionId, BTreeSet<GrantId>>,
@@ -1207,6 +1216,79 @@ impl Engine {
             ));
         }
         Ok(())
+    }
+
+    /// Arms the per-endpoint post-peer mode-widening fence (`FIX-C1`).
+    pub(crate) fn arm_peer_widening_fence(&self, endpoint: &EndpointId) {
+        let now = self.now();
+        self.state()
+            .peer_widening_fences
+            .insert(endpoint.clone(), now);
+    }
+
+    /// Arms the mode-widening fence when untrusted `PeerOrigin::Peer` items (excluding
+    /// daemon-authored notices) are returned to an `McpShim` endpoint.
+    pub(crate) fn arm_peer_widening_fence_for_items(&self, caller: &Caller, items: &[InboxItem]) {
+        if caller.kind != ClientKind::McpShim {
+            return;
+        }
+        let Some(ep) = caller.endpoint.as_ref() else {
+            return;
+        };
+        let has_peer_content = items.iter().any(|item| {
+            item.source == PeerOrigin::Peer && item.item_kind != Some(InboxItemKind::DaemonNotice)
+        });
+        if has_peer_content {
+            self.arm_peer_widening_fence(ep);
+        }
+    }
+
+    /// Arms the mode-widening fence when untrusted `PeerOrigin::Peer` reply text is returned to an
+    /// `McpShim` endpoint via `ask(wait_s)`, `ticket_status`, or `mcp.wait`.
+    pub(crate) fn arm_peer_widening_fence_for_reply(
+        &self,
+        caller: &Caller,
+        has_reply: bool,
+        source: PeerOrigin,
+    ) {
+        if caller.kind == ClientKind::McpShim
+            && has_reply
+            && source == PeerOrigin::Peer
+            && let Some(ep) = caller.endpoint.as_ref()
+        {
+            self.arm_peer_widening_fence(ep);
+        }
+    }
+
+    /// Clears the post-peer mode-widening fence for `endpoint` at a verified turn boundary.
+    pub(crate) fn clear_peer_widening_fence(&self, endpoint: &EndpointId) {
+        self.state().peer_widening_fences.remove(endpoint);
+    }
+
+    /// `true` while `endpoint` is fenced against `share_session` mode widening after touching
+    /// untrusted peer content in the current turn (`FIX-C1`).
+    ///
+    /// Hooked endpoints (with a live proof in `st.hooks`) require an explicit `Stop` or fresh
+    /// human `UserPromptSubmit` turn boundary (never auto-expiring mid-turn). Unhooked endpoints
+    /// clear once `limits.delegated_cooling_s` (15 s) has elapsed since `armed_at`.
+    pub(crate) fn has_peer_widening_fence(&self, endpoint: &EndpointId, now: Timestamp) -> bool {
+        let cooling_s = u64::from(self.limits().delegated_cooling_s);
+        let mut st = self.state();
+        let Some(&armed_at) = st.peer_widening_fences.get(endpoint) else {
+            return false;
+        };
+        let has_hook_proof = st
+            .hooks
+            .get(endpoint)
+            .is_some_and(|proof| proof.process.is_none_or(|p| self.process_is_live(p)));
+        if has_hook_proof {
+            return true;
+        }
+        if now >= armed_at.saturating_add_secs(cooling_s) {
+            st.peer_widening_fences.remove(endpoint);
+            return false;
+        }
+        true
     }
 
     /// Snapshot of this device's active + retained KEM key bundle.

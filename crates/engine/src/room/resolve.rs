@@ -280,34 +280,44 @@ impl Engine {
         let verified_guest = self
             .room_binding_for_inbound(header, &room.session)
             .is_some();
-        let (speaker_pid, speaker_dev) = if verified_guest {
+        let (speaker_pid, speaker_dev, speaker_session_title) = if verified_guest {
             match &room.author {
-                Some(a) => (a.participant.as_str(), a.device.as_str()),
+                Some(a) => (
+                    a.participant.as_str(),
+                    a.device.as_str(),
+                    a.session_title.as_str(),
+                ),
                 None => (
                     header.from.participant.as_str(),
                     header.from.device.as_str(),
+                    "",
                 ),
             }
         } else {
             (
                 header.from.participant.as_str(),
                 header.from.device.as_str(),
+                "",
             )
         };
         // Identical private text to two members is two different messages, not a repeat loop
-        // (`ICR ROOM-PRIVATE-001`).
+        // (`ICR ROOM-PRIVATE-001`). Distinct sibling bots on one shared device also carry distinct
+        // `author.session_title`, so 3 sibling bots replying `"Done."` never trip G9 (`FIX-C10`).
         let private_peer = room.private.as_ref().map_or("", |p| p.peer.as_str());
         let mut buf = Vec::with_capacity(
             speaker_pid.len()
                 + speaker_dev.len()
+                + speaker_session_title.len()
                 + room.session.as_str().len()
                 + private_peer.len()
                 + req.text.len()
-                + 4,
+                + 5,
         );
         buf.extend_from_slice(speaker_pid.as_bytes());
         buf.push(0);
         buf.extend_from_slice(speaker_dev.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(speaker_session_title.as_bytes());
         buf.push(0);
         buf.extend_from_slice(room.session.as_str().as_bytes());
         buf.push(0);

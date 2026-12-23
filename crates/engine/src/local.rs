@@ -593,6 +593,7 @@ impl Engine {
                 outbound_grant: Some(grant_a_to_b.clone()),
                 local_endpoint: Some(ep_b),
                 private_caps_changed: false,
+                large_caps_changed: false,
             })
             .await;
         }

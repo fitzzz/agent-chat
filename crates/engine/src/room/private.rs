@@ -212,6 +212,7 @@ impl Engine {
             if *peer != room.session && *peer != member.session {
                 return None;
             }
+            let roster = self.host_room_roster_members(&room);
             let host = self.own_room_author(&room.title);
             return Some(PrivateInbound {
                 room: PrivateRoomRef {
@@ -220,7 +221,7 @@ impl Engine {
                     peer_session: member.session.clone(),
                     self_session: Some(room.session.clone()),
                 },
-                from_label: member.label(),
+                from_label: super::format_host_member_in_roster(member, &roster),
                 to_label: format_member_label(&host.handle, &host.display_name),
                 title: room.title,
             });
@@ -275,7 +276,7 @@ impl Engine {
             room.members
                 .iter()
                 .find(|m| m.session.as_ref() == Some(own))
-                .map(|m| format_member_label(&m.handle, &m.display_name))
+                .map(|m| super::format_roster_member_label(m, &room.members))
         });
         from_roster.unwrap_or_else(|| {
             let own = self.own_room_author("");
@@ -466,7 +467,7 @@ impl Engine {
         let labels = PrivateAskLabels {
             room_title: room.title.clone(),
             own: self.own_group_label(room.guest_grant.as_ref()),
-            target: target.label(),
+            target: room.format_target_label(&target),
         };
 
         // Fail closed BEFORE sealing anything: an older host would show this to the whole group.
@@ -953,7 +954,10 @@ impl Engine {
         let me = self.me();
         let host = self.own_room_author(&room.title);
         let host_label = format_member_label(&host.handle, &host.display_name);
-        let sender_label = sender.label();
+        let sender_label = {
+            let roster = self.host_room_roster_members(room);
+            super::format_host_member_in_roster(sender, &roster)
+        };
         let pair = PrivateRoomRef {
             host: me.clone(),
             session: room.session.clone(),
@@ -1043,12 +1047,18 @@ impl Engine {
                 .await;
         }
         let author = sender.to_room_author();
-        let target_label = target.label();
+        let (sender_label, target_label) = {
+            let roster = self.host_room_roster_members(room);
+            (
+                super::format_host_member_in_roster(sender, &roster),
+                super::format_host_member_in_roster(target, &roster),
+            )
+        };
         let (text, room_tag) = if target.legacy {
             (
                 format_legacy_private_group_prefix(
                     &room.title,
-                    &sender.label(),
+                    &sender_label,
                     &target_label,
                     &d.sanitized_text,
                     self.limits().max_body_bytes as usize,

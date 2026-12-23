@@ -169,6 +169,90 @@ fn check_history_rate_limit(
     true
 }
 
+/// Caps a cloned `RoomHistoryEntry`'s `to` / `to_sessions` lists to `LEGACY_ROOM_MAX_MEMBERS` (8)
+/// for older (`v0.133..v0.144`) guests lacking `CAP_ROOM_LARGE_V1` so their G4
+/// `valid_room_history_replay` check never rejects the batch (`FIX-C8`). Preserves aligned
+/// `(participant, session)` pairs and keeps the requesting guest's own participant/session first
+/// when present, without mutating stored host history or turning a non-empty subset into an empty
+/// `everyone` list.
+fn cap_history_entry_for_legacy_guest(
+    entry: &mut RoomHistoryEntry,
+    guest_participant: &ParticipantId,
+    guest_session: &SharedSessionId,
+) {
+    let cap = agentchat_policy::LEGACY_ROOM_MAX_MEMBERS;
+    if entry.to.len() <= cap && entry.to_sessions.len() <= cap {
+        return;
+    }
+    if entry.to.len() == entry.to_sessions.len() {
+        let mut pairs: Vec<(ParticipantId, SharedSessionId)> = entry
+            .to
+            .drain(..)
+            .zip(entry.to_sessions.drain(..))
+            .collect();
+        let mut ordered: Vec<(ParticipantId, SharedSessionId)> = Vec::with_capacity(cap);
+        for pair in pairs.iter().filter(|(_, s)| s == guest_session) {
+            if ordered.len() < cap {
+                ordered.push(pair.clone());
+            }
+        }
+        for pair in pairs
+            .iter()
+            .filter(|(p, s)| s != guest_session && p == guest_participant)
+        {
+            if ordered.len() < cap {
+                ordered.push(pair.clone());
+            }
+        }
+        for pair in pairs
+            .drain(..)
+            .filter(|(p, s)| s != guest_session && p != guest_participant)
+        {
+            if ordered.len() >= cap {
+                break;
+            }
+            ordered.push(pair);
+        }
+        for (p, s) in ordered {
+            entry.to.push(p);
+            entry.to_sessions.push(s);
+        }
+        return;
+    }
+    if entry.to.len() > cap {
+        let mut ordered: Vec<ParticipantId> = Vec::with_capacity(cap);
+        if entry.to.iter().any(|p| p == guest_participant) {
+            ordered.push(guest_participant.clone());
+        }
+        for p in entry.to.drain(..) {
+            if ordered.len() >= cap {
+                break;
+            }
+            if &p == guest_participant && ordered.first() == Some(guest_participant) {
+                continue;
+            }
+            ordered.push(p);
+        }
+        entry.to = ordered;
+    }
+    if entry.to_sessions.len() > cap {
+        let mut ordered: Vec<SharedSessionId> = Vec::with_capacity(cap);
+        if entry.to_sessions.iter().any(|s| s == guest_session) {
+            ordered.push(guest_session.clone());
+        }
+        for s in entry.to_sessions.drain(..) {
+            if ordered.len() >= cap {
+                break;
+            }
+            if &s == guest_session && ordered.first() == Some(guest_session) {
+                continue;
+            }
+            ordered.push(s);
+        }
+        entry.to_sessions = ordered;
+    }
+}
+
 impl Engine {
     /// Atomically appends one delivered room post or reply AND its per-member fan-out
     /// `EnvelopeId`s to the host room's bounded encrypted ring buffer under one lock and one
@@ -378,7 +462,15 @@ impl Engine {
             usize::from(limit).min(max_entries)
         };
 
-        let (member_session, mut entries, mut truncated, latest_seq, room_epoch) = {
+        let (
+            member_participant,
+            member_session,
+            has_large_cap,
+            mut entries,
+            mut truncated,
+            latest_seq,
+            room_epoch,
+        ) = {
             let st = self.state();
             let hr = st
                 .host_rooms
@@ -403,15 +495,15 @@ impl Engine {
                     "room_history_request sender identity or capability mismatch".to_string(),
                 ));
             }
-            let has_history_cap = st
-                .peer_grant_caps
-                .get(grant)
-                .is_some_and(|caps| caps.contains(CAP_ROOM_HISTORY_V1));
+            let grant_caps = st.peer_grant_caps.get(grant);
+            let has_history_cap = grant_caps.is_some_and(|caps| caps.contains(CAP_ROOM_HISTORY_V1));
             if !has_history_cap {
                 return Err(EngineError::Forbidden(
                     "room_history_request peer did not advertise room_history_v1".to_string(),
                 ));
             }
+            let has_large_cap = grant_caps
+                .is_some_and(|caps| caps.contains(agentchat_ipc_contract::CAP_ROOM_LARGE_V1));
             let member_envs = st
                 .room_history_member_envelopes
                 .get(session)
@@ -438,13 +530,21 @@ impl Engine {
                 trunc = true;
             }
             (
+                member.participant.clone(),
                 member.session.clone(),
+                has_large_cap,
                 matched,
                 trunc,
                 hr.latest_history_seq,
                 hr.epoch,
             )
         };
+
+        if !has_large_cap {
+            for entry in &mut entries {
+                cap_history_entry_for_legacy_guest(entry, &member_participant, &member_session);
+            }
+        }
 
         // Defense-in-depth DLP pre-scan BEFORE `max_body_bytes` sizing (`F-09` / `CARBON-06`):
         // ensures entries newly matching `local_secrets` after recording are withheld/redacted

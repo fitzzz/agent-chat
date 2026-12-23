@@ -302,6 +302,11 @@ impl Engine {
                         .flatten();
                     let (preamble_own, preamble_peer) =
                         preambles_for_reply(caller, reply_text.is_some(), reply_source, private);
+                    self.arm_peer_widening_fence_for_reply(
+                        caller,
+                        reply_text.is_some(),
+                        reply_source,
+                    );
                     let status = TicketStatusResult {
                         ticket: t.task,
                         thread: t.thread,
@@ -421,6 +426,7 @@ impl Engine {
                     .map(|n| gate_wake_notice(n, caller))
                     .collect();
                 let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+                self.arm_peer_widening_fence_for_items(caller, &items);
                 crate::room::gate_inbox_items_for_caller(caller, &mut items);
                 return Ok((
                     WaitResult::Ready {
@@ -494,6 +500,7 @@ impl Engine {
                             .map(|n| gate_wake_notice(n, caller))
                             .collect();
                         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+                        self.arm_peer_widening_fence_for_items(caller, &items);
                         crate::room::gate_inbox_items_for_caller(caller, &mut items);
                         return Ok((
                             WaitResult::Ready {

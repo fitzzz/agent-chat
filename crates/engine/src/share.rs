@@ -56,7 +56,15 @@ pub const DEFAULT_SHARE_TTL_S: u32 = 7 * 86_400;
 pub const UNTARGETED_MAX_REDEMPTIONS: u32 = 100;
 
 const SHARE_INDEX_KEY: &str = "agentchat/share-index";
+/// Legacy v0.121..v0.144 pending-redeem index: MUST remain strictly `Vec<ShareId>` forever so
+/// rolling back to v0.144 never breaks `connect` (`FIX-C2`).
 const PENDING_REDEEM_INDEX_KEY: &str = "agentchat/pending-redeem-index";
+/// Additive v2 pending-redeem index keyed by `GrantId` (`Vec<GrantId>`) for shared-device
+/// multi-session/bot group connects (`FIX-C2`).
+const PENDING_REDEEM_INDEX_V2_KEY: &str = "agentchat/pending-redeem-index-v2";
+const PENDING_REDEEM_INDEX_V2_AAD: &[u8] = b"agentchat/v1/pending-redeem-index-v2";
+const PENDING_REDEEM_V2_PREFIX: &str = "agentchat/pending-redeem-v2/";
+const PENDING_REDEEM_V2_AAD: &[u8] = b"agentchat/v1/pending-redeem-v2";
 const SESSION_GRANTS_FALLBACK_KEY: &str = "agentchat/session-grants";
 const REVOKED_RECEIVED_KEY: &str = "agentchat/revoked-received";
 
@@ -106,6 +114,8 @@ struct StoredPendingRedeem {
     local_endpoint: Option<EndpointId>,
     #[serde(default)]
     group: bool,
+    #[serde(default)]
+    pair_on_accept: bool,
 }
 
 fn normalize_shared_root(raw: &str) -> Option<String> {
@@ -214,11 +224,13 @@ impl Engine {
             }
             self.refuse_widening_during_delegated_turn()?;
         } else if prev_mode.is_some_and(|cur| requested > cur) {
-            // Clean local human turns (never peer/confined/tainted turns, checked above, and never
-            // managed bot endpoints) may change this session's mode when the user explicitly asks
-            // (for example switching `AskMeFirst` back to `LiveReadOnly` / Auto-reply).
+            // Clean local human turns (never peer/confined/tainted turns, never post-peer turns
+            // before a turn boundary, and never managed bot endpoints) may change this session's
+            // mode when the user explicitly asks (for example switching `AskMeFirst` back to
+            // `LiveReadOnly` / Auto-reply).
             let clean_human_mcp_turn = caller.kind == ClientKind::McpShim
-                && !crate::live::is_managed_bot_endpoint(&endpoint_id);
+                && !crate::live::is_managed_bot_endpoint(&endpoint_id)
+                && !self.has_peer_widening_fence(&endpoint_id, now);
             if !caller.is_local_human() && !clean_human_mcp_turn {
                 return Err(EngineError::Forbidden(
                     "agents cannot widen the answering mode; widen from the tray or a local prompt"
@@ -394,6 +406,8 @@ impl Engine {
             if narrowed {
                 self.cancel_jobs(&session.id, Some(mode));
             }
+            self.sync_owner_shares_and_settings_for_mode(&session.id, mode)
+                .await;
         } else if paths_changed {
             // Cancel in-flight jobs that may have used a wider folder set.
             self.cancel_jobs(&session.id, None);
@@ -453,7 +467,7 @@ impl Engine {
         })
     }
 
-    async fn persist_owner_share(&self, share: &OwnerShare) -> Result<(), EngineError> {
+    pub(crate) async fn persist_owner_share(&self, share: &OwnerShare) -> Result<(), EngineError> {
         let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
         let stored = StoredOwnerShare {
@@ -596,171 +610,310 @@ impl Engine {
             expires_at: pending.expires_at,
             local_endpoint: pending.local_endpoint.clone(),
             group: pending.group,
+            pair_on_accept: pending.pair_on_accept,
         };
-        let entry_id = pending.grant.as_str().to_string();
-        let key = format!("agentchat/pending-redeem/{entry_id}");
-        self.put_encrypted_secret(&key, b"agentchat/v1/pending-redeem", &stored)
+        // Write exclusively to the additive v2 GrantId-keyed index, leaving legacy
+        // `PENDING_REDEEM_INDEX_KEY` strictly `Vec<ShareId>` for N-1 v0.144 rollback (`FIX-C2`).
+        let key = format!("{PENDING_REDEEM_V2_PREFIX}{}", pending.grant);
+        self.put_encrypted_secret(&key, PENDING_REDEEM_V2_AAD, &stored)
             .await?;
-        let mut index: Vec<String> = self
-            .try_get_encrypted_secret(
-                PENDING_REDEEM_INDEX_KEY,
-                b"agentchat/v1/pending-redeem-index",
-            )
+        let mut index: Vec<GrantId> = self
+            .try_get_encrypted_secret(PENDING_REDEEM_INDEX_V2_KEY, PENDING_REDEEM_INDEX_V2_AAD)
             .await?
             .unwrap_or_default();
-        if !index.contains(&entry_id) {
-            index.push(entry_id);
+        if !index.contains(&pending.grant) {
+            index.push(pending.grant.clone());
         }
         self.put_encrypted_secret(
-            PENDING_REDEEM_INDEX_KEY,
-            b"agentchat/v1/pending-redeem-index",
+            PENDING_REDEEM_INDEX_V2_KEY,
+            PENDING_REDEEM_INDEX_V2_AAD,
             &index,
         )
         .await
     }
 
     pub(crate) async fn forget_pending_redeem(&self, grant: &GrantId) {
-        let removed_share = self.state().redeems.remove(grant).map(|p| p.share);
-        let _guard = self.inner.secrets_lock.lock().await;
-        let grant_id = grant.as_str().to_string();
-        let _ = self
-            .inner
-            .platform
-            .secrets
-            .delete(&format!("agentchat/pending-redeem/{grant_id}"))
-            .await;
-        if let Some(ref sh) = removed_share {
+        let removed = self.state().redeems.remove(grant);
+        let removed_share = removed.as_ref().map(|p| p.share.clone());
+        let removed_ep = removed.and_then(|p| p.local_endpoint);
+        {
+            let _guard = self.inner.secrets_lock.lock().await;
+            // 1. Remove from additive v2 GrantId-keyed store.
             let _ = self
                 .inner
                 .platform
                 .secrets
-                .delete(&format!("agentchat/pending-redeem/{sh}"))
+                .delete(&format!("{PENDING_REDEEM_V2_PREFIX}{grant}"))
                 .await;
-        }
-        let Ok(Some(mut index)) = self
-            .try_get_encrypted_secret::<Vec<String>>(
-                PENDING_REDEEM_INDEX_KEY,
-                b"agentchat/v1/pending-redeem-index",
-            )
-            .await
-        else {
-            return;
-        };
-        let before = index.len();
-        index.retain(|entry| {
-            entry != &grant_id && removed_share.as_ref().is_none_or(|sh| entry != sh.as_str())
-        });
-        if index.len() != before {
-            let _ = self
-                .put_encrypted_secret(
+            if let Ok(Some(mut v2_index)) = self
+                .try_get_encrypted_secret::<Vec<GrantId>>(
+                    PENDING_REDEEM_INDEX_V2_KEY,
+                    PENDING_REDEEM_INDEX_V2_AAD,
+                )
+                .await
+            {
+                let before = v2_index.len();
+                v2_index.retain(|g| g != grant);
+                if v2_index.len() != before {
+                    let _ = self
+                        .put_encrypted_secret(
+                            PENDING_REDEEM_INDEX_V2_KEY,
+                            PENDING_REDEEM_INDEX_V2_AAD,
+                            &v2_index,
+                        )
+                        .await;
+                }
+            }
+
+            // 2. Grant-verified cleanup of legacy `ShareId`-keyed store (`ASTRA-11`): ONLY remove
+            //    a legacy `sh_` entry after confirming its stored `.grant == *grant`, so forgetting
+            //    Bot B can never delete Bot A's coexisting legacy entry for the same `ShareId`!
+            if let Ok(Some(mut legacy_index)) = self
+                .try_get_encrypted_secret::<Vec<ShareId>>(
                     PENDING_REDEEM_INDEX_KEY,
                     b"agentchat/v1/pending-redeem-index",
-                    &index,
                 )
-                .await;
+                .await
+            {
+                let candidates: Vec<ShareId> = match &removed_share {
+                    Some(sh) if legacy_index.contains(sh) => vec![sh.clone()],
+                    Some(_) => Vec::new(),
+                    None => legacy_index.clone(),
+                };
+                let mut to_remove: Vec<ShareId> = Vec::new();
+                for sh in candidates {
+                    let legacy_key = format!("agentchat/pending-redeem/{sh}");
+                    if let Ok(Some(stored)) = self
+                        .try_get_encrypted_secret::<StoredPendingRedeem>(
+                            &legacy_key,
+                            b"agentchat/v1/pending-redeem",
+                        )
+                        .await
+                        && &stored.grant == grant
+                    {
+                        let _ = self.inner.platform.secrets.delete(&legacy_key).await;
+                        to_remove.push(sh);
+                    }
+                }
+                if !to_remove.is_empty() {
+                    legacy_index.retain(|sh| !to_remove.contains(sh));
+                    let _ = self
+                        .put_encrypted_secret(
+                            PENDING_REDEEM_INDEX_KEY,
+                            b"agentchat/v1/pending-redeem-index",
+                            &legacy_index,
+                        )
+                        .await;
+                }
+            }
+        }
+        if let Some(ep) = removed_ep {
+            self.stop_orphaned_grantee_session_for_endpoint(&ep).await;
         }
     }
 
     /// Reloads unexpired grantee-side pending redemptions from `SecretStore` after a restart,
-    /// pruning expired or missing entries from both `SecretStore` and `PENDING_REDEEM_INDEX_KEY`
-    /// (`T-36` / `CARBON-10`). Accepts both new `GrantId`-keyed and legacy `ShareId`-keyed entries.
+    /// merging both the legacy `ShareId`-keyed index (`PENDING_REDEEM_INDEX_KEY`, kept strictly
+    /// `Vec<ShareId>` for N-1 v0.144 rollback) and the additive v2 `GrantId`-keyed index
+    /// (`PENDING_REDEEM_INDEX_V2_KEY`, winning on duplicate `GrantId`), restoring persisted
+    /// `pair_on_accept` into `st.pending_pairs`, and pruning expired/corrupt entries (`FIX-C2`,
+    /// `FIX-C4`, `FIX-C5`).
     pub(crate) async fn load_pending_redeems(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let Ok(Some(index)) = self
-            .try_get_encrypted_secret::<Vec<String>>(
-                PENDING_REDEEM_INDEX_KEY,
-                b"agentchat/v1/pending-redeem-index",
-            )
-            .await
-        else {
-            return;
-        };
         let now = self.now();
-        let mut kept_index: Vec<String> = Vec::with_capacity(index.len());
-        let mut dirty_index = false;
-        for entry_id in index {
-            let key = format!("agentchat/pending-redeem/{entry_id}");
-            let stored = match self
-                .try_get_encrypted_secret::<StoredPendingRedeem>(
-                    &key,
-                    b"agentchat/v1/pending-redeem",
+        let mut expired_endpoints: BTreeSet<EndpointId> = BTreeSet::new();
+        {
+            let _guard = self.inner.secrets_lock.lock().await;
+
+            // 1. Load legacy `Vec<ShareId>` index first so v2 entries overwrite duplicates.
+            if let Ok(Some(legacy_index)) = self
+                .try_get_encrypted_secret::<Vec<ShareId>>(
+                    PENDING_REDEEM_INDEX_KEY,
+                    b"agentchat/v1/pending-redeem-index",
                 )
                 .await
             {
-                Ok(Some(s)) => s,
-                Ok(None) => {
-                    dirty_index = true;
-                    continue;
+                let mut kept_legacy: Vec<ShareId> = Vec::with_capacity(legacy_index.len());
+                let mut dirty_legacy = false;
+                for share_id in legacy_index {
+                    let key = format!("agentchat/pending-redeem/{share_id}");
+                    let stored = match self
+                        .try_get_encrypted_secret::<StoredPendingRedeem>(
+                            &key,
+                            b"agentchat/v1/pending-redeem",
+                        )
+                        .await
+                    {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            dirty_legacy = true;
+                            continue;
+                        }
+                        Err(EngineError::Internal(_)) => {
+                            let _ = self.inner.platform.secrets.delete(&key).await;
+                            dirty_legacy = true;
+                            continue;
+                        }
+                        Err(_) => {
+                            kept_legacy.push(share_id);
+                            continue;
+                        }
+                    };
+                    if stored.expires_at <= now {
+                        if let Some(ep) = stored.local_endpoint {
+                            expired_endpoints.insert(ep);
+                        }
+                        let _ = self.inner.platform.secrets.delete(&key).await;
+                        dirty_legacy = true;
+                        continue;
+                    }
+                    let Some(key_auth) = from_hex(&stored.key_auth_hex)
+                        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                    else {
+                        let _ = self.inner.platform.secrets.delete(&key).await;
+                        dirty_legacy = true;
+                        continue;
+                    };
+                    kept_legacy.push(share_id);
+                    let mut st = self.state();
+                    if stored.pair_on_accept
+                        && let Some(ref ep) = stored.local_endpoint
+                    {
+                        st.pending_pairs.insert(stored.grant.clone(), ep.clone());
+                    }
+                    st.redeems.insert(
+                        stored.grant.clone(),
+                        PendingRedeem {
+                            share: stored.share,
+                            key_auth: Zeroizing::new(key_auth),
+                            grant: stored.grant,
+                            session: stored.session,
+                            owner: stored.owner,
+                            owner_keys: stored.owner_keys,
+                            grantee_keys: stored.grantee_keys,
+                            owner_display: stored.owner_display,
+                            title: stored.title,
+                            expires_at: stored.expires_at,
+                            local_endpoint: stored.local_endpoint,
+                            group: stored.group,
+                            pair_on_accept: stored.pair_on_accept,
+                        },
+                    );
                 }
-                Err(EngineError::Internal(_)) => {
-                    let _ = self.inner.platform.secrets.delete(&key).await;
-                    dirty_index = true;
-                    continue;
+                if dirty_legacy {
+                    let _ = self
+                        .put_encrypted_secret(
+                            PENDING_REDEEM_INDEX_KEY,
+                            b"agentchat/v1/pending-redeem-index",
+                            &kept_legacy,
+                        )
+                        .await;
                 }
-                Err(_) => {
-                    // Transient SecretStore error: keep index entry for retry.
-                    kept_index.push(entry_id);
-                    continue;
-                }
-            };
-            if stored.expires_at <= now {
-                let _ = self.inner.platform.secrets.delete(&key).await;
-                dirty_index = true;
-                continue;
             }
-            let Some(key_auth) = from_hex(&stored.key_auth_hex)
-                .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-            else {
-                let _ = self.inner.platform.secrets.delete(&key).await;
-                dirty_index = true;
-                continue;
-            };
-            kept_index.push(entry_id);
-            self.state().redeems.insert(
-                stored.grant.clone(),
-                PendingRedeem {
-                    share: stored.share,
-                    key_auth: Zeroizing::new(key_auth),
-                    grant: stored.grant,
-                    session: stored.session,
-                    owner: stored.owner,
-                    owner_keys: stored.owner_keys,
-                    grantee_keys: stored.grantee_keys,
-                    owner_display: stored.owner_display,
-                    title: stored.title,
-                    expires_at: stored.expires_at,
-                    local_endpoint: stored.local_endpoint,
-                    group: stored.group,
-                },
-            );
-        }
-        if dirty_index {
-            let _ = self
-                .put_encrypted_secret(
-                    PENDING_REDEEM_INDEX_KEY,
-                    b"agentchat/v1/pending-redeem-index",
-                    &kept_index,
+
+            // 2. Load additive v2 `Vec<GrantId>` index (preferring v2 if duplicated).
+            if let Ok(Some(v2_index)) = self
+                .try_get_encrypted_secret::<Vec<GrantId>>(
+                    PENDING_REDEEM_INDEX_V2_KEY,
+                    PENDING_REDEEM_INDEX_V2_AAD,
                 )
-                .await;
+                .await
+            {
+                let mut kept_v2: Vec<GrantId> = Vec::with_capacity(v2_index.len());
+                let mut dirty_v2 = false;
+                for grant_id in v2_index {
+                    let key = format!("{PENDING_REDEEM_V2_PREFIX}{grant_id}");
+                    let stored = match self
+                        .try_get_encrypted_secret::<StoredPendingRedeem>(
+                            &key,
+                            PENDING_REDEEM_V2_AAD,
+                        )
+                        .await
+                    {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            dirty_v2 = true;
+                            continue;
+                        }
+                        Err(EngineError::Internal(_)) => {
+                            let _ = self.inner.platform.secrets.delete(&key).await;
+                            dirty_v2 = true;
+                            continue;
+                        }
+                        Err(_) => {
+                            kept_v2.push(grant_id);
+                            continue;
+                        }
+                    };
+                    if stored.expires_at <= now {
+                        if let Some(ep) = stored.local_endpoint {
+                            expired_endpoints.insert(ep);
+                        }
+                        let _ = self.inner.platform.secrets.delete(&key).await;
+                        dirty_v2 = true;
+                        continue;
+                    }
+                    let Some(key_auth) = from_hex(&stored.key_auth_hex)
+                        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                    else {
+                        let _ = self.inner.platform.secrets.delete(&key).await;
+                        dirty_v2 = true;
+                        continue;
+                    };
+                    kept_v2.push(grant_id);
+                    let mut st = self.state();
+                    if stored.pair_on_accept
+                        && let Some(ref ep) = stored.local_endpoint
+                    {
+                        st.pending_pairs.insert(stored.grant.clone(), ep.clone());
+                    }
+                    st.redeems.insert(
+                        stored.grant.clone(),
+                        PendingRedeem {
+                            share: stored.share,
+                            key_auth: Zeroizing::new(key_auth),
+                            grant: stored.grant,
+                            session: stored.session,
+                            owner: stored.owner,
+                            owner_keys: stored.owner_keys,
+                            grantee_keys: stored.grantee_keys,
+                            owner_display: stored.owner_display,
+                            title: stored.title,
+                            expires_at: stored.expires_at,
+                            local_endpoint: stored.local_endpoint,
+                            group: stored.group,
+                            pair_on_accept: stored.pair_on_accept,
+                        },
+                    );
+                }
+                if dirty_v2 {
+                    let _ = self
+                        .put_encrypted_secret(
+                            PENDING_REDEEM_INDEX_V2_KEY,
+                            PENDING_REDEEM_INDEX_V2_AAD,
+                            &kept_v2,
+                        )
+                        .await;
+                }
+            }
+        }
+        for ep in expired_endpoints {
+            self.stop_orphaned_grantee_session_for_endpoint(&ep).await;
         }
     }
 
-    /// Clears all owner shares, pending redeems, and pending pairs in memory and `SecretStore`
-    /// during `sign_out` / `set_server` origin change (`T-22` / `CARBON-03`).
+    /// Clears all owner shares, pending redeems (both v2 and legacy), and pending pairs in memory
+    /// and `SecretStore` during `sign_out` / `set_server` origin change (`T-22` / `CARBON-03`).
     pub(crate) async fn clear_shares_and_redeems_on_teardown(&self) {
-        let (share_ids, redeem_ids) = {
+        let (share_ids, redeem_grants, redeem_shares) = {
             let mut st = self.state();
             let sids: Vec<ShareId> = st.owner_shares.keys().cloned().collect();
-            let rids: Vec<String> = st
-                .redeems
-                .iter()
-                .flat_map(|(g, p)| [g.as_str().to_string(), p.share.as_str().to_string()])
-                .collect();
+            let rgrants: Vec<GrantId> = st.redeems.keys().cloned().collect();
+            let rshares: Vec<ShareId> = st.redeems.values().map(|p| p.share.clone()).collect();
             st.owner_shares.clear();
             st.session_shares.clear();
             st.redeems.clear();
             st.pending_pairs.clear();
-            (sids, rids)
+            (sids, rgrants, rshares)
         };
         let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
@@ -779,23 +932,46 @@ impl Engine {
         }
         let _ = secrets.delete(SHARE_INDEX_KEY).await;
 
-        let mut all_redeems = redeem_ids;
+        // Clear v2 GrantId-keyed pending redeems.
+        let mut all_v2_grants = redeem_grants;
         if let Ok(Some(persisted)) = self
-            .try_get_encrypted_secret::<Vec<String>>(
+            .try_get_encrypted_secret::<Vec<GrantId>>(
+                PENDING_REDEEM_INDEX_V2_KEY,
+                PENDING_REDEEM_INDEX_V2_AAD,
+            )
+            .await
+        {
+            for g in persisted {
+                if !all_v2_grants.contains(&g) {
+                    all_v2_grants.push(g);
+                }
+            }
+        }
+        for g in all_v2_grants {
+            let _ = secrets
+                .delete(&format!("{PENDING_REDEEM_V2_PREFIX}{g}"))
+                .await;
+        }
+        let _ = secrets.delete(PENDING_REDEEM_INDEX_V2_KEY).await;
+
+        // Clear legacy ShareId-keyed pending redeems.
+        let mut all_legacy_shares = redeem_shares;
+        if let Ok(Some(persisted)) = self
+            .try_get_encrypted_secret::<Vec<ShareId>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
             .await
         {
-            for id in persisted {
-                if !all_redeems.contains(&id) {
-                    all_redeems.push(id);
+            for sh in persisted {
+                if !all_legacy_shares.contains(&sh) {
+                    all_legacy_shares.push(sh);
                 }
             }
         }
-        for id in all_redeems {
+        for sh in all_legacy_shares {
             let _ = secrets
-                .delete(&format!("agentchat/pending-redeem/{id}"))
+                .delete(&format!("agentchat/pending-redeem/{sh}"))
                 .await;
         }
         let _ = secrets.delete(PENDING_REDEEM_INDEX_KEY).await;
@@ -1101,6 +1277,16 @@ impl Engine {
         url: &str,
         local_endpoint: Option<&EndpointId>,
     ) -> Result<(OpenShareResult, GrantId), EngineError> {
+        self.open_share_for_endpoint_with_grant_opts(url, local_endpoint, false)
+            .await
+    }
+
+    pub(crate) async fn open_share_for_endpoint_with_grant_opts(
+        &self,
+        url: &str,
+        local_endpoint: Option<&EndpointId>,
+        pair_on_accept: bool,
+    ) -> Result<(OpenShareResult, GrantId), EngineError> {
         let link = ShareLink::parse_url(url).map_err(|e| EngineError::Invalid(e.to_string()))?;
         let configured_server = self.state().server_url.clone().ok_or_else(|| {
             EngineError::Unavailable("no team server is configured on this device".to_string())
@@ -1141,12 +1327,51 @@ impl Engine {
 
         // For group shares redeemed by a specific local session, allocate/reuse its local
         // `SharedSessionId` ahead of redemption so the server can issue one distinct grant per
-        // session on a shared machine (while staying idempotent for the same session).
-        let grantee_shared_session = match (descriptor.group, local_endpoint) {
-            (true, Some(ep)) => Some(self.ensure_local_session(ep).await?.id),
-            _ => None,
+        // session on a shared machine (while staying idempotent for the same session). Track
+        // `created_session` so any failure cleans up the orphaned grantee session (`FIX-C4`).
+        let (grantee_shared_session, created_session) = match (descriptor.group, local_endpoint) {
+            (true, Some(ep)) => {
+                let (rec, created) = self.ensure_local_session_ex(ep).await?;
+                (Some(rec.id.clone()), created.then_some(rec.id))
+            }
+            _ => (None, None),
         };
 
+        let result = self
+            .complete_open_share_redeem(
+                &link,
+                &desc_resp,
+                &derived,
+                descriptor,
+                local_endpoint,
+                pair_on_accept,
+                grantee_shared_session,
+                now,
+            )
+            .await;
+        if result.is_err()
+            && let Some(sid) = created_session
+        {
+            self.stop_orphaned_grantee_session(&sid).await;
+        }
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper wrapping redeem cleanup for newly-created grantee sessions"
+    )]
+    async fn complete_open_share_redeem(
+        &self,
+        link: &ShareLink,
+        desc_resp: &agentchat_server_contract::ShareDescriptorResponse,
+        derived: &agentchat_crypto::ShareLinkDerived,
+        descriptor: ShareDescriptor,
+        local_endpoint: Option<&EndpointId>,
+        pair_on_accept: bool,
+        grantee_shared_session: Option<SharedSessionId>,
+        now: Timestamp,
+    ) -> Result<(OpenShareResult, GrantId), EngineError> {
         let redeemed = self
             .inner
             .directory
@@ -1171,6 +1396,49 @@ impl Engine {
                 "server returned a different descriptor on redemption".to_string(),
             ));
         }
+
+        // Atomic grant-ownership check BEFORE mutating `st.redeems`, `st.pending_pairs`, or
+        // sending `Control::ShareRedeem` (`FIX-C3` / `ASTRA-03` / `NEON-09`): protects an already
+        // connecting or connected session on this device when a legacy pre-v0.145 server ignores
+        // `grantee_shared_session` and returns the same `GrantId`.
+        if let Some(ep) = local_endpoint {
+            let grant_owned_by_other = {
+                let st = self.state();
+                st.redeems
+                    .get(&redeemed.grant_id)
+                    .is_some_and(|p| p.local_endpoint.as_ref().is_some_and(|other| other != ep))
+                    || st
+                        .pending_pairs
+                        .get(&redeemed.grant_id)
+                        .is_some_and(|other| other != ep)
+            } || self
+                .inner
+                .store
+                .list_received_shares()
+                .await?
+                .into_iter()
+                .any(|r| {
+                    r.grant == redeemed.grant_id
+                        && r.local_endpoint.as_ref().is_some_and(|other| other != ep)
+                })
+                || match self.inner.store.grant(&redeemed.grant_id).await? {
+                    Some(g) if !g.revoked => self
+                        .session_record(&g.session)
+                        .await
+                        .ok()
+                        .is_some_and(|s| !s.stopped && s.endpoint != *ep),
+                    _ => false,
+                };
+            if grant_owned_by_other {
+                let msg = if descriptor.group {
+                    "this share link is already connected to another session on this computer; upgrade the team server to connect multiple sessions on one device to the same group chat"
+                } else {
+                    "this share link is already connected to another session on this computer"
+                };
+                return Err(EngineError::Forbidden(msg.to_string()));
+            }
+        }
+
         let owner = DeviceAddr {
             participant: redeemed.share.owner.clone(),
             device: redeemed.share.owner_device.clone(),
@@ -1228,6 +1496,7 @@ impl Engine {
             expires_at: redeemed.share.expires_at,
             local_endpoint: local_endpoint.cloned(),
             group: descriptor.group,
+            pair_on_accept,
         };
         let grant_id = redeemed.grant_id.clone();
         self.persist_pending_redeem(&pending).await?;

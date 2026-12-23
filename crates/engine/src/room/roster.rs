@@ -259,7 +259,6 @@ impl Engine {
         online_map: Option<&BTreeMap<(ParticipantId, DeviceId), bool>>,
     ) -> Vec<GroupMemberSummary> {
         let me = self.me();
-        let is_local_guest = room.host == me;
         room.members
             .iter()
             .map(|m| {
@@ -267,11 +266,7 @@ impl Engine {
                     m,
                     &me,
                     room.self_session.as_ref(),
-                    if is_local_guest {
-                        room.self_session_title.as_deref()
-                    } else {
-                        None
-                    },
+                    room.self_session_title.as_deref(),
                 );
                 let is_local = m.participant == me.participant && m.device == me.device;
                 let disconnected = m.disconnected && !is_self;
@@ -690,6 +685,7 @@ impl Engine {
         let safe_dev = sanitize_label(reg.device_name, MAX_LABEL_CHARS, "");
         let safe_title = SafeLabel::new(reg.session_title).as_str().to_string();
         let epoch = self.next_room_epoch();
+        let me = self.me();
 
         let (
             became_active,
@@ -698,8 +694,50 @@ impl Engine {
             should_unicast_resync,
             room_snapshot,
             newcomer_label,
+            history_env_changed,
         ) = {
             let mut st = self.state();
+            // `FIX-C6` (`ASTRA-04`): If this exact `(participant, device, session)` is already a
+            // member under an older grant (e.g., guest reconnected via a second invite link),
+            // cleanly rebind that existing member entry onto `reg.grant` instead of inserting a
+            // duplicate member that would violate `handle_room_state`'s unique-member invariant.
+            let rebound_old_grant = st.host_rooms.get(&reg.owner_session.id).and_then(|room| {
+                (!room.members.contains_key(reg.grant))
+                    .then(|| {
+                        room.members
+                            .iter()
+                            .find(|(_, m)| {
+                                m.participant == reg.peer.participant
+                                    && m.device == reg.peer.device
+                                    && m.session == *reg.member_session
+                            })
+                            .map(|(g, _)| g.clone())
+                    })
+                    .flatten()
+            });
+            let mut history_env_changed = false;
+            let mut prev_rebound = None;
+            if let Some(ref old_grant) = rebound_old_grant {
+                st.host_announced_wire_caps.remove(old_grant);
+                if let Some(by_member) = st
+                    .room_history_member_envelopes
+                    .get_mut(&reg.owner_session.id)
+                    && let Some(old_envs) = by_member.remove(old_grant)
+                {
+                    by_member.insert(reg.grant.clone(), old_envs);
+                    history_env_changed = true;
+                }
+                if let Some(room) = st.host_rooms.get_mut(&reg.owner_session.id) {
+                    prev_rebound = room.members.remove(old_grant);
+                    if let Some(seq) = room.next_seq_by_member.remove(old_grant) {
+                        room.next_seq_by_member.insert(reg.grant.clone(), seq);
+                    }
+                    if let Some(tasks) = room.recent_optional_tasks.remove(old_grant) {
+                        room.recent_optional_tasks.insert(reg.grant.clone(), tasks);
+                    }
+                }
+            }
+
             let room = st
                 .host_rooms
                 .entry(reg.owner_session.id.clone())
@@ -708,7 +746,7 @@ impl Engine {
                 .as_str()
                 .to_string();
             let was_active = room.active;
-            let prev_member = room.members.get(reg.grant).cloned();
+            let prev_member = room.members.get(reg.grant).cloned().or(prev_rebound);
             let existed = prev_member.is_some();
             let join_order = prev_member.as_ref().map_or_else(
                 || {
@@ -718,6 +756,34 @@ impl Engine {
                 },
                 |m| m.join_order,
             );
+            // `FIX-C9` (`FABLE-08`): Deterministically disambiguate colliding non-empty
+            // `(participant, device, session_title)` across distinct sessions on the same device
+            // (`" #2"`, `" #3"`, ...) so every member has a unique label and `RoomAuthor`.
+            let mut resolved_title = safe_title.clone();
+            if !resolved_title.is_empty() {
+                let title_collides = |cand: &str, room: &HostRoom| {
+                    let host_collides = reg.peer == &me
+                        && room.session != *reg.member_session
+                        && room.title.eq_ignore_ascii_case(cand);
+                    host_collides
+                        || room.members.values().any(|m| {
+                            m.grant != *reg.grant
+                                && m.session != *reg.member_session
+                                && m.participant == reg.peer.participant
+                                && m.device == reg.peer.device
+                                && m.session_title.eq_ignore_ascii_case(cand)
+                        })
+                };
+                if title_collides(&resolved_title, room) {
+                    for n in 2u32..=64 {
+                        let candidate = format!("{safe_title} #{n}");
+                        if !title_collides(&candidate, room) {
+                            resolved_title = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
             let member = HostRoomMember {
                 grant: reg.grant.clone(),
                 participant: reg.peer.participant.clone(),
@@ -726,7 +792,7 @@ impl Engine {
                 display_name,
                 device_name: safe_dev,
                 session: reg.member_session.clone(),
-                session_title: safe_title,
+                session_title: resolved_title,
                 legacy: reg.legacy,
                 local_pair: reg.local_pair,
                 outbound_grant: reg.outbound_grant,
@@ -767,6 +833,16 @@ impl Engine {
             let became_active = !was_active && room.active;
             let is_new = !existed;
             let should_broadcast = room.active && (became_active || is_new || metadata_changed);
+            let large_upgrade_resync = reg.large_caps_changed
+                && room.members.len() + 1 > agentchat_policy::LEGACY_ROOM_MAX_MEMBERS;
+            if large_upgrade_resync {
+                tracing::debug!(
+                    target: "agentchat::room",
+                    grant = %reg.grant,
+                    members = room.members.len() + 1,
+                    "member room_large_v1 capability changed in large room; resyncing roster"
+                );
+            }
             let should_unicast_resync =
                 room.active && !should_broadcast && !reg.legacy && !reg.local_pair;
             if should_broadcast {
@@ -779,10 +855,14 @@ impl Engine {
                 should_unicast_resync,
                 room.clone(),
                 newcomer_label,
+                history_env_changed,
             )
         };
 
         self.persist_rooms().await;
+        if history_env_changed {
+            self.persist_room_history().await;
+        }
 
         if should_unicast_resync {
             // Unicast current `RoomState` on every `SessionConnect` from a `room_v1` member (`T-19`).
@@ -826,6 +906,12 @@ impl Engine {
     /// Caps a `Control::RoomState` roster to `LEGACY_ROOM_MAX_MEMBERS` (8) for older
     /// (`v0.128..v0.144`) guests lacking `CAP_ROOM_LARGE_V1` so their G4 validator never rejects
     /// rosters from larger rooms, while always preserving the host and the recipient itself.
+    ///
+    /// Avoids splitting a multi-sibling `(participant, device)` group across the 8-member
+    /// boundary (`FIX-C9` / `ASTRA-09`): if a device has multiple non-host, non-recipient
+    /// siblings that do not all fit in the remaining slots, that device's siblings are skipped so
+    /// older guests fall back cleanly to `RoomAuthor` instead of misattributing omitted siblings
+    /// to an included sibling on the same device.
     fn cap_roster_for_legacy_member(
         roster: &[RoomMember],
         recipient_session: &SharedSessionId,
@@ -845,14 +931,33 @@ impl Engine {
         {
             out.push(recipient.clone());
         }
+        // Group remaining non-host, non-recipient members by `(participant, device)` preserving
+        // first-seen order so multi-sibling devices are included all-or-nothing.
+        let mut group_order: Vec<(ParticipantId, DeviceId)> = Vec::new();
+        let mut groups: BTreeMap<(ParticipantId, DeviceId), Vec<&RoomMember>> = BTreeMap::new();
         for m in roster {
-            if out.len() >= cap {
-                break;
-            }
             if m.host || m.session.as_ref() == Some(recipient_session) {
                 continue;
             }
-            out.push(m.clone());
+            let key = (m.participant.clone(), m.device.clone());
+            if !groups.contains_key(&key) {
+                group_order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(m);
+        }
+        for key in group_order {
+            if out.len() >= cap {
+                break;
+            }
+            let Some(members) = groups.get(&key) else {
+                continue;
+            };
+            if out.len() + members.len() <= cap {
+                for m in members {
+                    out.push((*m).clone());
+                }
+            }
+            // Otherwise skip this multi-sibling (or oversized) group rather than splitting it.
         }
         out
     }
@@ -1324,27 +1429,39 @@ impl Engine {
                     return Ok(());
                 }
                 if same_epoch && existing.rev == rev {
-                    // `F-04` / `F-05`: Unicast same-rev resync still refreshes host caps and
-                    // triggers catch-up if `latest_history_seq` advanced, without re-emitting notices.
+                    // `F-04` / `F-05` / `FIX-C7`: Unicast same-rev resync refreshes host caps,
+                    // updates `private_capable`, AND expands/replaces `room.members` when member
+                    // identity keys changed (e.g. a guest upgrading from an 8-member legacy cap to
+                    // the full 10+ member roster) without emitting false join notices!
                     let last_seen_history_seq = existing.last_seen_history_seq;
-                    // An upgraded host re-sends its roster at the same revision, so which members
-                    // are up to date is the one member field a resync may change.
-                    let mut private_capable_changed = false;
+                    let mut roster_changed = false;
                     if let Some(room) = st.guest_rooms.get_mut(grant) {
-                        for incoming in &clean_members {
-                            let key = member_identity_key(incoming);
-                            for stored in room.members.iter_mut().filter(|m| {
-                                m.private_capable != incoming.private_capable
-                                    && member_identity_key(m) == key
-                            }) {
-                                stored.private_capable = incoming.private_capable;
-                                private_capable_changed = true;
+                        let old_keys: BTreeSet<_> =
+                            room.members.iter().map(member_identity_key).collect();
+                        let new_keys: BTreeSet<_> =
+                            clean_members.iter().map(member_identity_key).collect();
+                        // Same-rev resync may EXPAND a previously capped roster (e.g. upgrading
+                        // from 8 legacy members to 10+ via `CAP_ROOM_LARGE_V1`) without emitting
+                        // false join notices, but must NEVER drop existing members at the same rev.
+                        if old_keys.is_subset(&new_keys) && new_keys.len() > old_keys.len() {
+                            room.members = clean_members.clone();
+                            roster_changed = true;
+                        } else {
+                            for incoming in &clean_members {
+                                let key = member_identity_key(incoming);
+                                for stored in room.members.iter_mut().filter(|m| {
+                                    m.private_capable != incoming.private_capable
+                                        && member_identity_key(m) == key
+                                }) {
+                                    stored.private_capable = incoming.private_capable;
+                                    roster_changed = true;
+                                }
                             }
                         }
                     }
                     RoomStateApply::SameRevResync {
                         last_seen_history_seq,
-                        private_capable_changed,
+                        private_capable_changed: roster_changed,
                     }
                 } else {
                     let prev = Some(existing.clone());
@@ -1372,7 +1489,9 @@ impl Engine {
                         &clean_members,
                         &me,
                         Some(&local_session.id),
-                        None,
+                        prev.as_ref()
+                            .and_then(|p| p.self_session_title.as_deref())
+                            .or(Some(local_session.title.as_str())),
                         late_arrival,
                     );
                     // `T-35` (`OPUS-05`): rate-limit alternating-epoch `RoomState` notices per grant.
@@ -1447,7 +1566,7 @@ impl Engine {
                     &clean_members,
                     &me,
                     Some(&local_session.id),
-                    None,
+                    Some(local_session.title.as_str()),
                     late_arrival,
                 );
                 st.guest_rooms.insert(
@@ -1950,6 +2069,69 @@ mod tests {
             st.private_auto_streak
                 .keys()
                 .eq([&(session(9), session(2), session(3))])
+        );
+    }
+
+    #[test]
+    fn cap_roster_for_legacy_member_never_splits_multi_sibling_device() {
+        let pid = |n: u8| ParticipantId::from_timestamp_and_random(1, [n; 10]);
+        let dev = |n: u8| DeviceId::from_timestamp_and_random(1, [n; 10]);
+        let sid = |n: u8| SharedSessionId::from_timestamp_and_random(1, [n; 10]);
+        let member = |p: u8, d: u8, s: u8, title: &str, host: bool| RoomMember {
+            participant: pid(p),
+            device: dev(d),
+            handle: format!("u{p}"),
+            display_name: format!("User {p}"),
+            device_name: format!("dev-{d}"),
+            session_title: title.to_string(),
+            host,
+            legacy: false,
+            session: Some(sid(s)),
+            disconnected: false,
+            private_capable: true,
+        };
+        // Host (1) + legacy recipient (2) + 8 bots on shared device (3) + 2 standalone guests (4, 5).
+        let mut roster = vec![
+            member(1, 1, 1, "host", true),
+            member(2, 2, 2, "oldie", false),
+        ];
+        for i in 1..=8u8 {
+            roster.push(member(3, 3, 10 + i, &format!("bot-{i}"), false));
+        }
+        roster.push(member(4, 4, 40, "alice", false));
+        roster.push(member(5, 5, 50, "bob", false));
+
+        let capped = Engine::cap_roster_for_legacy_member(&roster, &sid(2));
+        assert!(capped.len() <= agentchat_policy::LEGACY_ROOM_MAX_MEMBERS);
+        // Must include host, recipient, and both standalone guests — skipping all 8 bots on dev 3
+        // so dev 3 is never partially split across the 8-member boundary!
+        assert_eq!(capped.len(), 4);
+        assert!(capped.iter().any(|m| m.host && m.session == Some(sid(1))));
+        assert!(capped.iter().any(|m| m.session == Some(sid(2))));
+        assert!(capped.iter().any(|m| m.session == Some(sid(40))));
+        assert!(capped.iter().any(|m| m.session == Some(sid(50))));
+        assert!(capped.iter().all(|m| m.participant != pid(3)));
+
+        // When a smaller multi-sibling device DOES fit alongside host + recipient, include all of it!
+        let mut roster2 = vec![
+            member(1, 1, 1, "host", true),
+            member(2, 2, 2, "oldie", false),
+        ];
+        for i in 1..=3u8 {
+            roster2.push(member(6, 6, 60 + i, &format!("small-{i}"), false));
+        }
+        for i in 1..=6u8 {
+            roster2.push(member(7, 7, 70 + i, &format!("big-{i}"), false));
+        }
+        let capped2 = Engine::cap_roster_for_legacy_member(&roster2, &sid(2));
+        assert_eq!(capped2.len(), 5);
+        assert_eq!(
+            capped2.iter().filter(|m| m.participant == pid(6)).count(),
+            3
+        );
+        assert_eq!(
+            capped2.iter().filter(|m| m.participant == pid(7)).count(),
+            0
         );
     }
 }

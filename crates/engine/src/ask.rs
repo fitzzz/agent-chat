@@ -944,9 +944,9 @@ impl Engine {
     /// Direct callers (unit/integration tests) consume inline replies immediately; IPC calls
     /// [`Engine::ask_leased`] so inline replies are leased until socket write succeeds (`T-20`).
     pub async fn ask(&self, caller: &Caller, params: AskParams) -> Result<AskResult, EngineError> {
-        self.ask_inner(caller, None, params)
-            .await
-            .map(|(res, _)| res)
+        let (res, _) = self.ask_inner(caller, None, params).await?;
+        self.arm_peer_widening_fence_for_reply(caller, res.reply_text.is_some(), res.reply_source);
+        Ok(res)
     }
 
     /// IPC-backed `mcp.ask` that leases any inline reply copy to `conn` so a client disconnect or
@@ -957,7 +957,9 @@ impl Engine {
         conn: ConnId,
         params: AskParams,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
-        self.ask_inner(caller, Some(conn), params).await
+        let (res, delivery) = self.ask_inner(caller, Some(conn), params).await?;
+        self.arm_peer_widening_fence_for_reply(caller, res.reply_text.is_some(), res.reply_source);
+        Ok((res, delivery))
     }
 
     async fn ask_inner(
@@ -1717,7 +1719,15 @@ impl Engine {
                 let resolved_no_answer_holds =
                     self.resolve_no_answer_holds_for_ticket(&ticket.task).await;
                 if let Some(ep) = &ticket.endpoint {
+                    let was_confined = self.confined_turn(ep).is_some();
                     self.cool_confined_turn(ep, &ticket.task).await;
+                    if lease_removed || was_confined || caller.kind == ClientKind::McpShim {
+                        self.arm_peer_widening_fence(ep);
+                    }
+                } else if caller.kind == ClientKind::McpShim
+                    && let Some(ep) = &caller.endpoint
+                {
+                    self.arm_peer_widening_fence(ep);
                 }
                 self.persist_live_deliveries().await;
                 // `F-08`: Record guest-side directed reply `EnvelopeId` so replay never echoes it.
@@ -2047,6 +2057,7 @@ impl Engine {
             .iter()
             .map(|entry| self.reclassify_inbox_entry_sync(entry))
             .collect();
+        self.arm_peer_widening_fence_for_items(caller, &items);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
         let guidance =
@@ -3083,6 +3094,7 @@ impl Engine {
             )
             .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
+        self.arm_peer_widening_fence_for_items(caller, &items);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
         let human_turn_note = human_turn_guidance(deferred_count, opened_in_human_turn);
@@ -3163,6 +3175,7 @@ impl Engine {
         };
         let (preamble_own, preamble_peer) =
             preambles_for_reply(caller, t.reply_text.is_some(), reply_source, private);
+        self.arm_peer_widening_fence_for_reply(caller, t.reply_text.is_some(), reply_source);
         Ok(TicketStatusResult {
             ticket: t.task,
             thread: t.thread,
