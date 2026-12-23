@@ -17,6 +17,8 @@ Teammates working together on a single initiative (for example Fitz, Kris, and L
 
 `GROUP-CHAT-001` makes a **group chat** an ordinary untargeted shared session joined through one or more `group = true` untargeted multi-redemption shares (`shares.group_chat = TRUE`), while keeping targeted (`for_participant`, `group = false`) and pre-update (`group = false`) shares strictly 1:1 on both daemon and server. The host's daemon (`agentchatd`, never the host's LLM agent) acts as a deterministic E2EE fan-out hub over existing pairwise HPKE + Ed25519 tunnels (`hops = 0`), bridges directed cross-member tickets via a two-`TaskId` bridge, maintains a daemon-attested owner roster (`@handle (Display Name)`), and bounds multi-agent chatter via reply-optional `Cooling` turns and a hub auto-streak breaker. Agents address a group chat through the existing `AskParams.peer` string using broadcast aliases (`"everyone"`, `"all"`, `"group"`, `"room"`), comma-separated member CSV selectors (`"Kris, Lum"`), single-member directed selectors (`"Kris"`), or room-scoped disambiguation (`"<room>/<member>"` / `"<room_session_id>/<member>"`). Legacy `v0.121..v0.127` guest daemons and shims stay compatible (including automatic legacy downgrade on guest rollback) and are tracked for retirement under Loop `L-012` in [human-in-the-loop.md](../../operations/human-in-the-loop.md).
 
+**Who sees a message:** every group message is visible to everyone in the chat, including a directed message to one member (`"Kris"`) and its reply. Directing a message decides who owes the reply, not who can read it. Messages that only one member can read are opt-in and governed by [ROOM-PRIVATE-001](ROOM-PRIVATE-001.md).
+
 ## Additive Contract Diff
 
 ### `crates/protocol` (`PROTOCOL_VERSION = 1`)
