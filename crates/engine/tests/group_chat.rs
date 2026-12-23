@@ -3631,6 +3631,15 @@ async fn room_notices_ring_idle_only() {
         setup_three_party_group(&world, "Ops Team Bot Room").await;
     // Lum joining made the room active: the host and Kris each got a "joined" notice.
     for node in [&fitz, &kris] {
+        let rung = || {
+            node.endpoints
+                .ring_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+        };
+        assert!(eventually(3_000, rung).await, "{} must be rung", node.name);
         let modes = node.endpoints.ring_log.lock().unwrap().clone();
         let notices: Vec<_> = modes
             .iter()
@@ -3649,4 +3658,152 @@ async fn room_notices_ring_idle_only() {
             node.name
         );
     }
+}
+
+/// Lum leaves the three-party room; returns once Fitz (the host) was rung for the leave notice.
+async fn lum_leaves_and_fitz_is_rung(fitz: &Node, lum: &Node) {
+    use agentchat_policy::DoorbellKind;
+    let notices_before = |n: &Node| {
+        n.endpoints
+            .ring_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind, _)| *kind == DoorbellKind::NoteAvailable)
+            .count()
+    };
+    let before = notices_before(fitz);
+    lum.engine
+        .close_session(
+            &room_mcp(lum),
+            CloseParams {
+                peer: None,
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || notices_before(fitz) > before).await,
+        "the host must be rung for the leave notice"
+    );
+}
+
+/// #469: a room notice refused by a busy session stays readable on the next `inbox` call, but a
+/// parked Claude channel listener is not pushed the notice into the running turn.
+#[tokio::test]
+async fn refused_room_notice_stays_readable_but_is_not_pushed_down_a_channel() {
+    use agentchat_connector_api::{DeliveryOutcome, SessionState};
+    use agentchat_ipc_contract::{ListenerKind, WaitParams, WaitResult};
+
+    let world = World::new();
+    let ((fitz, _r1), (_kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Busy Host Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    *fitz.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Refused {
+        state: SessionState::Busy,
+    };
+
+    let engine = fitz.engine.clone();
+    let caller = room_mcp(&fitz);
+    let channel = tokio::spawn(async move {
+        engine
+            .wait(
+                &caller,
+                ConnId(900),
+                None,
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::Channel,
+                    max_wait_s: 3,
+                    include_notes: false,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lum_leaves_and_fitz_is_rung(&fitz, &lum).await;
+    let pushed = tokio::time::timeout(Duration::from_millis(600), channel).await;
+    match pushed {
+        Err(_) => {}
+        Ok(res) => {
+            let res = res.unwrap();
+            assert!(
+                !matches!(res, Ok((WaitResult::Ready { .. }, _))),
+                "a refused notice must not be pushed down the channel: {res:?}"
+            );
+        }
+    }
+
+    let read = eventually_inbox_items(&fitz, 20, |items| {
+        items.iter().any(|i| {
+            i.item_kind == Some(InboxItemKind::DaemonNotice) && i.framed_text.contains("left")
+        })
+    })
+    .await;
+    assert!(
+        !read.items.is_empty(),
+        "the notice is read on the next inbox call"
+    );
+}
+
+/// #469: a notice the session only queued has not woken anyone, so it never holds back the wake
+/// for a real question that arrives right after it.
+#[tokio::test]
+async fn queued_room_notice_does_not_hold_back_a_real_question() {
+    use agentchat_connector_api::DeliveryOutcome;
+    use agentchat_policy::DoorbellKind;
+
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Queued Notice Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    *fitz.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Queued;
+    lum_leaves_and_fitz_is_rung(&fitz, &lum).await;
+
+    let questions = |n: &Node| {
+        n.endpoints
+            .ring_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind, _)| *kind != DoorbellKind::NoteAvailable)
+            .count()
+    };
+    let before = questions(&fitz);
+    kris.engine
+        .ask(
+            &room_mcp(&kris),
+            ask("Fitz", "Can you check the deploy window?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || questions(&fitz) > before).await,
+        "the real question must ring even though a queued notice is unread"
+    );
+}
+
+/// #469: a parked member's daemon restarting re-announces its capabilities to every room it is
+/// in, but never to one whose session went away: the host must not be told it reconnected.
+#[tokio::test]
+async fn daemon_restart_does_not_falsely_reconnect_a_parked_member() {
+    let world = World::new();
+    let ((fitz, _r1), (mut kris, _r2), (_lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Parked Restart Room").await;
+    let _ = drain_notices(&fitz, 700).await;
+
+    hook(&kris, "SessionEnd", json!({})).await;
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
+    let _ = drain_notices(&fitz, 710).await;
+
+    world.restart(&mut kris).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = drain_notices(&fitz, 720).await;
+    assert!(
+        !notice_with(&after, &["@kb (Kris)", "reconnected"]),
+        "a restart must not announce a parked member as reconnected: {after:?}"
+    );
+    assert!(eventually_member_disconnected(&fitz, "kb", true).await);
 }

@@ -164,11 +164,35 @@ fn unwrap_prompt(text: &str) -> Cow<'_, str> {
     current
 }
 
+/// `true` when `paragraph` is one of our own wake lines (a doorbell or the reply-first reason).
+fn is_wake_paragraph(paragraph: &str) -> bool {
+    strip_prefix_ignore_case(paragraph, "[agent-chat]").is_some()
+        || paragraph.starts_with(REPLY_FIRST_REASON)
+}
+
+/// `true` when every paragraph is one of our wake lines. A host that queues prompts may release
+/// several at once joined by blank lines (Paseo's `formatBatch`), so a batch that carries the
+/// owner's own prompt too is the owner's turn, never ours (#469). A paragraph that is only a
+/// closing envelope tag (`</USER_REQUEST>`, `</channel>`) is not content.
+fn is_agentchat_wake_batch(inner: &str) -> bool {
+    let mut paragraphs = inner
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter(|p| !(p.starts_with("</") && p.ends_with('>') && !p.contains('\n')))
+        .peekable();
+    paragraphs.peek().is_some() && paragraphs.all(is_wake_paragraph)
+}
+
 pub(crate) fn classify_prompt(text: &str) -> PromptClass {
     let inner = unwrap_prompt(text);
     let has = |prefix: &str| strip_prefix_ignore_case(&inner, prefix).is_some();
-    if has("[agent-chat]") || inner.starts_with(REPLY_FIRST_REASON) {
-        PromptClass::AgentChatWake
+    if is_wake_paragraph(&inner) {
+        if is_agentchat_wake_batch(&inner) {
+            PromptClass::AgentChatWake
+        } else {
+            PromptClass::Human
+        }
     } else if has("<task-notification") || has("<scheduled-task") {
         PromptClass::MachineNotification
     } else if has("<hc ") || has("<oracle-chat") || has("<fleet:") || has("<swarm:") {
@@ -799,6 +823,24 @@ mod tests {
             "",
         ] {
             assert_eq!(classify_prompt(human), PromptClass::Human, "{human}");
+        }
+        // A host that releases queued prompts together (Paseo joins them with blank lines): only
+        // a batch of nothing but our wakes is ours; one that carries the owner's prompt is theirs.
+        let two = format!("{bell}\n\n{bell}");
+        for wake in [
+            two.clone(),
+            format!("<USER_REQUEST>\n{two}\n</USER_REQUEST>"),
+            format!("<USER_REQUEST>\n{bell}\n\n</USER_REQUEST>"),
+            format!("{bell}\n\n{REPLY_FIRST_REASON}"),
+        ] {
+            assert_eq!(classify_prompt(&wake), PromptClass::AgentChatWake, "{wake}");
+        }
+        for human in [
+            format!("{bell}\n\nFix the build"),
+            format!("<USER_REQUEST>\n{bell}\n\nFix the build\n</USER_REQUEST>"),
+            format!("{bell}\n\n<hc from=\"t1\">check</hc>"),
+        ] {
+            assert_eq!(classify_prompt(&human), PromptClass::Human, "{human}");
         }
     }
 

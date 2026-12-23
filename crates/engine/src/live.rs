@@ -3531,7 +3531,13 @@ impl Engine {
         }
         let guard_admits_live = self.guard_status(endpoint).admits_live();
         let next = {
-            let st = self.state();
+            let mut st = self.state();
+            let st = &mut *st;
+            let in_inbox: BTreeSet<TaskId> =
+                st.inbox.iter().map(|e| e.item.ticket.clone()).collect();
+            st.queued_live_wakes.retain(|t| in_inbox.contains(t));
+            let queued = &mut st.queued_live_wakes;
+            let live_deliveries = &st.live_deliveries;
             st.inbox.iter().find_map(|e| {
                 if e.endpoint.as_ref() != Some(endpoint)
                     || e.live_capability.is_none()
@@ -3542,7 +3548,12 @@ impl Engine {
                 {
                     return None;
                 }
-                let delivery = st.live_deliveries.get(&e.item.ticket)?.clone();
+                // The host still holds this ticket's queued wake: skip it once rather than
+                // queue a second wake behind it (#469).
+                if queued.remove(&e.item.ticket) {
+                    return None;
+                }
+                let delivery = live_deliveries.get(&e.item.ticket)?.clone();
                 Some((
                     delivery,
                     e.room_session

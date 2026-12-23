@@ -813,7 +813,12 @@ fn merge(
             if agent_wake_allowed {
                 ladder.push(member(a));
             }
-            note_order.push(member(a));
+            // A quiet note is a native write too: an ambiguous single-writer child gets none
+            // (#469). Its own MCP `listen` still works, since a listener result only answers a
+            // call the agent is already blocked on, and the inbox pull floor stays intact.
+            if !ambiguous_single_writer {
+                note_order.push(member(a));
+            }
             context_order.push(member(a));
         }
         (None, None) => {}

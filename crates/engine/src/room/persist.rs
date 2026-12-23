@@ -686,6 +686,10 @@ impl Engine {
         let is_revoked_or_owner_reverse = {
             let st = self.state();
             st.revoked_received.contains(&record.grant)
+                // A parked membership (its session went away by accident) is not connected: a
+                // capability refresh must not tell the host it reconnected. Resuming it removes
+                // the parked entry first (#469).
+                || st.parked_memberships.contains_key(&record.grant)
                 || st.grant_shares.contains_key(&record.grant)
                 || st.owner_shares.contains_key(&record.share)
                 || st

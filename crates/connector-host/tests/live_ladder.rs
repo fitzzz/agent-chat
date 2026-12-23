@@ -499,3 +499,147 @@ async fn claude_channel_cmdline_verification_and_compat_step_down() {
             .is_ok()
     );
 }
+
+/// One listener wake has fired and the agent has not re-parked; `first` then `second` arrive while
+/// it is still waking. Returns what the single grace-expiry re-ring sent to the native door.
+async fn grace_re_ring_after(first: (&str, RingMode), second: (&str, RingMode)) -> Vec<String> {
+    let t = test_env();
+    proc(&t.processes, 300, None, 3_000, "claude", &["claude"], &[]);
+    proc(
+        &t.processes,
+        301,
+        Some(300),
+        3_100,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    let (claude, claude_s) = fake(
+        "claude-code",
+        ConnectorRole::Agent,
+        DoorKind::LocalSocket,
+        false,
+    );
+    script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
+    let host = Arc::new(
+        ConnectorHost::new(t.env.clone(), vec![claude], Vec::new())
+            .with_wake_grace(Duration::from_millis(60)),
+    );
+    let ep = host
+        .bind_client(Some(Pid(301)), &ShimContext::default())
+        .await
+        .unwrap();
+    let mut listener = host
+        .attach_listener(&ep, Some(Pid(301)), ListenerKind::ToolResult)
+        .await
+        .unwrap();
+    let consumer = tokio::spawn(async move {
+        if let Some(ListenerWake::Doorbell { accept, .. }) = listener.wakes.next().await {
+            accept(true);
+        }
+    });
+    let (opening, _) = cleared("Lium", "opening");
+    host.ring(&ep, opening, RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    consumer.await.unwrap();
+    for (thread, mode) in [first, second] {
+        let (bell, _) = cleared("Lium", thread);
+        assert_eq!(
+            host.ring(&ep, bell, mode).await.unwrap(),
+            DeliveryOutcome::Queued
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rings = script(&claude_s).rings.clone();
+    rings.into_iter().map(|(_, text)| text).collect()
+}
+
+/// #469: a room notice arriving after a real request never takes over the request's retained
+/// wake, whichever order they arrive in.
+#[tokio::test]
+async fn idle_only_notice_never_replaces_a_retained_real_wake() {
+    for (first, second) in [
+        (
+            ("real-request", RingMode::IdleOrQueue),
+            ("room-notice", RingMode::IdleOnly),
+        ),
+        (
+            ("room-notice", RingMode::IdleOnly),
+            ("real-request", RingMode::IdleOrQueue),
+        ),
+    ] {
+        let rings = grace_re_ring_after(first, second).await;
+        assert_eq!(rings.len(), 1, "one grace re-ring: {rings:?}");
+        assert!(rings[0].contains("real-request"), "{rings:?}");
+    }
+}
+
+/// #469: a channel listener pushes into a session that may be mid-turn, so an `IdleOnly` notice
+/// is left to the state-checking doors; a real wake still uses the channel.
+#[tokio::test]
+async fn idle_only_notice_skips_a_parked_channel_listener() {
+    let t = test_env();
+    proc(
+        &t.processes,
+        200,
+        None,
+        2_000,
+        "claude",
+        &[
+            "claude",
+            "--dangerously-load-development-channels",
+            "server:agent-chat",
+        ],
+        &[],
+    );
+    proc(
+        &t.processes,
+        201,
+        Some(200),
+        2_100,
+        "agentchat-mcp",
+        &["agentchat-mcp", "--claude-channel"],
+        &[],
+    );
+    let host = Arc::new(
+        ConnectorHost::new(t.env.clone(), Vec::new(), Vec::new())
+            .with_listener_accept_timeout(Duration::from_millis(80)),
+    );
+    let ep = host
+        .bind_client(Some(Pid(201)), &ShimContext::default())
+        .await
+        .unwrap();
+    let mut chan = host
+        .attach_listener(&ep, Some(Pid(201)), ListenerKind::Channel)
+        .await
+        .unwrap();
+    let (bell, _) = cleared("Lium", "room-notice");
+    let out = host
+        .ring(&ep, bell.clone(), RingMode::IdleOnly)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(out, DeliveryOutcome::Delivered { .. }),
+        "an IdleOnly notice must not be pushed down the channel: {out:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), chan.wakes.next())
+            .await
+            .is_err(),
+        "the channel listener must not be offered the notice"
+    );
+    assert_eq!(host.wake_path(&ep).await, WakePath::Listening);
+
+    let h = Arc::clone(&host);
+    let ep2 = ep.clone();
+    let ring = tokio::spawn(async move { h.ring(&ep2, bell, RingMode::IdleOrQueue).await });
+    match chan.wakes.next().await {
+        Some(ListenerWake::Doorbell { accept, .. }) => accept(true),
+        other => panic!("a real wake must reach the channel: {}", other.is_some()),
+    }
+    assert!(matches!(
+        ring.await.unwrap().unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
+}

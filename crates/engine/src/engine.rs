@@ -687,6 +687,11 @@ pub struct State {
     pub legacy_no_answer_holds: Vec<(HoldId, Cleared<HeldRequest>)>,
     /// Tasks whose wake attempt crashed (`dispatching` -> `DeliveryUncertain`); never rung twice (ES-02).
     pub uncertain_ring_tasks: BTreeSet<TaskId>,
+    /// Live tickets whose last wake a host or listener queued (it still holds the wake and will
+    /// release it when the session goes idle). The next `ring_next_live` skips each once instead
+    /// of queuing a duplicate that would start a second, empty turn (#469). In memory only: a
+    /// restarted daemon rings again.
+    pub queued_live_wakes: BTreeSet<TaskId>,
     /// Envelopes currently persisted in `pending-inbox` awaiting completion/retry (ES-01, ES-03).
     pub pending_inbox_ids: BTreeSet<EnvelopeId>,
     /// Loopback envelopes currently persisted in `pending-loopback` awaiting completion/retry (ES-01, ES-03).
@@ -2388,9 +2393,13 @@ impl Engine {
             outcome,
             Ok(DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)
         ) {
-            self.state()
-                .last_wake_ring_at
-                .insert(endpoint.clone(), self.now());
+            let mut st = self.state();
+            st.last_wake_ring_at.insert(endpoint.clone(), self.now());
+            if is_live_question && matches!(outcome, Ok(DeliveryOutcome::Queued)) {
+                st.queued_live_wakes.insert(task.clone());
+            } else {
+                st.queued_live_wakes.remove(task);
+            }
         }
         let (status, outcome) = match outcome {
             Ok(DeliveryOutcome::Delivered { native_turn }) => (

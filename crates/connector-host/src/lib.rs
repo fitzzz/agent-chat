@@ -1282,6 +1282,10 @@ impl ConnectorHost {
         if self.listener_wake_allowed(ep) {
             // Check enclosing host guard ONLY for `SessionState::Blocked` (active permission
             // prompt). Do NOT refuse on `HumanDrafting` because MCP delivery never writes PTY stdin.
+            // `Busy` does not stop Step 1 even for `IdleOnly`: a terminal reads busy while its agent
+            // waits on the very `listen` call a `ToolResult` listener answers. A `Channel`
+            // listener never takes an `IdleOnly` bell (`Listeners::offer`), so that falls through
+            // to Step 2, which refuses a busy terminal (#469).
             if let Some(guard) = &ep.guard
                 && let Some(inst) = self.instance(&guard.connector_id)
                 && matches!(
@@ -1435,6 +1439,15 @@ async fn ring_from_step2(
             Ok(DeliveryOutcome::Refused {
                 state: state @ (SessionState::Blocked | SessionState::HumanDrafting),
             }) => return DeliveryOutcome::Refused { state },
+            // A busy session refuses an `IdleOnly` wake outright: the next door (often a host
+            // terminal that reports silent panes as idle) must not steer it into the turn.
+            Ok(DeliveryOutcome::Refused {
+                state: SessionState::Busy,
+            }) if mode == RingMode::IdleOnly => {
+                return DeliveryOutcome::Refused {
+                    state: SessionState::Busy,
+                };
+            }
             Ok(refused @ DeliveryOutcome::Refused { .. }) => last_refusal = Some(refused),
             Err(ConnectorError::Drift(detail)) => {
                 tracing::warn!(connector = %member.connector_id, %detail, "connector drift; stepping down");
@@ -1451,6 +1464,10 @@ async fn ring_from_step2(
         && mcp.pull_enabled();
     match (mode, last_refusal, pull_enabled) {
         (RingMode::IdleOnly, Some(refused), _) => refused,
+        // Every door errored: nothing showed the session idle, so an `IdleOnly` wake is not owed.
+        (RingMode::IdleOnly, None, _) if !ep.ladder.is_empty() => DeliveryOutcome::Refused {
+            state: SessionState::Unknown,
+        },
         (_, _, true) => DeliveryOutcome::Queued,
         (_, Some(refused), false) => refused,
         (_, None, false) => DeliveryOutcome::Refused {

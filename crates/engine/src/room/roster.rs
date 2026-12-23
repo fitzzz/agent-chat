@@ -418,7 +418,11 @@ impl Engine {
             human_only: false,
             awaiting_hook_proof: false,
             lease: None,
-            nudged: false,
+            // Already announced: the `IdleOnly` ring below is the notice's only push. A later
+            // `bump` never sends it down a Claude channel, hook rewake, or Stop-hook continuation
+            // into a turn nothing re-checked as idle; it stays readable on the next `inbox` call
+            // and a waiting `listen` still returns it (#469).
+            nudged: true,
             last_ring_floor: false,
             peer: None,
             live_capability: None,
@@ -503,10 +507,11 @@ impl Engine {
                     // from the inbox on the agent's next turn.
                     .ring(ep, bell, RingMode::IdleOnly)
                     .await;
+                // Only a ring that reached the session counts toward the wake cooldown: a queued
+                // notice has not woken anyone, so it must not hold back a real wake (#469).
                 if matches!(
                     outcome,
-                    Ok(agentchat_connector_api::DeliveryOutcome::Delivered { .. }
-                        | agentchat_connector_api::DeliveryOutcome::Queued)
+                    Ok(agentchat_connector_api::DeliveryOutcome::Delivered { .. })
                 ) {
                     self.state()
                         .last_wake_ring_at

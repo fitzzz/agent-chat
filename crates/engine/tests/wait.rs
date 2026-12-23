@@ -960,6 +960,23 @@ async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen
     );
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
+    // #469: the informational close notice never rings into a busy session.
+    let close_modes: Vec<_> = bob
+        .endpoints
+        .ring_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, kind, _)| *kind == DoorbellKind::SessionClosed)
+        .map(|(_, _, mode)| *mode)
+        .collect();
+    assert!(!close_modes.is_empty());
+    assert!(
+        close_modes
+            .iter()
+            .all(|mode| *mode == agentchat_connector_api::RingMode::IdleOnly),
+        "{close_modes:?}"
+    );
     assert!(
         notices[0]
             .text
