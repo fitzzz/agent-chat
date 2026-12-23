@@ -1081,6 +1081,7 @@ impl Engine {
                         st.guest_rooms.remove(&m.grant);
                     }
                 }
+                forget_private_state_of_closed_room(&mut st, &room);
                 // `T-23` (`AST-004`): clean up all tracked optional relay tickets on room close.
                 for tasks in room.recent_optional_tasks.values() {
                     for tk in tasks {
@@ -1243,8 +1244,13 @@ impl Engine {
 
         let late_arrival = !self.state().pending_room_state_connects.contains(grant);
         enum RoomStateApply {
-            SameRevResync { last_seen_history_seq: u64 },
-            Updated { notice: Option<String> },
+            SameRevResync {
+                last_seen_history_seq: u64,
+                private_capable_changed: bool,
+            },
+            Updated {
+                notice: Option<String>,
+            },
         }
         let apply = {
             const MAX_RETIRED_EPOCHS: usize = 16;
@@ -1263,8 +1269,25 @@ impl Engine {
                 if same_epoch && existing.rev == rev {
                     // `F-04` / `F-05`: Unicast same-rev resync still refreshes host caps and
                     // triggers catch-up if `latest_history_seq` advanced, without re-emitting notices.
+                    let last_seen_history_seq = existing.last_seen_history_seq;
+                    // An upgraded host re-sends its roster at the same revision, so which members
+                    // are up to date is the one member field a resync may change.
+                    let mut private_capable_changed = false;
+                    if let Some(room) = st.guest_rooms.get_mut(grant) {
+                        for incoming in &clean_members {
+                            let key = member_identity_key(incoming);
+                            for stored in room.members.iter_mut().filter(|m| {
+                                m.private_capable != incoming.private_capable
+                                    && member_identity_key(m) == key
+                            }) {
+                                stored.private_capable = incoming.private_capable;
+                                private_capable_changed = true;
+                            }
+                        }
+                    }
                     RoomStateApply::SameRevResync {
-                        last_seen_history_seq: existing.last_seen_history_seq,
+                        last_seen_history_seq,
+                        private_capable_changed,
                     }
                 } else {
                     let prev = Some(existing.clone());
@@ -1412,8 +1435,13 @@ impl Engine {
         match apply {
             RoomStateApply::SameRevResync {
                 last_seen_history_seq,
+                private_capable_changed,
             } => {
                 self.record_peer_grant_caps(grant, &effective_caps).await;
+                if private_capable_changed {
+                    self.persist_rooms().await;
+                    self.bump();
+                }
                 if host_caps_upgraded {
                     // `F-04` (`ASTRA-01`): Host upgraded after guest -> immediately re-announce
                     // guest wire caps via `SessionConnect` BEFORE sending `RoomHistoryRequest`.
@@ -1680,6 +1708,7 @@ impl Engine {
                 .room
                 .room_author_label
                 .clone()
+                .or_else(|| ticket.reply_from.clone())
                 .unwrap_or_else(|| "a teammate".to_string());
             let sent_by_us = ticket.direction == Direction::Outbound && ticket.reply_text.is_none();
             let (from, to) = if sent_by_us {
@@ -1702,6 +1731,15 @@ impl Engine {
         };
         (Some(room_title), to, participants)
     }
+}
+
+/// Drops the per-member capability record and the private message counters of a closed room.
+fn forget_private_state_of_closed_room(st: &mut State, room: &HostRoom) {
+    for grant in room.members.keys() {
+        st.host_announced_wire_caps.remove(grant);
+    }
+    st.private_auto_streak
+        .retain(|(session, _, _), _| *session != room.session);
 }
 
 /// Unique identity key for a `RoomMember`, preferring `session` when present (`T-06`).
@@ -1817,5 +1855,44 @@ fn diff_roster_notice(
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_room_forgets_only_its_own_private_state() {
+        let session = |n: u8| SharedSessionId::from_timestamp_and_random(1, [n; 10]);
+        let grant = |n: u8| GrantId::from_timestamp_and_random(1, [n; 10]);
+        let room: HostRoom = serde_json::from_value(serde_json::json!({
+            "session": session(1), "endpoint": "ep", "title": "AOS", "group_capable": true,
+            "active": true, "rev": 1, "next_seq": 1,
+            "members": { grant(2).to_string(): {
+                "grant": grant(2),
+                "participant": ParticipantId::from_timestamp_and_random(1, [2; 10]),
+                "device": DeviceId::from_timestamp_and_random(1, [2; 10]),
+                "display_name": "Kris",
+                "session": session(2),
+            }},
+        }))
+        .unwrap();
+        let mut st = State::default();
+        for n in [2, 3] {
+            st.host_announced_wire_caps
+                .insert(grant(n), BTreeSet::from(["room_v1".to_string()]));
+        }
+        for n in [1, 9] {
+            st.private_auto_streak
+                .insert((session(n), session(2), session(3)), 4);
+        }
+        forget_private_state_of_closed_room(&mut st, &room);
+        assert!(st.host_announced_wire_caps.keys().eq([&grant(3)]));
+        assert!(
+            st.private_auto_streak
+                .keys()
+                .eq([&(session(9), session(2), session(3))])
+        );
     }
 }
