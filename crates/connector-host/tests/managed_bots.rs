@@ -25,6 +25,77 @@ use semver::VersionReq;
 use serde_json::json;
 use support::custody::{TestEnv, cleared, proc, test_env};
 use support::fake::{Shared, fake, script, session};
+use tracing::Level;
+
+/// Log events of one test. A single process-wide recorder writes to a list per thread, and each
+/// `#[tokio::test]` stays on its own thread, so tests running side by side do not mix.
+mod logs {
+    use std::cell::RefCell;
+    use std::fmt::Write as _;
+    use std::sync::Once;
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    thread_local! {
+        static SEEN: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Recorder;
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            meta.target().starts_with("agentchat_connector_host")
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            SEEN.with_borrow_mut(|seen| seen.push((*event.metadata().level(), line.0)));
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Starts recording. Call before the first event of interest.
+    pub fn start() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::subscriber::set_global_default(Recorder).unwrap();
+            // Another test may already have run into an event while nobody listened.
+            tracing::callsite::rebuild_interest_cache();
+        });
+        drop(take(Level::TRACE));
+    }
+
+    /// Events of this thread at `level` or more severe, since the last call.
+    pub fn take(level: Level) -> Vec<String> {
+        SEEN.take()
+            .into_iter()
+            .filter(|(l, _)| *l <= level)
+            .map(|(_, line)| line)
+            .collect()
+    }
+}
 
 const RUNTIME: u32 = 10;
 
@@ -405,4 +476,133 @@ async fn a_bot_wakes_through_its_webhook_a_listener_or_its_next_turn() {
     assert!(accept.await.unwrap());
     assert_eq!(out, DeliveryOutcome::Delivered { native_turn: None });
     assert_eq!(script(&s).rings.len(), 1);
+}
+
+/// Two registered bots, both known to the host.
+async fn two_bots() -> (TestEnv, ConnectorHost, Shared) {
+    let (t, host, s) = container(RuntimeProfile::Grokbot);
+    for bot in ["it-bot", "lead"] {
+        BotRegistry::new(&t.env.state_dir).add(bot).unwrap();
+    }
+    seen(&s, &["it-bot", "lead"]);
+    host.refresh().await;
+    (t, host, s)
+}
+
+#[tokio::test]
+async fn an_ordinary_command_beside_several_bots_is_not_worth_a_warning() {
+    let (t, host, _s) = two_bots().await;
+    logs::start();
+    for (pid, args) in [
+        (100, &["status"][..]),
+        (101, &["doctor"]),
+        (102, &["grokbot", "status"]),
+        (103, &["update"]),
+        (104, &["inbox"]),
+    ] {
+        cli(&t, pid, RUNTIME, args);
+        assert_eq!(bind(&host, pid).await, None, "{args:?}");
+    }
+    assert_eq!(logs::take(Level::WARN), Vec::<String>::new());
+    let ids: Vec<_> = host.list().await.into_iter().map(|e| e.id).collect();
+    assert!(
+        ids.iter().all(|id| id.0.starts_with("ep_grokbot_")),
+        "{ids:?}"
+    );
+
+    // A name that does not exist is a mistake somebody should see.
+    cli(&t, 105, RUNTIME, &["inbox", "--grokbot=nosuch"]);
+    assert_eq!(bind(&host, 105).await, None);
+    let warned = logs::take(Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("no such bot") && warned[0].contains("caller_kind=\"cli\""));
+}
+
+#[tokio::test]
+async fn a_misconfigured_shim_is_one_warning_however_often_it_reconnects() {
+    let (t, host, _s) = two_bots().await;
+    logs::start();
+    shim(&t, 100, RUNTIME, &[]);
+    for _ in 0..10 {
+        assert_eq!(bind(&host, 100).await, None);
+    }
+    let warned = logs::take(Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("several bots live here"), "{warned:?}");
+    assert!(warned[0].contains("caller_kind=\"mcp_shim\""), "{warned:?}");
+
+    // Another process is news, and so is a new process under a reused id.
+    shim(&t, 101, RUNTIME, &[]);
+    bind(&host, 101).await;
+    assert_eq!(logs::take(Level::WARN).len(), 1);
+    let mut reused = t.processes.info(Pid(101)).unwrap();
+    reused.started_at_ms += 1;
+    t.processes
+        .insert(reused, std::collections::BTreeMap::new());
+    bind(&host, 101).await;
+    assert_eq!(logs::take(Level::WARN).len(), 1);
+
+    // Only the 64 latest are remembered, so the memory stays small and the first one is news again.
+    for pid in 200..264 {
+        shim(&t, pid, RUNTIME, &[]);
+        bind(&host, pid).await;
+    }
+    assert_eq!(logs::take(Level::WARN).len(), 64);
+    bind(&host, 263).await;
+    assert_eq!(logs::take(Level::WARN).len(), 0);
+    bind(&host, 100).await;
+    assert_eq!(logs::take(Level::WARN).len(), 1);
+}
+
+#[tokio::test]
+async fn a_bot_whose_session_is_missing_is_never_given_another_one() {
+    let (t, host, s) = two_bots().await;
+    seen(&s, &["lead"]);
+    host.refresh().await;
+    logs::start();
+    shim(&t, 100, RUNTIME, &["--grokbot=it-bot"]);
+    for _ in 0..3 {
+        assert_eq!(bind(&host, 100).await, None);
+    }
+    let warned = logs::take(Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("endpoint missing") && warned[0].contains("it-bot"));
+
+    // The same holds when the list on disk is damaged; the log says what is wrong with it.
+    std::fs::write(t.env.state_dir.join("grokbot/bots.json"), "damaged").unwrap();
+    for _ in 0..3 {
+        assert_eq!(bind(&host, 100).await, None);
+    }
+    let warned = logs::take(Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("is damaged; fix or delete it"));
+}
+
+#[tokio::test]
+async fn a_shim_whose_file_was_replaced_or_renamed_keeps_its_bot() {
+    let (t, host, _s) = two_bots().await;
+    let it = endpoint_id("grokbot", "it-bot");
+    for (pid, exe) in [
+        (100, "/b/agentchat-mcp (deleted)"),
+        (101, "/b/agentchat-mcp.old"),
+        (102, "/b/3f9a1c"),
+    ] {
+        shim(&t, pid, RUNTIME, &["--grokbot=it-bot"]);
+        let mut info = t.processes.info(Pid(pid)).unwrap();
+        info.exe = Some(exe.into());
+        t.processes.insert(info, std::collections::BTreeMap::new());
+        assert_eq!(bind(&host, pid).await.as_ref(), Some(&it), "{exe}");
+    }
+    // Nothing recognizable, but it says it is a bot: no session rather than an empty one.
+    let args = ["my-shim", "--grokbot=it-bot"];
+    proc(
+        &t.processes,
+        103,
+        Some(RUNTIME),
+        1_030,
+        "my-shim",
+        &args,
+        &[],
+    );
+    assert_eq!(bind(&host, 103).await, None);
 }

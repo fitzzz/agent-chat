@@ -137,13 +137,55 @@ async fn require_managed(target: &Target) -> Result<(), CliError> {
     }
 }
 
-/// How a bot is woken, and whether that works.
-fn wake_label(registry: &BotRegistry, bot: &str) -> (bool, &'static str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Webhook {
+    Working,
+    Missing,
+    Damaged,
+}
+
+fn webhook_state(registry: &BotRegistry, bot: &str) -> Webhook {
     match registry.webhook(bot) {
-        Ok(None) => (true, "reads messages on its next turn or while listening"),
-        Ok(Some(hook)) if hook.validate().is_ok() => (true, "woken by its webhook"),
-        Ok(Some(_)) | Err(_) => (false, "has a damaged webhook; set it again"),
+        Ok(None) => Webhook::Missing,
+        Ok(Some(hook)) if hook.validate().is_ok() => Webhook::Working,
+        Ok(Some(_)) | Err(_) => Webhook::Damaged,
     }
+}
+
+fn set_webhook_command(bot: &str) -> String {
+    format!("agentchat grokbot set-webhook {bot} --stdin")
+}
+
+/// How a bot is woken, and whether that works. A bot between turns has nothing that could notice a
+/// message, so a bot without a webhook is a problem to fix, not a slower way to work.
+fn wake_label(registry: &BotRegistry, bot: &str) -> (bool, String) {
+    let fix = set_webhook_command(bot);
+    match webhook_state(registry, bot) {
+        Webhook::Working => (true, "woken by its webhook".to_string()),
+        Webhook::Missing => (
+            false,
+            format!(
+                "WARNING: no webhook configured — will NOT wake automatically (reads messages only on its next manual turn). Set one with `{fix}`."
+            ),
+        ),
+        Webhook::Damaged => (
+            false,
+            format!("has a damaged webhook; set it again with `{fix}`"),
+        ),
+    }
+}
+
+/// What `add` says about waking `bot`.
+fn wake_advice(registry: &BotRegistry, bot: &str) -> String {
+    let problem = match webhook_state(registry, bot) {
+        Webhook::Working => return format!("{bot} is already woken by its webhook."),
+        Webhook::Missing => "has no wake webhook configured",
+        Webhook::Damaged => "has a damaged wake webhook",
+    };
+    format!(
+        "WARNING: {bot} {problem} and will NOT wake automatically on incoming messages (stdio MCP alone cannot wake Grokbot between turns).\nCreate a Webhook Routine in Grokbot, then run:\n  {}",
+        set_webhook_command(bot)
+    )
 }
 
 /// Extra `doctor` lines for a managed container: `(ok, code, line)`.
@@ -220,9 +262,10 @@ fn apply(
             allow_change()?;
             let added = registry.add(bot).map_err(bot_err)?;
             format!(
-                "{} {bot}. Its MCP server command is:\n  {} --grokbot={bot}",
+                "{} {bot}. Its MCP server command is:\n  {} --grokbot={bot}\n{}",
                 if added { "Added" } else { "Already have" },
-                Brand::CURRENT.bin_mcp
+                Brand::CURRENT.bin_mcp,
+                wake_advice(registry, bot)
             )
         }
         GrokbotCommand::Remove { bot } => {
@@ -241,7 +284,10 @@ fn apply(
         GrokbotCommand::ClearWebhook { bot } => {
             allow_change()?;
             if registry.clear_webhook(bot).map_err(bot_err)? {
-                format!("{bot} is no longer woken by a webhook.")
+                format!(
+                    "{bot} is no longer woken by a webhook. It will no longer wake automatically on incoming messages until you run `{}`.",
+                    set_webhook_command(bot)
+                )
             } else {
                 format!("{bot} has no webhook.")
             }
@@ -437,6 +483,67 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_that_cannot_wake_is_a_warning_everywhere_until_it_has_a_webhook() {
+        const FIX: &str = "agentchat grokbot set-webhook it-bot --stdin";
+        let (_dir, paths) = paths();
+        let run = |command, input: &str| call(&paths, command, input).unwrap();
+        let add = || run(GrokbotCommand::Add { bot: bot("it-bot") }, "");
+        let set = || {
+            let command = GrokbotCommand::SetWebhook {
+                bot: bot("it-bot"),
+                stdin: true,
+            };
+            run(command, "https://hooks.example.com/SECRET")
+        };
+        let assert_warned = || {
+            let status = run(GrokbotCommand::Status, "");
+            assert!(status.starts_with("it-bot: WARNING: "), "{status}");
+            assert!(status.contains("will NOT wake"), "{status}");
+            assert!(status.contains(FIX), "{status}");
+            let (ok, code, line) = doctor_lines(&paths).remove(1);
+            assert_eq!((ok, code), (false, "grokbot_bot"));
+            assert!(line.contains("WARNING") && line.contains(FIX), "{line}");
+        };
+
+        for start in ["Added it-bot.", "Already have it-bot."] {
+            let shown = add();
+            assert!(shown.starts_with(start), "{shown}");
+            assert!(shown.contains("agentchat-mcp --grokbot=it-bot\n"));
+            assert!(
+                shown.contains("WARNING: it-bot has no wake webhook"),
+                "{shown}"
+            );
+            assert!(shown.ends_with(&format!("\n  {FIX}\n")), "{shown}");
+        }
+        assert_warned();
+
+        set();
+        let shown = add();
+        assert!(!shown.contains("WARNING"), "{shown}");
+        assert!(shown.ends_with("it-bot is already woken by its webhook.\n"));
+        assert_eq!(
+            run(GrokbotCommand::Status, ""),
+            "it-bot: woken by its webhook\n"
+        );
+        assert_eq!(
+            doctor_lines(&paths).remove(1),
+            (
+                true,
+                "grokbot_bot",
+                "bot it-bot: woken by its webhook".to_string()
+            )
+        );
+
+        let cleared = run(GrokbotCommand::ClearWebhook { bot: bot("it-bot") }, "");
+        assert!(cleared.contains(FIX), "{cleared}");
+        assert_warned();
+
+        // Scripts read this one.
+        run(GrokbotCommand::Add { bot: bot("lead") }, "");
+        assert_eq!(run(GrokbotCommand::List, ""), "it-bot\nlead\n");
+    }
+
+    #[test]
     fn doctor_reports_a_damaged_list_or_webhook() {
         let (_dir, paths) = paths();
         call(&paths, GrokbotCommand::Add { bot: bot("it-bot") }, "").unwrap();
@@ -450,6 +557,13 @@ mod tests {
             assert!(
                 line.contains("damaged") && !line.contains("SECRET"),
                 "{line}"
+            );
+            assert!(line.contains("agentchat grokbot set-webhook it-bot --stdin"));
+            let added = call(&paths, GrokbotCommand::Add { bot: bot("it-bot") }, "").unwrap();
+            assert!(
+                added.contains("WARNING: it-bot has a damaged wake webhook")
+                    && !added.contains("SECRET"),
+                "{added}"
             );
         }
         std::fs::write(dir.join("bots.json"), "[]").unwrap();

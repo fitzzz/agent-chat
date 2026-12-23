@@ -61,7 +61,7 @@ fn help_status_doctor_and_client_lists_never_mention_bots() {
             .replace(&*bin_dir.to_string_lossy(), "")
             .to_lowercase();
         assert!(!shown.is_empty(), "{args:?}");
-        for word in ["grok", "unhooked", "headless"] {
+        for word in ["grok", "unhooked", "headless", "webhook"] {
             assert!(!shown.contains(word), "{args:?} mentions {word}: {shown}");
         }
     }
@@ -70,13 +70,22 @@ fn help_status_doctor_and_client_lists_never_mention_bots() {
 #[test]
 fn bot_commands_and_setup_without_a_terminal_are_refused() {
     let home = tempfile::tempdir().unwrap();
-    let out = agentchat(home.path(), &["grokbot", "add", "it-bot"]);
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    assert!(
-        text(&out).contains("only works inside a Grokbot container"),
-        "{}",
-        text(&out)
-    );
+    for args in [
+        &["grokbot", "add", "it-bot"][..],
+        &["grokbot", "status"],
+        &["grokbot", "list"],
+        &["grokbot", "set-webhook", "it-bot", "--stdin"],
+        &["grokbot", "clear-webhook", "it-bot"],
+    ] {
+        let out = agentchat(home.path(), args);
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {shown}");
+        assert!(
+            shown.contains("only works inside a Grokbot container"),
+            "{args:?}: {shown}"
+        );
+        assert!(!shown.contains("WARNING"), "{args:?}: {shown}");
+    }
     let out = agentchat(home.path(), &["setup", "--no-browser"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(

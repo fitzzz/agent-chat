@@ -17,7 +17,7 @@ pub mod plugin;
 pub mod spawn;
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use agentchat_connector_api::bots::{BOT_CONNECTOR_ID, BotRegistry};
+use agentchat_connector_api::bots::{BOT_CONNECTOR_ID, BotError, BotRegistry};
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorFactory,
     ConnectorManifest, ConnectorRole, DeliveryOutcome, DoorKind, ProbeReport, ProcessRef, RingMode,
@@ -88,6 +88,8 @@ pub fn resolve_git_repo_root(cwd: &Path) -> Option<PathBuf> {
 /// File under `state_dir` persisting the compat-feed high-water mark and active step-downs.
 pub const COMPAT_FEED_STATE_FILE: &str = "compat-feed.json";
 const COMPAT_FEED_STATE_SCHEMA: u16 = 1;
+/// Refused bot bindings remembered so that each is a warning only once.
+const MAX_REFUSED_BOT_WARNINGS: usize = 64;
 static COMPAT_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Capabilities a declarative descriptor connector may ever claim (no context, no forks).
@@ -289,6 +291,9 @@ pub struct ConnectorHost {
     last_discovered: Mutex<BTreeMap<String, Vec<Candidate>>>,
     /// Where each managed bot's shims run. The bot connector itself cannot know.
     bot_cwds: RwLock<BTreeMap<String, BotDir>>,
+    /// Bot bindings already warned about, oldest first: process, its start time, and the reason. A
+    /// misconfigured shim reconnects for as long as it lives.
+    refused_bot_warnings: Mutex<VecDeque<(Pid, u64, &'static str)>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -448,6 +453,7 @@ impl ConnectorHost {
             changes,
             last_discovered: Mutex::new(BTreeMap::new()),
             bot_cwds: RwLock::new(BTreeMap::new()),
+            refused_bot_warnings: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -458,6 +464,37 @@ impl ConnectorHost {
             && read(&self.slots)
                 .iter()
                 .any(|s| s.id == BOT_CONNECTOR_ID && !s.step_down.disable_connector)
+    }
+
+    /// Logs that `pid` got no bot: a warning the first time for this process and reason, detail
+    /// after that.
+    fn log_refused_bot(
+        &self,
+        pid: Pid,
+        why: &'static str,
+        slug: Option<&str>,
+        error: Option<&BotError>,
+    ) {
+        let info = self.env.processes.info(pid);
+        let key = (pid, info.as_ref().map_or(0, |p| p.started_at_ms), why);
+        let caller_kind = managed::caller_label(info.as_ref());
+        let error = error.map(tracing::field::display);
+        let first = {
+            let mut warned = lock(&self.refused_bot_warnings);
+            let first = !warned.contains(&key);
+            if first {
+                if warned.len() >= MAX_REFUSED_BOT_WARNINGS {
+                    warned.pop_front();
+                }
+                warned.push_back(key);
+            }
+            first
+        };
+        if first {
+            tracing::warn!(pid = pid.0, caller_kind, slug, error, %why, "not binding this process to a bot");
+        } else {
+            tracing::debug!(pid = pid.0, caller_kind, slug, error, %why, "still not binding this process to a bot");
+        }
     }
 
     /// Remembers where `slug`'s shim runs, as the kernel reports it, or as the shim says when the
@@ -1501,8 +1538,19 @@ impl Endpoints for ConnectorHost {
             );
             match claim {
                 BotClaim::NotABot => {}
+                BotClaim::UnscopedCli => {
+                    tracing::debug!(
+                        pid = pid.0,
+                        "multi-bot CLI call without --grokbot; leaving unbound"
+                    );
+                    return None;
+                }
                 BotClaim::Refused(why) => {
-                    tracing::warn!(pid = pid.0, %why, "not binding this process to a bot");
+                    self.log_refused_bot(pid, why, None, None);
+                    return None;
+                }
+                BotClaim::Failed { why, error } => {
+                    self.log_refused_bot(pid, why, None, Some(&error));
                     return None;
                 }
                 BotClaim::Bot {
@@ -1516,7 +1564,16 @@ impl Endpoints for ConnectorHost {
                     if moved || self.endpoint(&id).is_none() {
                         self.refresh().await;
                     }
-                    return self.endpoint(&id).map(|ep| ep.id);
+                    let bound = self.endpoint(&id).map(|ep| ep.id);
+                    if bound.is_none() {
+                        self.log_refused_bot(
+                            pid,
+                            "registered bot endpoint missing after refresh; failing closed",
+                            Some(&slug),
+                            None,
+                        );
+                    }
+                    return bound;
                 }
             }
         }

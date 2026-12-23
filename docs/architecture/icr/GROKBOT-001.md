@@ -51,6 +51,26 @@ Bots share a user, so only the `--grokbot=<name>` in each bot's MCP configuratio
 
 Without the flag, a shim is accepted while at most one bot is registered. With two or more it is refused.
 
+How a caller outside any coding harness or desktop host is classified (`crates/connector-host/src/managed.rs`):
+
+| Caller | Result |
+| --- | --- |
+| `agentchat-mcp` naming a bot, also when its file was replaced or renamed (`(deleted)`, `.old`, `.bak`, `.tmp`) or only its process name is recognizable | that bot |
+| Any other binary that carries `--grokbot` | refused, so a renamed shim fails loudly instead of reading a new `ep_mcp_` session's empty inbox forever |
+| `agentchat` without a name beside two or more bots (`status`, `doctor`, `update`, plain `inbox`, ...) | unbound, logged at `DEBUG`. Nothing is wrong: these commands are about the whole machine |
+| Flagless `agentchat-mcp` beside two or more bots, a malformed or contradictory `--grokbot`, `inbox --grokbot=<unknown>`, an unreadable command line or bot list | refused |
+| A registered bot whose session is missing even after a refresh | refused |
+
+A refusal binds the caller to nothing. It is a `WARN` once per process (`pid` and start time) and reason, then `DEBUG`, because a misconfigured shim reconnects for as long as it lives. The daemon remembers the latest 64.
+
+## A Bot Without a Webhook
+
+A bot between turns has no loop of its own, and a stdio MCP server cannot start a turn, so only the webhook wakes it. The command line says so in the container and nowhere else:
+
+- `agentchat grokbot add` still registers the bot and exits 0, then prints a `WARNING` with the exact `set-webhook` command, also for a bot that already exists. A bot with a working webhook gets a one-line confirmation instead.
+- `agentchat grokbot status` marks the bot `WARNING`, and `agentchat doctor` fails its `grokbot_bot` check until a webhook is set. A damaged webhook is treated the same way. `clear-webhook` says what was lost.
+- `agentchat grokbot list` stays one bot name per line for scripts.
+
 ## Compatibility
 
 - An older `agentchat-mcp` ignores `--grokbot=<name>` with a warning (U11).

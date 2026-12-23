@@ -283,6 +283,54 @@ fn process(node: &Node, pid: u32, parent: Option<u32>, cmdline: &[&str]) {
     );
 }
 
+/// Log lines of the connector host, kept per thread. Each `#[tokio::test]` stays on one thread, so
+/// tests running side by side do not mix.
+mod host_logs {
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    thread_local! {
+        static WRITTEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            WRITTEN.with_borrow_mut(|w| w.extend_from_slice(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn start() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_env_filter("agentchat_connector_host=debug")
+                .with_ansi(false)
+                .with_writer(|| ThreadLog)
+                .init();
+            // Another test may already have run into an event while nobody listened.
+            tracing::callsite::rebuild_interest_cache();
+        });
+        WRITTEN.take();
+    }
+
+    /// Warnings and errors since the last call.
+    pub fn take_warnings() -> Vec<String> {
+        String::from_utf8(WRITTEN.take())
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(" WARN ") || l.contains(" ERROR "))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 /// The command line as a scheduled check runs it: no terminal, no MCP capabilities.
 fn cli(bot: &Caller) -> Caller {
     Caller {
@@ -364,6 +412,51 @@ async fn two_bots_in_one_container_never_see_each_others_messages() {
 
     // A third shim that does not say whose it is gets nothing at all.
     assert!(machine.shim(103, 10, &[]).await.is_none());
+}
+
+#[tokio::test]
+async fn ordinary_commands_beside_two_bots_log_no_warning_and_an_updated_shim_keeps_its_bot() {
+    let world = World::new();
+    let machine = Machine::start(&world, "Box", RuntimeProfile::Grokbot).await;
+    let it = machine.shim(100, 10, &["--grokbot=it-bot"]).await.unwrap();
+    machine.shim(101, 10, &["--grokbot=lead"]).await.unwrap();
+    let bind = async |pid| {
+        machine
+            .host
+            .bind_client(Some(Pid(pid)), &ShimContext::default())
+            .await
+    };
+
+    host_logs::start();
+    for (pid, args) in [
+        (200, &["agentchat", "status"][..]),
+        (201, &["agentchat", "doctor"]),
+        (202, &["agentchat", "grokbot", "status"]),
+        (203, &["agentchat", "inbox"]),
+    ] {
+        process(&machine.node, pid, Some(10), args);
+        assert_eq!(bind(pid).await, None, "{args:?}");
+    }
+    assert_eq!(host_logs::take_warnings(), Vec::<String>::new());
+    // A shim that does not say whose it is stays a warning, once.
+    for _ in 0..3 {
+        assert!(machine.shim(300, 10, &[]).await.is_none());
+    }
+    assert_eq!(host_logs::take_warnings().len(), 1);
+    let sessions = machine.host.list().await;
+    assert!(
+        sessions.iter().all(|s| s.id.0.starts_with("ep_grokbot_")),
+        "{sessions:?}"
+    );
+
+    // An update replaced the file under a shim that keeps running.
+    let mut info = machine.node.processes.info(Pid(100)).unwrap();
+    info.exe = Some("/home/bot/.local/bin/agentchat-mcp (deleted)".into());
+    machine.node.processes.insert(info, BTreeMap::new());
+    let again = bind(100).await;
+    assert_eq!(again, it.endpoint);
+    assert!(again.unwrap().0.starts_with("ep_grokbot_it-bot_"));
+    assert_eq!(host_logs::take_warnings(), Vec::<String>::new());
 }
 
 #[tokio::test]
