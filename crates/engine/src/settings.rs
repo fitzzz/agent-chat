@@ -234,6 +234,15 @@ pub(crate) fn validate_server_url(raw: &str) -> Result<(String, bool), EngineErr
     Ok((normalized, scheme_lc == "http"))
 }
 
+pub(crate) const fn human_mode_label(mode: AnsweringMode) -> &'static str {
+    match mode {
+        AnsweringMode::LiveReadOnly => "Auto-reply",
+        AnsweringMode::AskMeFirst => "Ask me first",
+        AnsweringMode::SharedContextOnly => "Shared files only",
+        AnsweringMode::ReadOnlySideHelper => "Silent side-helper",
+    }
+}
+
 impl Engine {
     /// `share.set_mode` / view `SetAnsweringMode`. Narrowing applies immediately from anywhere
     /// and cancels wider in-flight jobs (BindingGeneration); widening requires local authority.
@@ -881,8 +890,9 @@ impl Engine {
                                 mode: payload.mode,
                             },
                             format!(
-                                "Web request: let {} answer in {:?}",
-                                session.title, payload.mode
+                                "Web request: let {} answer in {}",
+                                session.title,
+                                human_mode_label(payload.mode)
                             ),
                         );
                     }
@@ -2005,6 +2015,20 @@ mod tests {
         assert_eq!(
             engine.state().server_url.as_deref(),
             Some("https://chat.test")
+        );
+    }
+
+    #[test]
+    fn human_mode_label_formats_every_answering_mode_for_humans() {
+        assert_eq!(human_mode_label(AnsweringMode::LiveReadOnly), "Auto-reply");
+        assert_eq!(human_mode_label(AnsweringMode::AskMeFirst), "Ask me first");
+        assert_eq!(
+            human_mode_label(AnsweringMode::SharedContextOnly),
+            "Shared files only"
+        );
+        assert_eq!(
+            human_mode_label(AnsweringMode::ReadOnlySideHelper),
+            "Silent side-helper"
         );
     }
 }

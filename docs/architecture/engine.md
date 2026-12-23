@@ -59,7 +59,7 @@ Records retry with jittered exponential backoff (5 s initial base doubling per r
 
 ## Sharing and `#fragment` key pinning (`share.rs`)
 
-1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper` or widen an already-shared session's mode, and the repository policy can only clamp the mode down. The owner:
+1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper` or widen `shared_paths` on an existing session, and `share_session` is blocked during any tainted or peer-triggered/confined turn; on a clean local human turn (non-managed-bot endpoint with no active delegated turn), an MCP shim may switch an existing session's answering mode (such as `AskMeFirst -> LiveReadOnly` / Auto-reply) when the user explicitly requests it, and repository policy can only clamp the mode down. The owner:
    - generates a random `k`;
    - seals the `ShareDescriptor` with `k_desc` (AES-256-GCM, WebCrypto compatible);
    - sends only `redeem_verifier = SHA-256(t_redeem)` to the directory;

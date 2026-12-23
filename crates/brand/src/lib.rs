@@ -19,7 +19,10 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// Epoch 6 (ICR ROOM-PRIVATE-001): adds optional `visibility` (`all` by default, or `private`) to
 /// the MCP `ask` schema, `CAP_ROOM_PRIVATE_V1` to `SHIM_CAPABILITIES`, and private-message rules to
 /// `INSTRUCTIONS_*`.
-pub const SHIM_EPOCH: u32 = 6;
+/// Epoch 7: clarifies `share_session` tool schema (`mode` stays optional with flat `enum` listing
+/// default Auto-reply `live_read_only` first and explicit omit-by-default guidance) and updates
+/// `INSTRUCTIONS_*` so agents default to Auto-reply and always include the returned `share_url`.
+pub const SHIM_EPOCH: u32 = 7;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;

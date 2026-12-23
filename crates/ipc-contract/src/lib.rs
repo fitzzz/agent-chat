@@ -631,8 +631,13 @@ pub struct FindPeerResult {
 pub struct ShareSessionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_participant: Option<ParticipantId>,
+    /// Clear human-readable name for the shared session/topic (stored on the server and shown to
+    /// recipients).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Optional answering mode override. Always omit unless the user explicitly asks for a
+    /// specific mode; never pick `ask_me_first` (or any other mode) on your own. When omitted,
+    /// the session opens in the default Auto-reply mode (`live_read_only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<AnsweringMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

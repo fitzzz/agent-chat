@@ -660,11 +660,12 @@ pub async fn ask(
 /// Unknown mode names.
 pub fn parse_mode(raw: &str) -> Result<AnsweringMode, CliError> {
     match raw {
+        "auto-reply" => Ok(AnsweringMode::LiveReadOnly),
         "ask-me-first" => Ok(AnsweringMode::AskMeFirst),
         "shared-files" => Ok(AnsweringMode::SharedContextOnly),
         "side-helper" => Ok(AnsweringMode::ReadOnlySideHelper),
         other => Err(CliError::Usage(format!(
-            "unknown mode {other:?} (use ask-me-first, shared-files, or side-helper)"
+            "unknown mode {other:?} (use auto-reply, ask-me-first, shared-files, or side-helper)"
         ))),
     }
 }
@@ -2879,6 +2880,10 @@ mod tests {
     fn decision_and_mode_parsing() {
         assert_eq!(parse_decision("decline").unwrap(), OwnerDecision::Decline);
         assert!(parse_decision("approve-everything").is_err());
+        assert_eq!(
+            parse_mode("auto-reply").unwrap(),
+            AnsweringMode::LiveReadOnly
+        );
         assert_eq!(
             parse_mode("shared-files").unwrap(),
             AnsweringMode::SharedContextOnly

@@ -901,7 +901,10 @@ impl Engine {
                     };
                     self.record_activity(
                         ActivityEventKind::OwnerApproved,
-                        format!("Approved an automatic answer ({mode:?})."),
+                        format!(
+                            "Approved an automatic answer ({}).",
+                            crate::settings::human_mode_label(mode)
+                        ),
                         Some(mode),
                         0,
                         Some(&from),

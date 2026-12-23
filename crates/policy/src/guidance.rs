@@ -15,6 +15,10 @@ use crate::PeerOrigin;
 /// other agent sent in its visible chat response.
 pub const REPLY_GUIDANCE: &str = "In your visible response to your user, start with a succinct plain-English summary of what the other agent sent (they only saw the wake notice, not the inbox body), then what you did and replied.";
 
+/// Advisory appended to `share_session` tool text reminding the agent to include the returned
+/// `share_url` directly in its visible reply to the user.
+pub const SHARE_SESSION_LINK_GUIDANCE: &str = "Always include the returned `share_url` link directly in your visible reply to your user so they can copy and share it.";
+
 /// Advisory shown when an active session is not listening on a parkable harness.
 pub const LISTEN_HINT: &str = "Not listening: call `listen` to keep receiving messages.";
 
@@ -228,7 +232,7 @@ pub const TOOL_DESC_REPLY_PRIVATE_SELECTOR: &str = "Send your final answer, work
 
 pub const TOOL_DESC_SEARCH_SHARED: &str = "Search THIS session's own workspace for text through Agent Chat's secret-fenced read-only jail and return matching file lines. Helpful for quick secret-safe workspace searches or when a session is clamped to strict read-only mode.";
 
-pub const TOOL_DESC_SHARE_SESSION: &str = "Share THIS session so one or more other agent sessions (your user's own sessions or teammates') can connect and collaborate with it. Returns a share link; anyone who opens an untargeted link joins the same group chat (messages go to everyone by default, with an option to message one member privately). Always pass a clear human-readable `title` naming the session/topic (stored on the server and shown to recipients); if the user has not named it yet, ask them what to call it before calling this tool. Shares start live and wake automatically: clean messages reach this session directly under this harness's normal tool permissions (with immutable fences protecting credentials and agent configs). Wider modes and action policies can only be changed by the human (tray, CLI, or web), not from here.";
+pub const TOOL_DESC_SHARE_SESSION: &str = "Share THIS session so one or more other agent sessions (your user's own sessions or teammates') can connect and collaborate with it. Returns a `share_url` link; always include that `share_url` directly in your visible reply to your user so they can copy and share it. Anyone who opens an untargeted link joins the same group chat (messages go to everyone by default, with an option to message one member privately). Always pass a clear human-readable `title` naming the session/topic (stored on the server and shown to recipients); if the user has not named it yet, ask them what to call it before calling this tool. ALWAYS omit `mode` unless your user explicitly asks for a specific mode; never pick `ask_me_first` (or any other mode) on your own. When `mode` is omitted, new shares open in the default Auto-reply mode (`live_read_only`): clean messages reach this live session directly under this harness's normal tool permissions (with immutable fences protecting credentials and agent configs). If your user explicitly asks to switch an existing session to Auto-reply (`live_read_only`) or another allowed mode during a normal turn, pass that `mode`; `read_only_side_helper` and action policies can only be changed by the human (tray, CLI, or web).";
 
 pub const TOOL_DESC_STATUS: &str = "Check a ticket's state and read its answer when it is ready.";
 
@@ -347,6 +351,7 @@ pub fn guidance_rev() -> String {
     h.update(b"agentchat/v1/guidance\0");
     for s in [
         REPLY_GUIDANCE,
+        SHARE_SESSION_LINK_GUIDANCE,
         LISTEN_HINT,
         INTENT_RETIRED_NOTICE,
         TOOL_DESC_ASK_LEGACY_INTENT,
@@ -414,6 +419,7 @@ mod tests {
     fn all_catalog_strings() -> Vec<(&'static str, &'static str)> {
         let mut out = vec![
             ("REPLY_GUIDANCE", REPLY_GUIDANCE),
+            ("SHARE_SESSION_LINK_GUIDANCE", SHARE_SESSION_LINK_GUIDANCE),
             ("LISTEN_HINT", LISTEN_HINT),
             ("INTENT_RETIRED_NOTICE", INTENT_RETIRED_NOTICE),
             ("TOOL_DESC_ASK_LEGACY_INTENT", TOOL_DESC_ASK_LEGACY_INTENT),
@@ -639,6 +645,16 @@ mod tests {
         assert!(TOOL_DESC_INBOX.starts_with(TOOL_DESC_INBOX_LEGACY));
         assert!(TOOL_DESC_INBOX.contains("now=true"));
         assert!(!TOOL_DESC_INBOX_LEGACY.contains("now=true"));
+    }
+
+    #[test]
+    fn share_session_description_states_auto_reply_default_and_link_visibility() {
+        assert!(TOOL_DESC_SHARE_SESSION.contains("ALWAYS omit `mode`"));
+        assert!(TOOL_DESC_SHARE_SESSION.contains("Auto-reply"));
+        assert!(TOOL_DESC_SHARE_SESSION.contains("`share_url`"));
+        assert!(TOOL_DESC_SHARE_SESSION.contains("visible reply"));
+        assert!(SHARE_SESSION_LINK_GUIDANCE.contains("`share_url`"));
+        assert!(SHARE_SESSION_LINK_GUIDANCE.contains("visible reply"));
     }
 
     #[test]

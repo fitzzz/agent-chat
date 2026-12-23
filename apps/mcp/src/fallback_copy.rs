@@ -10,6 +10,7 @@ use agentchat_ipc_contract::GuidanceBundle;
 use agentchat_policy::guidance;
 
 pub const REPLY_GUIDANCE: &str = guidance::REPLY_GUIDANCE;
+pub const SHARE_SESSION_LINK_GUIDANCE: &str = guidance::SHARE_SESSION_LINK_GUIDANCE;
 pub const LISTEN_HINT: &str = guidance::LISTEN_HINT;
 pub const PREAMBLE_OWN_OPEN: &str = guidance::PREAMBLE_OWN_OPEN;
 pub const PREAMBLE_OWN_CLOSED: &str = guidance::PREAMBLE_OWN_CLOSED;
@@ -58,6 +59,10 @@ mod tests {
     fn fallback_copy_equals_ring0_policy_guidance_catalog() {
         let bundle = fallback_guidance_bundle();
         assert_eq!(bundle.reply_guidance, guidance::REPLY_GUIDANCE);
+        assert_eq!(
+            SHARE_SESSION_LINK_GUIDANCE,
+            guidance::SHARE_SESSION_LINK_GUIDANCE
+        );
         assert_eq!(bundle.listen_hint, guidance::LISTEN_HINT);
         assert_eq!(bundle.preamble_own_open, guidance::PREAMBLE_OWN_OPEN);
         assert_eq!(bundle.preamble_own_closed, guidance::PREAMBLE_OWN_CLOSED);

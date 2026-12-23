@@ -152,7 +152,7 @@ enum Command {
     Share {
         #[arg(long)]
         title: Option<String>,
-        /// ask-me-first | shared-files | side-helper
+        /// auto-reply (default) | ask-me-first | shared-files | side-helper
         #[arg(long)]
         mode: Option<String>,
         /// Paths the teammate's agent may read (repeatable).

@@ -84,7 +84,10 @@ impl Engine {
         for a in &self.inner.answerers {
             let readiness = a.readiness().await;
             if !matches!(readiness, Readiness::Ready) {
-                problems.push(format!("{:?} answerer not ready", a.mode()));
+                problems.push(format!(
+                    "{} answerer not ready",
+                    crate::settings::human_mode_label(a.mode())
+                ));
             }
             answerers.push((a.mode(), readiness));
         }

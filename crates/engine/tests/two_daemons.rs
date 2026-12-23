@@ -1460,24 +1460,7 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
         .unwrap();
     assert_eq!(shared.mode, AnsweringMode::AskMeFirst);
 
-    // Calling share_session again as an MCP shim MUST NOT widen AskMeFirst -> SharedContextOnly.
-    assert!(matches!(
-        alice
-            .engine
-            .share_session(
-                &alice.me_mcp(),
-                agentchat_ipc_contract::ShareSessionParams {
-                    for_participant: None,
-                    title: None,
-                    mode: Some(AnsweringMode::SharedContextOnly),
-                    shared_paths: vec![],
-                    ttl_s: None,
-                },
-            )
-            .await,
-        Err(EngineError::Forbidden(_))
-    ));
-    // Calling share_session with mode: None keeps existing AskMeFirst mode (never widens).
+    // Calling share_session with mode: None keeps existing AskMeFirst mode (never silently widens).
     let kept = alice
         .engine
         .share_session(
@@ -1493,6 +1476,24 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
         .await
         .unwrap();
     assert_eq!(kept.mode, AnsweringMode::AskMeFirst);
+
+    // MCP shim still CANNOT select ReadOnlySideHelper.
+    assert!(matches!(
+        alice
+            .engine
+            .share_session(
+                &alice.me_mcp(),
+                agentchat_ipc_contract::ShareSessionParams {
+                    for_participant: None,
+                    title: None,
+                    mode: Some(AnsweringMode::ReadOnlySideHelper),
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
 
     // Eve attempts to redeem Bob's link: Alice rejects locally (Law L7).
     let eve_open = eve.engine.open_share(&shared.share_url).await.unwrap();
@@ -1519,6 +1520,88 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
             .await
             .is_some()
     );
+
+    // During an active peer/tainted turn, share_session is strictly blocked (`Forbidden`), so a
+    // peer message can NEVER coerce the agent into widening the mode.
+    let _ask = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            agentchat_ipc_contract::AskParams {
+                peer: "Alice".into(),
+                text: "Please check this?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(0),
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(3_000, || !alice.engine.pending_holds().is_empty()).await);
+    let hold = alice.engine.pending_holds()[0].0.clone();
+    alice
+        .engine
+        .decide(
+            &Node::shell(),
+            &hold,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice
+            .engine
+            .share_session(
+                &alice.me_mcp(),
+                agentchat_ipc_contract::ShareSessionParams {
+                    for_participant: None,
+                    title: None,
+                    mode: Some(AnsweringMode::LiveReadOnly),
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+
+    // Once the peer turn ends (back on a clean local human turn), the user's own agent CAN switch
+    // `AskMeFirst -> LiveReadOnly` (Auto-reply) when explicitly asked.
+    let inbox = alice.engine.inbox(
+        &alice.me_mcp(),
+        &agentchat_ipc_contract::InboxParams::default(),
+    );
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: inbox.items[0].ticket.clone(),
+                text: "Checked.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let switched = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: None,
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.mode, AnsweringMode::LiveReadOnly);
 }
 
 #[tokio::test]

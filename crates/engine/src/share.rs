@@ -203,13 +203,25 @@ impl Engine {
             (None, Some(cur)) => cur,
             (None, None) => AnsweringMode::DEFAULT_SHARED,
         };
-        if (requested == AnsweringMode::ReadOnlySideHelper
-            && prev_mode != Some(AnsweringMode::ReadOnlySideHelper))
-            || prev_mode.is_some_and(|cur| requested > cur)
+        if requested == AnsweringMode::ReadOnlySideHelper
+            && prev_mode != Some(AnsweringMode::ReadOnlySideHelper)
         {
             if !caller.is_local_human() {
                 return Err(EngineError::Forbidden(
-                    "agents cannot select ReadOnlySideHelper or widen the answering mode; widen from the tray or a local prompt"
+                    "agents cannot select ReadOnlySideHelper; widen from the tray or a local prompt"
+                        .to_string(),
+                ));
+            }
+            self.refuse_widening_during_delegated_turn()?;
+        } else if prev_mode.is_some_and(|cur| requested > cur) {
+            // Clean local human turns (never peer/confined/tainted turns, checked above, and never
+            // managed bot endpoints) may change this session's mode when the user explicitly asks
+            // (for example switching `AskMeFirst` back to `LiveReadOnly` / Auto-reply).
+            let clean_human_mcp_turn = caller.kind == ClientKind::McpShim
+                && !crate::live::is_managed_bot_endpoint(&endpoint_id);
+            if !caller.is_local_human() && !clean_human_mcp_turn {
+                return Err(EngineError::Forbidden(
+                    "agents cannot widen the answering mode; widen from the tray or a local prompt"
                         .to_string(),
                 ));
             }
