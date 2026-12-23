@@ -125,11 +125,22 @@ enum Command {
         json: bool,
     },
     /// Send a message to a connected teammate or group chat.
+    ///
+    /// In a group chat, everyone connected sees the message and any reply by default, even when
+    /// PEER names one member. Add `--private` to send it to that one member only.
     Ask {
-        /// Recipient name, handle, group title, or `everyone`.
+        /// Recipient name, handle, group title, or `everyone`. `private:<member>` is the same as
+        /// `--private <member>`.
         peer: String,
         /// Message text to send.
         text: String,
+        /// Send to exactly one group member: nobody else in the group is notified or can read the
+        /// message or its reply. Nothing is sent if the group can't keep it private.
+        #[arg(long, conflicts_with = "all")]
+        private: bool,
+        /// Let everyone in the group chat see the message and any reply (the default).
+        #[arg(long, conflicts_with = "private")]
+        all: bool,
         /// Optional seconds to wait inline for a reply (0 = fire and forget).
         #[arg(long)]
         wait_s: Option<u32>,
@@ -468,9 +479,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Ask {
             peer,
             text,
+            private,
+            all,
             wait_s,
             json,
-        } => commands::ask(&target()?, peer, text, wait_s, json).await,
+        } => {
+            let peer = commands::ask_recipient(peer, private, all)?;
+            commands::ask(&target()?, peer, text, wait_s, json).await
+        }
         Command::Share { title, mode, paths } => {
             let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
             commands::share(&target()?, title, mode, paths).await
@@ -823,10 +839,39 @@ mod tests {
             Command::Ask {
                 ref peer,
                 ref text,
+                private: false,
+                all: false,
                 wait_s: Some(5),
                 json: true,
             } if peer == "everyone" && text == "Let's plan"
         ));
+        let ask_flags = |args: &[&str]| {
+            let args = ["agentchat", "ask"].iter().chain(args).copied();
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Command::Ask {
+                    peer,
+                    text,
+                    private,
+                    all,
+                    ..
+                }) => {
+                    assert_eq!((peer.as_str(), text.as_str()), ("Kris", "hi"));
+                    Ok((private, all))
+                }
+                Ok(other) => panic!("not an ask: {other:?}"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(ask_flags(&["Kris", "hi"]), Ok((false, false)));
+        assert_eq!(ask_flags(&["--all", "Kris", "hi"]), Ok((false, true)));
+        assert_eq!(ask_flags(&["--private", "Kris", "hi"]), Ok((true, false)));
+        assert_eq!(ask_flags(&["Kris", "hi", "--private"]), Ok((true, false)));
+        for both in [["--all", "--private"], ["--private", "--all"]] {
+            assert_eq!(
+                ask_flags(&[both[0], both[1], "Kris", "hi"]),
+                Err(clap::error::ErrorKind::ArgumentConflict)
+            );
+        }
         let update_cmd = Cli::try_parse_from([
             "agentchat",
             "update",

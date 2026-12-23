@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    CAP_MESSAGE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams, IPC_VERSION, ShimContext,
+    CAP_MESSAGE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams, HelloResult,
+    IPC_VERSION, ShimContext,
 };
 use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
 use agentchat_platform_portable::{
@@ -18,6 +19,10 @@ use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 use crate::CliError;
 use crate::grokbot::is_hinted;
 use crate::update::manifest::{InstallReceipt, SUPERVISOR_ON_DEMAND};
+
+/// Client understands private 1-member group messages (ICR ROOM-PRIVATE-001).
+// INTEGRATION(WP-1+3): import CAP_ROOM_PRIVATE_V1 from agentchat_ipc_contract.
+pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
@@ -172,13 +177,18 @@ impl ConnectAttemptError {
     }
 }
 
-/// Build & capability metadata advertised by `agentchat` CLI on `daemon.hello` (ICR GROUP-CHAT-001).
+/// Build & capability metadata advertised by `agentchat` CLI on `daemon.hello` (ICRs GROUP-CHAT-001
+/// and ROOM-PRIVATE-001).
 #[must_use]
 pub fn cli_client_build() -> ClientBuildInfo {
     ClientBuildInfo {
         release: agentchat_brand::RELEASE_VERSION.to_string(),
         shim_epoch: agentchat_brand::SHIM_EPOCH,
-        capabilities: vec![CAP_MESSAGE_V1.to_string(), CAP_ROOM_V1.to_string()],
+        capabilities: vec![
+            CAP_MESSAGE_V1.to_string(),
+            CAP_ROOM_V1.to_string(),
+            CAP_ROOM_PRIVATE_V1.to_string(),
+        ],
     }
 }
 
@@ -186,7 +196,7 @@ async fn connect_attempt_with_json_tty(
     target: &Target,
     popup_token: Option<String>,
     json_stdout: bool,
-) -> Result<DaemonClient, ConnectAttemptError> {
+) -> Result<(DaemonClient, HelloResult), ConnectAttemptError> {
     let (client, cookie) = connect_and_cookie(target)
         .await
         .map_err(ConnectAttemptError::Unreachable)?;
@@ -195,7 +205,7 @@ async fn connect_attempt_with_json_tty(
     } else {
         ClientKind::Cli
     };
-    client
+    let hello = client
         .hello_with(&HelloParams {
             client: client_kind,
             ipc_version: IPC_VERSION,
@@ -213,7 +223,7 @@ async fn connect_attempt_with_json_tty(
             }
             other => ConnectAttemptError::Unreachable(CliError::Daemon(other.to_string())),
         })?;
-    Ok(client)
+    Ok((client, hello))
 }
 
 /// Connects and handshakes with a daemon that is already running; never starts one. For the
@@ -224,6 +234,7 @@ async fn connect_attempt_with_json_tty(
 pub async fn connect_existing(target: &Target) -> Result<DaemonClient, CliError> {
     connect_attempt_with_json_tty(target, None, false)
         .await
+        .map(|(client, _)| client)
         .map_err(ConnectAttemptError::into_cli)
 }
 
@@ -239,6 +250,18 @@ pub async fn connect(
     connect_with_json_tty(target, popup_token, false).await
 }
 
+/// Like [`connect`], also returning the daemon's `HelloResult` so the caller can check what the
+/// daemon behind this very connection supports before sending it anything.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_with_hello(
+    target: &Target,
+    popup_token: Option<String>,
+) -> Result<(DaemonClient, HelloResult), CliError> {
+    connect_with(target, popup_token, false, &resolve_daemon_bin()).await
+}
+
 /// Like [`connect`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
 ///
 /// # Errors
@@ -248,7 +271,9 @@ pub async fn connect_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
-    connect_with(target, popup_token, json_stdout, &resolve_daemon_bin()).await
+    connect_with(target, popup_token, json_stdout, &resolve_daemon_bin())
+        .await
+        .map(|(client, _)| client)
 }
 
 async fn connect_with(
@@ -256,7 +281,7 @@ async fn connect_with(
     popup_token: Option<String>,
     json_stdout: bool,
     daemon_bin: &Path,
-) -> Result<DaemonClient, CliError> {
+) -> Result<(DaemonClient, HelloResult), CliError> {
     // Only the daemon that issued a popup token knows it, so starting another one is no use.
     if popup_token.is_none() && !target.explicit_endpoint && starts_on_demand(&target.paths) {
         return connect_or_start_with(target, None, json_stdout, daemon_bin).await;
@@ -402,7 +427,9 @@ pub async fn connect_or_start_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
-    connect_or_start_with(target, popup_token, json_stdout, &resolve_daemon_bin()).await
+    connect_or_start_with(target, popup_token, json_stdout, &resolve_daemon_bin())
+        .await
+        .map(|(client, _)| client)
 }
 
 async fn connect_or_start_with(
@@ -410,9 +437,9 @@ async fn connect_or_start_with(
     popup_token: Option<String>,
     json_stdout: bool,
     daemon_bin: &Path,
-) -> Result<DaemonClient, CliError> {
+) -> Result<(DaemonClient, HelloResult), CliError> {
     match connect_attempt_with_json_tty(target, popup_token.clone(), json_stdout).await {
-        Ok(client) => return Ok(client),
+        Ok(connected) => return Ok(connected),
         Err(ConnectAttemptError::Rejected(err)) => return Err(err),
         Err(ConnectAttemptError::Unreachable(err)) => {
             if target.explicit_endpoint {
@@ -451,7 +478,7 @@ async fn connect_or_start_with(
             explicit_endpoint: false,
         };
         match connect_attempt_with_json_tty(&refreshed, popup_token.clone(), json_stdout).await {
-            Ok(client) => return Ok(client),
+            Ok(connected) => return Ok(connected),
             Err(ConnectAttemptError::Rejected(err)) => return Err(err),
             Err(ConnectAttemptError::Unreachable(e)) => last_err = Some(e),
         }
@@ -1042,7 +1069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_handshake_advertises_cap_room_v1_in_client_build() {
+    async fn cli_handshake_advertises_room_capabilities_in_client_build() {
         use agentchat_platform_api::LocalIpc as _;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -1050,6 +1077,7 @@ mod tests {
         assert_eq!(build.shim_epoch, agentchat_brand::SHIM_EPOCH);
         assert!(build.capabilities.iter().any(|c| c == CAP_ROOM_V1));
         assert!(build.capabilities.iter().any(|c| c == CAP_MESSAGE_V1));
+        assert!(build.capabilities.iter().any(|c| c == "room_private_v1"));
 
         let dir = tempfile::tempdir().unwrap();
         let endpoint = dir
@@ -1067,7 +1095,18 @@ mod tests {
             let resp = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": req["id"],
-                "result": { "ipc_version": 1, "view_contract": 1 }
+                "result": {
+                    "ipc_version": 1,
+                    "view_contract": 1,
+                    "daemon_build": {
+                        "release": "0.143",
+                        "boot_id": "boot",
+                        "shim_epoch": 5,
+                        "min_recommended_shim_epoch": 1,
+                        "min_required_shim_epoch": 0,
+                        "guidance_rev": "rev"
+                    }
+                }
             });
             w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
             w.flush().await.unwrap();
@@ -1080,7 +1119,8 @@ mod tests {
             cookie: Some("aa".repeat(32)),
             explicit_endpoint: true,
         };
-        let _client = connect(&target, None).await.unwrap();
+        let (_client, result) = connect_with_hello(&target, None).await.unwrap();
+        assert_eq!(result.daemon_build.map(|b| b.shim_epoch), Some(5));
         let hello = server.await.unwrap();
         assert_eq!(hello["method"], "daemon.hello");
         let caps = hello["params"]["client_build"]["capabilities"]
@@ -1089,6 +1129,10 @@ mod tests {
         assert!(
             caps.iter().any(|c| c == CAP_ROOM_V1),
             "CLI handshake must advertise CAP_ROOM_V1: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|c| c == CAP_ROOM_PRIVATE_V1),
+            "CLI handshake must advertise CAP_ROOM_PRIVATE_V1: {caps:?}"
         );
         assert_eq!(
             hello["params"]["client_build"]["shim_epoch"],
