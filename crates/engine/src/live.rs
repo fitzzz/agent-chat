@@ -35,8 +35,8 @@ use agentchat_policy::confine::{
     HarnessKind, ReadScope, evaluate_tool_with_scope, extract_hook_tool, is_read_tool, tool_paths,
 };
 use agentchat_policy::{
-    Cleared, GuardStatus, HoldReason, InboundDelivery, OwnerDecision, PeerOrigin, authorize_action,
-    build_doorbell,
+    Cleared, GuardStatus, HoldReason, InboundDelivery, InboxItemKind, OwnerDecision, PeerOrigin,
+    authorize_action, build_doorbell,
 };
 use agentchat_ports::{DirectoryError, EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
@@ -340,7 +340,11 @@ pub(crate) fn live_entry_visible(
         LiveFilter::OnlyTicket(tk) => &entry.item.ticket == tk,
         LiveFilter::SamePeer(route) => {
             if let Some(ref er) = entry_route {
+                // A turn may narrow to a private ask, so it may also read that ask's answer. A new
+                // private request stays queued until the turn ends.
                 er == route
+                    || (entry.item.item_kind == Some(InboxItemKind::Reply)
+                        && route.permits_outbound(er))
             } else if let Some(p) = &entry.private_room {
                 p.route_key() == *route
             } else if let (Some(h), Some(s)) = (&entry.room_host, &entry.room_session) {
@@ -414,6 +418,73 @@ fn allow() -> Value {
 
 fn block(reason: &str) -> Value {
     json!({ "decision": "block", "reason": reason })
+}
+
+/// Argument names agents guess for privacy, lowercase without separators. None is a real `ask`
+/// argument, so a shim that predates `visibility` drops them silently.
+const GUESSED_PRIVACY_ARGS: &[&str] = &[
+    "audience",
+    "direct",
+    "directmessage",
+    "dm",
+    "isprivate",
+    "only",
+    "privacy",
+    "private",
+    "privatemessage",
+    "privateto",
+    "recipientonly",
+    "visibleto",
+    "whisper",
+];
+
+/// The `visibility` argument read the way the shim reads it: trimmed, in any case.
+fn is_private_visibility(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("private"))
+}
+
+fn is_agentchat_send_tool(tool_name: &str) -> bool {
+    ["agent-chat", "agentchat", "agent_chat"]
+        .iter()
+        .any(|server| {
+            tool_name
+                .strip_prefix("mcp")
+                .map(|rest| rest.trim_start_matches('_'))
+                .and_then(|rest| rest.strip_prefix(server))
+                .map(|rest| rest.trim_start_matches('_'))
+                .is_some_and(|tool| matches!(tool, "ask" | "message"))
+        })
+}
+
+/// `true` when an `ask` input requests privacy through an argument instead of the `private:`
+/// prefix in `peer`, which every shim passes through.
+fn asks_for_privacy_by_argument(input: &Value) -> bool {
+    let Some(args) = input.as_object() else {
+        return false;
+    };
+    let has_selector = args
+        .get("peer")
+        .and_then(Value::as_str)
+        .is_some_and(|peer| agentchat_ipc_contract::split_private_selector(peer).0);
+    !has_selector
+        && args.iter().any(|(key, value)| {
+            let key: String = key
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if key == "visibility" {
+                return is_private_visibility(value);
+            }
+            GUESSED_PRIVACY_ARGS.contains(&key.as_str())
+                && match value {
+                    Value::Null | Value::Bool(false) => false,
+                    Value::String(s) => !s.trim().is_empty(),
+                    _ => true,
+                }
+        })
 }
 
 fn normalized_basename(raw: &str) -> String {
@@ -3745,6 +3816,12 @@ impl Engine {
                 .last_user_input_hashes
                 .insert(endpoint.clone(), hash);
         }
+        // Applies with or without a peer turn: the user's own private message leaks the same way.
+        if is_pre_tool && self.old_shim_would_drop_privacy(endpoint, payload) {
+            return Some(block(
+                agentchat_policy::guidance::GROUP_PRIVATE_OLD_SHIM_BLOCKED,
+            ));
+        }
         let turn = self.confined_turn(endpoint)?;
         if is_prompt {
             self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
@@ -3860,6 +3937,30 @@ impl Engine {
         Some(self.confined_pre_tool_use(endpoint, turn, payload).await)
     }
 
+    /// `true` when this Agent Chat send asks for privacy with an argument that every connected
+    /// shim of `endpoint` would drop, posting the message to the whole group
+    /// (ICR ROOM-PRIVATE-001). With no shim on record there is nothing to judge, so it passes.
+    fn old_shim_would_drop_privacy(&self, endpoint: &EndpointId, payload: &Value) -> bool {
+        let (tool_name, input) = extract_hook_tool(payload);
+        if !is_agentchat_send_tool(&tool_name) || !asks_for_privacy_by_argument(&input) {
+            return false;
+        }
+        let st = self.state();
+        let mut shims = st
+            .connected_shims
+            .values()
+            .filter(|s| s.endpoint.as_ref() == Some(endpoint))
+            .peekable();
+        shims.peek().is_some()
+            && !shims.any(|s| {
+                s.client_build.as_ref().is_some_and(|b| {
+                    b.capabilities
+                        .iter()
+                        .any(|c| c == agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1)
+                })
+            })
+    }
+
     async fn confined_pre_tool_use(
         &self,
         endpoint: &EndpointId,
@@ -3936,7 +4037,9 @@ impl Engine {
             .get("thread")
             .and_then(Value::as_str)
             .and_then(|s| ThreadId::parse(s).ok());
-        let private = tool_input.get("visibility").and_then(Value::as_str) == Some("private");
+        let private = tool_input
+            .get("visibility")
+            .is_some_and(is_private_visibility);
         let same_peer_target = match tool_input.get("peer").and_then(Value::as_str) {
             Some(peer) => self
                 .resolve_peer_route_key(Some(endpoint), peer, thread_hint.as_ref(), private)
@@ -4376,11 +4479,26 @@ impl Engine {
     }
 
     /// Crossing-ask detection: an unreleased live request from `target_route` waits for `endpoint`.
+    /// Public and private traffic of one group count as the same conversation here, because either
+    /// can be what the other side is blocked on.
     pub(crate) fn has_crossing_request(
         &self,
         endpoint: &EndpointId,
         target_route: &PeerRouteKey,
     ) -> bool {
+        let related = |entry: &PeerRouteKey| {
+            entry == target_route
+                || matches!(
+                    (entry, target_route),
+                    (
+                        PeerRouteKey::Room { host, session },
+                        PeerRouteKey::RoomPrivate { host: h, session: s, .. },
+                    ) | (
+                        PeerRouteKey::RoomPrivate { host, session, .. },
+                        PeerRouteKey::Room { host: h, session: s },
+                    ) if host == h && session == s
+                )
+        };
         let me = self.me();
         let st = self.state();
         st.inbox.iter().any(|e| {
@@ -4389,7 +4507,7 @@ impl Engine {
                 && e.lease.is_none()
                 && !e.quiet_ride_along
                 && e.peer.as_ref().is_some_and(|p| {
-                    route_key_for_live_item(
+                    related(&route_key_for_live_item(
                         &me,
                         &st,
                         p,
@@ -4397,7 +4515,7 @@ impl Engine {
                         e.room_host.as_ref(),
                         e.room_session.as_ref(),
                         e.private_room.as_ref(),
-                    ) == *target_route
+                    ))
                 })
         })
     }

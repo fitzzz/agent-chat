@@ -565,11 +565,12 @@ async fn everyone_broadcast_reply_becomes_post_and_author_aware_repeat_digest() 
         Some(guidance::GROUP_POSTED_GUIDANCE)
     );
 
-    // Kris and Lum both receive optional group post with full attribution + PREAMBLE_GROUP_OPTIONAL.
+    // Kris and Lum both receive optional group post with full attribution + the optional
+    // preamble for shims without CAP_ROOM_PRIVATE_V1 (this harness's `room_v1` shim).
     let kris_batch = eventually_inbox_items(&kris, 40, |items| !items.is_empty()).await;
     assert_eq!(
         kris_batch.preamble_peer.as_deref(),
-        Some(guidance::PREAMBLE_GROUP_OPTIONAL)
+        Some(guidance::PREAMBLE_GROUP_OPTIONAL_SELECTOR)
     );
     let k_item = &kris_batch.items[0];
     assert_eq!(k_item.from_display, "@fitz (Fitz)");
@@ -686,7 +687,7 @@ async fn member_to_member_bridged_ticket_and_bystander_single_wake() {
     .await;
     assert_eq!(
         lum_batch.preamble_peer.as_deref(),
-        Some(guidance::PREAMBLE_GROUP_DIRECTED)
+        Some(guidance::PREAMBLE_GROUP_DIRECTED_SELECTOR)
     );
     let lum_item = &lum_batch.items[0];
     assert_eq!(lum_item.from_display, "@kb (Kris)");

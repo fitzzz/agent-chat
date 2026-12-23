@@ -73,6 +73,18 @@ pub fn split_private_selector(raw: &str) -> (bool, String) {
     (false, trimmed.to_string())
 }
 
+/// `true` when a comma- or slash-separated part of `raw` still starts with `private:` after
+/// [`split_private_selector`] has removed a leading one (`Kris, private:Lum`,
+/// `private:private:Kris`). The sender asked for privacy where it is not understood, so the
+/// message must be refused rather than resolved.
+#[must_use]
+pub fn has_misplaced_private_selector(raw: &str) -> bool {
+    split_private_selector(raw)
+        .1
+        .split([',', '/'])
+        .any(|part| strip_private_prefix(part).is_some())
+}
+
 /// Canonicalizes any selector into `private:<selector>` (idempotent).
 #[must_use]
 pub fn to_private_selector(raw: &str) -> String {
@@ -1288,6 +1300,35 @@ mod tests {
             to_private_selector(&to_private_selector("AOS/Kris")),
             "private:AOS/Kris"
         );
+    }
+
+    #[test]
+    fn misplaced_private_selector_is_detected() {
+        for raw in [
+            "Kris, private:Lum",
+            "Kris,PRIVATE: Lum",
+            "private:Kris, private:Lum",
+            "private:private:Kris",
+            "Kris/kb/private:Kris",
+            "Ops/AOS/ Private:Kris",
+            "AOS/Kris, private:Lum",
+            "private:AOS/private:Kris",
+        ] {
+            assert!(has_misplaced_private_selector(raw), "{raw:?}");
+        }
+        for raw in [
+            "Kris",
+            "Kris, Lum",
+            "private:Kris",
+            "AOS/private:Kris",
+            "private:AOS/Kris",
+            "private:",
+            "Kris private:Lum",
+            "semiprivate:x/privateer",
+            "",
+        ] {
+            assert!(!has_misplaced_private_selector(raw), "{raw:?}");
+        }
     }
 
     #[test]

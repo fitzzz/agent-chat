@@ -84,8 +84,24 @@ pub(crate) fn preambles_for_items(
             peer_open |= is_open;
         }
     }
-    let legacy_room_shim = caller.kind == ClientKind::McpShim
-        && !caller.has_capability(agentchat_ipc_contract::CAP_ROOM_V1);
+    // What the caller's compiled banner and `ask` schema can express (ICR ROOM-PRIVATE-001).
+    let (group_directed_text, group_optional_text) =
+        if caller.kind != ClientKind::McpShim || caller.has_capability(CAP_ROOM_PRIVATE_V1) {
+            (
+                guidance::PREAMBLE_GROUP_DIRECTED,
+                guidance::PREAMBLE_GROUP_OPTIONAL,
+            )
+        } else if caller.has_capability(agentchat_ipc_contract::CAP_ROOM_V1) {
+            (
+                guidance::PREAMBLE_GROUP_DIRECTED_SELECTOR,
+                guidance::PREAMBLE_GROUP_OPTIONAL_SELECTOR,
+            )
+        } else {
+            (
+                guidance::PREAMBLE_GROUP_DIRECTED_LEGACY,
+                guidance::PREAMBLE_GROUP_OPTIONAL_LEGACY,
+            )
+        };
     let preamble_own =
         has_own.then(|| guidance::preamble(PeerOrigin::ThisComputer, own_open).to_string());
     let preamble_peer = if !has_peer {
@@ -93,19 +109,11 @@ pub(crate) fn preambles_for_items(
         // shim picks its own preamble per message.
         (private_open || private_closed).then(|| private_preamble(caller, private_open).to_string())
     } else if group_directed {
-        Some(if legacy_room_shim {
-            guidance::PREAMBLE_GROUP_DIRECTED_LEGACY.to_string()
-        } else {
-            guidance::PREAMBLE_GROUP_DIRECTED.to_string()
-        })
+        Some(group_directed_text.to_string())
     } else if peer_open {
         Some(guidance::PREAMBLE_PEER_OPEN.to_string())
     } else if group_optional {
-        Some(if legacy_room_shim {
-            guidance::PREAMBLE_GROUP_OPTIONAL_LEGACY.to_string()
-        } else {
-            guidance::PREAMBLE_GROUP_OPTIONAL.to_string()
-        })
+        Some(group_optional_text.to_string())
     } else {
         Some(guidance::PREAMBLE_PEER_CLOSED.to_string())
     };
@@ -316,6 +324,7 @@ fn peer_haystacks(peer: &PeerSummary) -> Vec<String> {
     out
 }
 
+/// Exact IDs and display names `share` answers to. `names[0]` is always the share title.
 pub(crate) fn share_match_candidates(
     share: &ReceivedShareRecord,
     participant: Option<&DirectoryParticipant>,
@@ -628,12 +637,25 @@ impl Engine {
         caller_ep: Option<&EndpointId>,
         query: &str,
     ) -> Result<ReceivedShareRecord, EngineError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Err(EngineError::NotFound(
-                "no active shared session matches ``; open a share link first".to_string(),
-            ));
-        }
+        self.resolve_peer_with(caller_ep, query, false).await
+    }
+
+    /// [`Self::resolve_peer`] for a private message (ICR ROOM-PRIVATE-001): only an exact session
+    /// or share ID, or one unambiguous exact name (ignoring case and a leading `@`). A near match
+    /// could hand the message to someone else, so it is refused instead.
+    pub(crate) async fn resolve_private_peer(
+        &self,
+        caller_ep: Option<&EndpointId>,
+        query: &str,
+    ) -> Result<ReceivedShareRecord, EngineError> {
+        self.resolve_peer_with(caller_ep, query, true).await
+    }
+
+    /// Received shares `caller_ep` can message right now, newest first.
+    pub(crate) async fn messageable_received_shares(
+        &self,
+        caller_ep: Option<&EndpointId>,
+    ) -> Result<Vec<ReceivedShareRecord>, EngineError> {
         let now = self.now();
         let revoked = self.state().revoked_received.clone();
         let raw_shares = self.inner.store.list_received_shares().await?;
@@ -646,10 +668,31 @@ impl Engine {
                 shares.push(s);
             }
         }
+        Ok(shares)
+    }
+
+    async fn resolve_peer_with(
+        &self,
+        caller_ep: Option<&EndpointId>,
+        query: &str,
+        private: bool,
+    ) -> Result<ReceivedShareRecord, EngineError> {
+        let trimmed = query.trim();
+        let not_found = || {
+            EngineError::NotFound(if private {
+                format!(
+                    "Nothing was sent: no one connected matches `{trimmed}` exactly. Use `find_peer` to see who is connected, then name one member or session ID"
+                )
+            } else {
+                format!("no active shared session matches `{query}`; open a share link first")
+            })
+        };
+        if trimmed.is_empty() {
+            return Err(not_found());
+        }
+        let shares = self.messageable_received_shares(caller_ep).await?;
         if shares.is_empty() {
-            return Err(EngineError::NotFound(format!(
-                "no active shared session matches `{query}`; open a share link first"
-            )));
+            return Err(not_found());
         }
         // Priority 1a (ES-51, ES-64): exact session/share ID match always wins over any display
         // name or title, and needs zero directory calls.
@@ -702,7 +745,8 @@ impl Engine {
                 })
                 .collect();
             format!(
-                "multiple shared sessions match `{query}`: {}; specify a session ID or computer/title",
+                "{}multiple shared sessions match `{query}`: {}; specify a session ID or computer/title",
+                if private { "Nothing was sent: " } else { "" },
                 options.join(", ")
             )
         };
@@ -710,10 +754,19 @@ impl Engine {
         // Priority 1b: exact match on computer name, title, handle, display name, or compound.
         let mut exact_matches: Vec<&ReceivedShareRecord> = Vec::new();
         let mut seen_sessions: BTreeSet<SharedSessionId> = BTreeSet::new();
+        let q_exact = q_lower.trim_start_matches('@');
         for (share, _, names) in &enriched {
-            if names.iter().any(|n| n.to_lowercase() == q_lower)
-                && seen_sessions.insert(share.session.clone())
-            {
+            let matched = if private {
+                // A group's title names everyone in it, never one person.
+                let skip_title = usize::from(self.is_grant_in_active_room(&share.grant));
+                names
+                    .iter()
+                    .skip(skip_title)
+                    .any(|n| n.to_lowercase().trim_start_matches('@') == q_exact)
+            } else {
+                names.iter().any(|n| n.to_lowercase() == q_lower)
+            };
+            if matched && seen_sessions.insert(share.session.clone()) {
                 exact_matches.push(share);
             }
         }
@@ -722,6 +775,9 @@ impl Engine {
         }
         if exact_matches.len() > 1 {
             return Err(EngineError::Invalid(format_disambiguation(&exact_matches)));
+        }
+        if private {
+            return Err(not_found());
         }
 
         // Priority 2: case-insensitive substring or multi-token match across the same fields.
@@ -739,9 +795,7 @@ impl Engine {
             return Err(EngineError::Invalid(format_disambiguation(&fuzzy_matches)));
         }
 
-        Err(EngineError::NotFound(format!(
-            "no active shared session matches `{query}`; open a share link first"
-        )))
+        Err(not_found())
     }
 
     /// Rejects non-TTY CLI calls (`!caller.is_local_human()`) when the bound endpoint is
@@ -912,6 +966,7 @@ impl Engine {
         mut params: AskParams,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
         let (private, peer) = split_private_selector(&params.peer);
+        let requested_peer = params.peer.clone();
         if private {
             params.peer = peer;
         }
@@ -947,6 +1002,8 @@ impl Engine {
                 "answer the current peer request with `reply` before asking anyone".to_string(),
             ));
         }
+        self.check_private_selector(caller.endpoint.as_ref(), &requested_peer)
+            .await?;
         if let Some(resolved_room) = self
             .resolve_room_target(
                 caller.endpoint.as_ref(),
@@ -966,9 +1023,13 @@ impl Engine {
                 )
                 .await;
         }
-        let share = self
-            .resolve_peer(caller.endpoint.as_ref(), &params.peer)
-            .await?;
+        let share = if private {
+            self.resolve_private_peer(caller.endpoint.as_ref(), &params.peer)
+                .await?
+        } else {
+            self.resolve_peer(caller.endpoint.as_ref(), &params.peer)
+                .await?
+        };
         // `T-13`: If `resolve_peer` matched a grant belonging to an active room, re-route through
         // `ask_group` (Directed) instead of sending `room: None`!
         if let Some(resolved_room) =
@@ -985,11 +1046,15 @@ impl Engine {
                 )
                 .await;
         }
-        // A `group = true` link whose roster has not arrived yet: until the host proves it can keep
-        // a message private, assume an older host that could show it to the group.
-        if private && {
+        // No roster for this link, so it may be a group chat this guest has not heard about yet.
+        // Until the host proves it can keep a message private, assume it could show it to the
+        // group. Links this daemon issued are exempt: it is the host there, and only the accepting
+        // side ever records eligibility.
+        if private && share.owner != self.me() && {
             let st = self.state();
-            st.grant_group_eligible.get(&share.grant) == Some(&true)
+            !st.owner_shares.contains_key(&share.share)
+                && !st.grant_shares.contains_key(&share.grant)
+                && st.grant_group_eligible.get(&share.grant) != Some(&false)
                 && !st
                     .peer_grant_caps
                     .get(&share.grant)

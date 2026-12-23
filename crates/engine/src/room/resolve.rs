@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agentchat_crypto::audit_chain_next;
 use agentchat_ipc_contract::{
-    GroupChatSummary, PeerDeviceSummary, PeerSummary, split_private_selector,
+    GroupChatSummary, PeerDeviceSummary, PeerSummary, has_misplaced_private_selector,
+    split_private_selector, to_private_selector,
 };
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
 use agentchat_protocol::{
@@ -171,7 +172,11 @@ fn pick_single_member(
                     } else {
                         m.device.as_str()
                     };
-                    format!("{} ({qual})", m.label())
+                    // Siblings can share every name, so always show an ID that selects one.
+                    match &m.member_session {
+                        Some(session) => format!("{} ({qual}, `{session}`)", m.label()),
+                        None => format!("{} ({qual})", m.label()),
+                    }
                 })
                 .collect();
             Err(EngineError::Invalid(format!(
@@ -828,6 +833,55 @@ impl Engine {
         None
     }
 
+    /// Refuses a `peer` whose `private:` cannot be read one way (ICR ROOM-PRIVATE-001). Runs before
+    /// any lookup, on the selector exactly as the caller sent it:
+    /// - the whole string is also the title of a connected chat (`Private: Plans`). The host picks
+    ///   that title, so it must never turn `private:<name>` into a post to everyone;
+    /// - `private:` appears where it is not a selector (`Kris, private:Lum`).
+    pub(crate) async fn check_private_selector(
+        &self,
+        caller_ep: Option<&EndpointId>,
+        peer: &str,
+    ) -> Result<(), EngineError> {
+        if split_private_selector(peer).0 {
+            // Shims rewrite the selector (`Private: Plans` -> `private:Plans`), so compare that form.
+            let canonical = to_private_selector(peer).to_lowercase();
+            let names_this = |title: &str| {
+                split_private_selector(title).0
+                    && to_private_selector(title).to_lowercase() == canonical
+            };
+            let mut titles: Vec<String> = self
+                .messageable_received_shares(caller_ep)
+                .await?
+                .into_iter()
+                .map(|share| share.title)
+                .collect();
+            for room in self.active_rooms_for_endpoint(caller_ep) {
+                // Rosters carry a filtered title without `:`; the host's own record keeps it.
+                if room.is_host
+                    && let Some(session) =
+                        self.inner.store.get_shared_session(&room.session).await?
+                {
+                    titles.push(session.title);
+                }
+                titles.push(room.title);
+            }
+            if titles.iter().any(|title| names_this(title)) {
+                return Err(EngineError::Invalid(format!(
+                    "Nothing was sent: `{}` is also the title of a connected chat, so it is unclear who should see this. Use `everyone` (or the chat's session ID) to message the whole chat, or `private:` with a member's session ID or exact name to message one person",
+                    peer.trim()
+                )));
+            }
+        }
+        if has_misplaced_private_selector(peer) {
+            return Err(EngineError::Invalid(format!(
+                "Nothing was sent: `private:` in `{}` must come first and name exactly one member, for example `private:Kris`",
+                peer.trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolves the canonical `PeerRouteKey` of an `ask(peer=..., thread=...)` target for
     /// `PreToolUse` confinement (`Cooling` same-route check, `T-13`). Fails closed (`None`) on
     /// resolver error instead of falling through to `resolve_peer`.
@@ -838,6 +892,7 @@ impl Engine {
         thread_hint: Option<&ThreadId>,
         private: bool,
     ) -> Option<PeerRouteKey> {
+        self.check_private_selector(caller_ep, peer).await.ok()?;
         let (private_selector, peer) = split_private_selector(peer);
         let private = private || private_selector;
         match self
@@ -848,7 +903,11 @@ impl Engine {
             Ok(None) => {}
             Err(_) => return None,
         }
-        let share = self.resolve_peer(caller_ep, &peer).await.ok()?;
+        let share = if private {
+            self.resolve_private_peer(caller_ep, &peer).await.ok()?
+        } else {
+            self.resolve_peer(caller_ep, &peer).await.ok()?
+        };
         if private
             && let Some(room_target) = self.room_target_for_active_grant(caller_ep, &share.grant)
         {

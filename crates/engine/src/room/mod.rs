@@ -30,7 +30,7 @@ use agentchat_ipc_contract::{
     CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, CAP_TTL_7D_V1,
     ClientKind, InboxItem,
 };
-use agentchat_policy::{InboxItemKind, PeerOrigin, SafeLabel};
+use agentchat_policy::{InboxItemKind, PeerOrigin, SAFE_LABEL_MAX_CHARS, SafeLabel};
 use agentchat_protocol::{DeviceAddr, GrantId, ParticipantId, RoomMember, SharedSessionId};
 
 use crate::engine::{Caller, MAX_LABEL_CHARS, State, sanitize_label};
@@ -325,10 +325,7 @@ pub(crate) fn gate_inbox_items_for_caller(caller: &Caller, items: &mut [InboxIte
     if !caller.has_capability(CAP_ROOM_PRIVATE_V1) {
         for item in items.iter_mut().filter(|i| i.private) {
             if let Some(room) = item.room.take() {
-                item.from_display =
-                    SafeLabel::new(&format!("{} - private in {room}", item.from_display))
-                        .as_str()
-                        .to_string();
+                item.from_display = legacy_private_sender_label(&item.from_display, &room);
             }
             item.to = None;
             item.participants.clear();
@@ -345,6 +342,33 @@ pub(crate) fn gate_inbox_items_for_caller(caller: &Caller, items: &mut [InboxIte
             item.item_kind = Some(InboxItemKind::Reply);
         }
     }
+}
+
+/// `"<sender> - private in <room>"` within the label limit. Long names are shortened, never the
+/// marker: it is the only sign an older shim shows that the message is private.
+fn legacy_private_sender_label(from: &str, room: &str) -> String {
+    const MARKER: &str = " - private in ";
+    let from = SafeLabel::new(from).as_str().to_string();
+    let room = SafeLabel::new(room).as_str().to_string();
+    let budget = SAFE_LABEL_MAX_CHARS - MARKER.len();
+    let half = budget / 2;
+    let (from_len, room_len) = (from.chars().count(), room.chars().count());
+    let from_max = half.max(budget.saturating_sub(room_len));
+    let room_max = budget - from_len.min(from_max);
+    let cut = |s: &str, max: usize| {
+        s.chars()
+            .take(max)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    SafeLabel::new(&format!(
+        "{}{MARKER}{}",
+        cut(&from, from_max),
+        cut(&room, room_max)
+    ))
+    .as_str()
+    .to_string()
 }
 
 /// Formats a legacy `[Group "..."]` prefix and budgets total length against `max_body_bytes` so
@@ -440,4 +464,35 @@ pub(crate) fn resolve_to_label(
         })
         .collect();
     labels.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_private_sender_label_always_keeps_the_marker() {
+        assert_eq!(
+            legacy_private_sender_label("@kb (Kris)", "AOS"),
+            "@kb (Kris) - private in AOS"
+        );
+        let long = |c: &str| c.repeat(SAFE_LABEL_MAX_CHARS);
+        for (from, room) in [
+            (long("a"), long("b")),
+            (long("a"), "AOS".to_string()),
+            ("@kb (Kris)".to_string(), long("b")),
+            (long("é"), long("室")),
+            (long("a "), long("b ")),
+        ] {
+            let label = legacy_private_sender_label(&from, &room);
+            assert!(label.chars().count() <= SAFE_LABEL_MAX_CHARS, "{label}");
+            let (sender, title) = label.split_once(" - private in ").unwrap();
+            assert!(!sender.is_empty() && !title.is_empty(), "{label}");
+        }
+        // A short name is never cut to make room for a long one.
+        let label = legacy_private_sender_label(&long("a"), "AOS");
+        assert!(label.ends_with(" - private in AOS"), "{label}");
+        let label = legacy_private_sender_label("@kb (Kris)", &long("b"));
+        assert!(label.starts_with("@kb (Kris) - private in b"), "{label}");
+    }
 }
