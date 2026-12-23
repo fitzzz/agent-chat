@@ -484,6 +484,8 @@ impl Engine {
                 bidirectional: true,
                 peer_source: PeerOrigin::ThisComputer,
                 guidance: None,
+                group_private_messages: self
+                    .group_private_messages(&existing.grant_b_to_a, group_title.as_ref()),
                 group_title,
                 members,
             }));
@@ -590,6 +592,7 @@ impl Engine {
                 local_pair: true,
                 outbound_grant: Some(grant_a_to_b.clone()),
                 local_endpoint: Some(ep_b),
+                private_caps_changed: false,
             })
             .await;
         }
@@ -607,6 +610,8 @@ impl Engine {
             bidirectional: true,
             peer_source: PeerOrigin::ThisComputer,
             guidance: None,
+            group_private_messages: self
+                .group_private_messages(&grant_b_to_a, group_title.as_ref()),
             group_title,
             members,
         }))

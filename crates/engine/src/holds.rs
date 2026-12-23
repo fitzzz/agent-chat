@@ -22,6 +22,8 @@ use crate::engine::{
 };
 use crate::origin::OriginEvidence;
 use crate::pipeline::outbound::SendOutcome;
+use crate::room::audience::RoomWide;
+use crate::room::private::private_wake_title;
 
 /// What an owner decision did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +193,11 @@ impl Engine {
         let session = h.effective_target().cloned();
         let verified_room_card_meta = match &h.body.kind {
             BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                if rt.private.is_some() {
+                    return self
+                        .private_inbound(&h.from, &h.grant, rt)
+                        .map(|p| (p.from_label, private_wake_title(&p.title)));
+                }
                 let st = self.state();
                 if let Some(gk) = Self::guest_room_key_for_grant(&st, &h.grant)
                     && let Some(gr) = st.guest_rooms.get(&gk)
@@ -377,6 +384,11 @@ impl Engine {
                     let h = entry.held.get();
                     let restored_room_meta = match &h.body.kind {
                         BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                            if rt.private.is_some() {
+                                return self
+                                    .private_inbound(&h.from, &h.grant, rt)
+                                    .map(|p| p.ticket_meta());
+                            }
                             let st = self.state();
                             if let Some(gk) = Self::guest_room_key_for_grant(&st, &h.grant)
                                 && let Some(gr) = st.guest_rooms.get(&gk)
@@ -389,6 +401,7 @@ impl Engine {
                                     room_host: Some(gr.host.clone()),
                                     room_author_label: Some(entry.card.from_display.clone()),
                                     room_to_label: None,
+                                    private_room: None,
                                 });
                             }
                             if let Some(hr) = st.host_rooms.get(&rt.session)
@@ -401,6 +414,7 @@ impl Engine {
                                     room_host: Some(self.me()),
                                     room_author_label: Some(entry.card.from_display.clone()),
                                     room_to_label: None,
+                                    private_room: None,
                                 });
                             }
                             None
@@ -476,6 +490,7 @@ impl Engine {
                 .unwrap_or_else(|| task_id.clone());
             let host_directed_room = match &h.body.kind {
                 BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                    RoomWide::from_public_tag(rt)?;
                     let is_host_member = self
                         .state()
                         .host_rooms
@@ -580,6 +595,20 @@ impl Engine {
         let (is_hub_room_hold, is_host_local_room_hold, is_guest_room_hold) = {
             let h = entry.held.get();
             match &h.body.kind {
+                BodyKind::Request(r)
+                    if let Some(rt) = r.room.as_ref().filter(|rt| rt.private.is_some()) =>
+                {
+                    // ICR ROOM-PRIVATE-001: found through the grant, because a restored hold
+                    // names an unroutable room session.
+                    let hub = self
+                        .private_inbound(&h.from, &h.grant, rt)
+                        .map(|p| self.is_hosted_member(&p.room.session, &h.grant));
+                    (
+                        hub == Some(true),
+                        hub == Some(true) && rt.author.is_some(),
+                        hub == Some(false),
+                    )
+                }
                 BodyKind::Request(r) => {
                     let st = self.state();
                     let hub = r.room.as_ref().is_some_and(|rt| {
@@ -795,6 +824,7 @@ impl Engine {
                 // ride-alongs with a static "could not answer" notice!
                 if let BodyKind::Request(req) = &body.kind
                     && let Some(rt) = &req.room
+                    && let Some(proof) = RoomWide::from_public_tag(rt)
                     && rt.reply_expected
                     && self
                         .state()
@@ -803,6 +833,7 @@ impl Engine {
                         .is_some_and(|hr| hr.active && hr.members.contains_key(&grant))
                 {
                     self.settle_bystander_host_decline(
+                        proof,
                         &rt.session,
                         &grant,
                         &from.participant,
@@ -954,8 +985,16 @@ impl Engine {
                 crate::room::HostRoomMember,
             ),
         }
+        let private_info = match &d.body.kind {
+            BodyKind::Request(req) => req
+                .room
+                .as_ref()
+                .and_then(|rt| self.private_inbound(&d.from, &d.grant, rt)),
+            _ => None,
+        };
         let room_snap = match &d.body.kind {
             BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                RoomWide::from_public_tag(rt)?;
                 let st = self.state();
                 if let Some(gk) = Self::guest_room_key_for_grant(&st, &d.grant)
                     && let Some(gr) = st.guest_rooms.get(&gk)
@@ -1024,7 +1063,22 @@ impl Engine {
             room_session_opt,
             room_host_opt,
             room_author_opt,
-        ) = if let Some((rt, r_title, from_lbl, to_lbl, parts, host_addr)) = verified_room_info {
+        ) = if let Some(p) = &private_info {
+            (
+                PeerOrigin::Peer,
+                p.from_label.clone(),
+                None,
+                None,
+                Some(p.title.clone()),
+                Some(p.to_label.clone()),
+                p.participants(),
+                Some(true),
+                false,
+                None,
+                None,
+                Some(p.from_label.clone()),
+            )
+        } else if let Some((rt, r_title, from_lbl, to_lbl, parts, host_addr)) = verified_room_info {
             (
                 PeerOrigin::Peer,
                 from_lbl.clone(),
@@ -1065,6 +1119,8 @@ impl Engine {
             BodyKind::Request(r) => agentchat_policy::canonical_request_intent(r.intent),
             _ => Intent::Ask,
         };
+        let private_room = private_info.map(|p| p.room);
+        let is_room = room_session_opt.is_some() || private_room.is_some();
         let stored_ticket = {
             let mut st = self.state();
             if let Some(existing) = st.leases.get(&record.endpoint)
@@ -1112,6 +1168,7 @@ impl Engine {
                 room_host: room_host_opt.clone(),
                 room_author_label: room_author_opt,
                 room_to_label: to_opt.clone(),
+                private_room: private_room.clone(),
             };
             let ticket = st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
                 task: task.clone(),
@@ -1140,14 +1197,12 @@ impl Engine {
             ticket.endpoint = Some(record.endpoint.clone());
             ticket.state = TaskState::Working;
             ticket.reason = None;
-            if room_meta.room_session.is_some() {
+            if is_room {
                 ticket.room = room_meta;
                 ticket.origin_evidence = None;
             }
             let ticket_snap = ticket.clone();
-            let live_cap_for_room = room_session_opt
-                .is_some()
-                .then(|| self.live_ask_capability(&record));
+            let live_cap_for_room = is_room.then(|| self.live_ask_capability(&record));
             st.inbox.push(InboxEntry {
                 endpoint: Some(record.endpoint.clone()),
                 item: InboxItem {
@@ -1165,6 +1220,7 @@ impl Engine {
                     to: to_opt,
                     participants,
                     reply_expected: reply_expected_opt,
+                    private: private_room.is_some(),
                 },
                 is_note: false,
                 human_only: false,
@@ -1184,6 +1240,7 @@ impl Engine {
                 quiet_ride_along: false,
                 room_session: room_session_opt,
                 room_host: room_host_opt,
+                private_room,
                 source_envelope_id: Some(d.envelope_id.clone()),
                 explicit_read_only_clamp: live_cap_for_room
                     == Some(agentchat_policy::confine::ConfineCapability::ReadOnly),

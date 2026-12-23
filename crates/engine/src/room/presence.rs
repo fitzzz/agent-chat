@@ -203,8 +203,9 @@ impl Engine {
                 .map(|r| (r.host.clone(), r.host_session.clone()));
             for entry in &mut st.inbox {
                 let same_room = room_key.as_ref().is_some_and(|(host, session)| {
-                    entry.room_host.as_ref() == Some(host)
-                        && entry.room_session.as_ref() == Some(session)
+                    entry
+                        .room_ref()
+                        .is_some_and(|(h, s)| h == Some(host) && s == session)
                 });
                 if entry.endpoint.as_ref() == Some(&old_endpoint)
                     && (same_room || (paired_session.is_some() && entry.session == paired_session))
@@ -246,6 +247,7 @@ impl Engine {
             bidirectional: true,
             peer_source: PeerOrigin::Peer,
             guidance: None,
+            group_private_messages: self.group_private_messages(&grant, group_title.as_ref()),
             group_title,
             members,
         }))

@@ -32,6 +32,10 @@ pub const CAP_ROOM_HISTORY_V1: &str = "room_history_v1";
 /// `RoomMember.disconnected` (ICR ROOM-PRESENCE-001), so a member whose local agent session
 /// stopped unexpectedly stays in the group as disconnected instead of leaving it.
 pub const CAP_ROOM_PRESENCE_V1: &str = "room_presence_v1";
+/// Negotiated peer-daemon (and client) capability: understands private 1-member group messages
+/// carried in `RoomTag.private` (ICR ROOM-PRIVATE-001). A guest never sends a private group
+/// message to a host that did not advertise it.
+pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdError {
@@ -410,6 +414,16 @@ pub struct RoomAuthor {
     pub session_title: String,
 }
 
+/// Counterpart session binding for a private 1-member group message (ICR ROOM-PRIVATE-001).
+///
+/// - Guest to hub: `peer` is the recipient member's session (`RoomTag.session` for the host).
+/// - Hub to recipient: `peer` is the sender member's session (`RoomTag.session` when the host
+///   sent it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RoomPrivate {
+    pub peer: SharedSessionId,
+}
+
 /// Additive group-chat metadata carried inside an encrypted `Request` (ICR GROUP-CHAT-001).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct RoomTag {
@@ -443,6 +457,26 @@ pub struct RoomTag {
     /// on `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_paused_notice: bool,
+    /// Present ONLY on private 1-member group messages (ICR ROOM-PRIVATE-001): nobody but the
+    /// sender and `private.peer` may ever receive the message, its reply, or its failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<RoomPrivate>,
+}
+
+impl RoomTag {
+    /// Addressee stamped in `to` on private guest-to-hub requests. It never matches a member, so
+    /// every hub that predates `room_private_v1` (`v0.128` onward) rejects the request with
+    /// `Unavailable` instead of showing it to the group (ICR ROOM-PRIVATE-001).
+    #[must_use]
+    pub fn unroutable_private_participant() -> ParticipantId {
+        ParticipantId::from_ulid(Ulid::nil())
+    }
+
+    /// Session twin of [`Self::unroutable_private_participant`], stamped in `to_sessions`.
+    #[must_use]
+    pub fn unroutable_private_session() -> SharedSessionId {
+        SharedSessionId::from_ulid(Ulid::nil())
+    }
 }
 
 /// One connected member inside a `Control::RoomState` roster broadcast (ICR GROUP-CHAT-001).
@@ -469,6 +503,9 @@ pub struct RoomMember {
     /// missed messages when their session returns (ICR ROOM-PRESENCE-001).
     #[serde(default, skip_serializing_if = "is_false")]
     pub disconnected: bool,
+    /// `true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private_capable: bool,
 }
 
 /// One chronological room message recorded by the host hub for encrypted catch-up replay
@@ -1136,6 +1173,7 @@ mod tests {
                 legacy: false,
                 session: Some(session.clone()),
                 disconnected: false,
+                private_capable: false,
             }],
             epoch: 42,
             latest_history_seq: 7,
@@ -1241,6 +1279,7 @@ mod tests {
             in_reply_to: Some(TaskId::from_timestamp_and_random(1, [5; 10])),
             to_sessions: vec![SharedSessionId::from_timestamp_and_random(1, [3; 10])],
             auto_paused_notice: false,
+            private: None,
         };
         let req = Request {
             room: Some(room_tag),
@@ -1258,6 +1297,80 @@ mod tests {
         .unwrap();
         assert!(v128_tag.to_sessions.is_empty());
         assert!(!v128_tag.auto_paused_notice);
+    }
+
+    #[test]
+    fn room_private_additive_fields_keep_public_wire_bytes_and_roundtrip() {
+        let session = SharedSessionId::from_timestamp_and_random(1, [9; 10]);
+        let member = ParticipantId::from_timestamp_and_random(1, [6; 10]);
+        let public = RoomTag {
+            session: session.clone(),
+            seq: 4,
+            author: None,
+            to: vec![member.clone()],
+            reply_expected: true,
+            quiet: false,
+            auto: false,
+            in_reply_to: None,
+            to_sessions: vec![session.clone()],
+            auto_paused_notice: false,
+            private: None,
+        };
+        // Exact v0.142 bytes for a public directed tag.
+        assert_eq!(
+            serde_json::to_string(&public).unwrap(),
+            format!(
+                "{{\"session\":\"{session}\",\"seq\":4,\"to\":[\"{member}\"],\"reply_expected\":true,\"quiet\":false,\"auto\":false,\"to_sessions\":[\"{session}\"]}}"
+            )
+        );
+
+        let nil_pt = RoomTag::unroutable_private_participant();
+        let nil_ss = RoomTag::unroutable_private_session();
+        assert_eq!(nil_pt.as_str(), "pt_00000000000000000000000000");
+        assert_eq!(nil_ss.as_str(), "ss_00000000000000000000000000");
+        assert_eq!(ParticipantId::parse(nil_pt.as_str()).unwrap(), nil_pt);
+        assert_eq!(SharedSessionId::parse(nil_ss.as_str()).unwrap(), nil_ss);
+
+        let peer = SharedSessionId::from_timestamp_and_random(1, [3; 10]);
+        let private = RoomTag {
+            seq: 0,
+            to: vec![nil_pt],
+            to_sessions: vec![nil_ss],
+            private: Some(RoomPrivate { peer: peer.clone() }),
+            ..public
+        };
+        let v = serde_json::to_value(&private).unwrap();
+        assert_eq!(v["private"], serde_json::json!({ "peer": peer }));
+        assert_eq!(serde_json::from_value::<RoomTag>(v).unwrap(), private);
+
+        let member = RoomMember {
+            participant: member.clone(),
+            device: DeviceId::from_timestamp_and_random(1, [5; 10]),
+            handle: "kb".into(),
+            display_name: "Kris".into(),
+            device_name: "mac".into(),
+            session_title: "crm".into(),
+            host: false,
+            legacy: false,
+            session: Some(session.clone()),
+            disconnected: false,
+            private_capable: false,
+        };
+        // Exact v0.142 bytes for a member without the capability.
+        assert_eq!(
+            serde_json::to_string(&member).unwrap(),
+            format!(
+                "{{\"participant\":\"{}\",\"device\":\"{}\",\"handle\":\"kb\",\"display_name\":\"Kris\",\"device_name\":\"mac\",\"session_title\":\"crm\",\"host\":false,\"legacy\":false,\"session\":\"{session}\"}}",
+                member.participant, member.device
+            )
+        );
+        let capable = RoomMember {
+            private_capable: true,
+            ..member
+        };
+        let v = serde_json::to_value(&capable).unwrap();
+        assert_eq!(v["private_capable"], true);
+        assert_eq!(serde_json::from_value::<RoomMember>(v).unwrap(), capable);
     }
 
     #[test]

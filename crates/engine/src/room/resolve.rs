@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agentchat_crypto::audit_chain_next;
-use agentchat_ipc_contract::{GroupChatSummary, PeerDeviceSummary, PeerSummary};
+use agentchat_ipc_contract::{
+    GroupChatSummary, PeerDeviceSummary, PeerSummary, split_private_selector,
+};
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
 use agentchat_protocol::{
     DeviceAddr, EnvelopeHeader, GrantId, ParticipantId, Request, SharedSessionId, ThreadId,
@@ -14,6 +16,7 @@ use agentchat_protocol::{
 use super::model::{
     ActiveRoomView, GuestRoom, HostRoom, HostRoomMember, ResolvedRoomTarget, RoomTargetMember,
 };
+use super::private::member_private_capable;
 use super::roster::is_self_member;
 use super::{BROADCAST_ALIASES, format_member_label, route_key_for_live_item};
 use crate::engine::{Engine, EngineError};
@@ -277,12 +280,16 @@ impl Engine {
                 header.from.device.as_str(),
             )
         };
+        // Identical private text to two members is two different messages, not a repeat loop
+        // (`ICR ROOM-PRIVATE-001`).
+        let private_peer = room.private.as_ref().map_or("", |p| p.peer.as_str());
         let mut buf = Vec::with_capacity(
             speaker_pid.len()
                 + speaker_dev.len()
                 + room.session.as_str().len()
+                + private_peer.len()
                 + req.text.len()
-                + 3,
+                + 4,
         );
         buf.extend_from_slice(speaker_pid.as_bytes());
         buf.push(0);
@@ -290,6 +297,10 @@ impl Engine {
         buf.push(0);
         buf.extend_from_slice(room.session.as_str().as_bytes());
         buf.push(0);
+        if !private_peer.is_empty() {
+            buf.extend_from_slice(private_peer.as_bytes());
+            buf.push(0);
+        }
         buf.extend_from_slice(req.text.as_bytes());
         audit_chain_next(&self.inner.identity.view_key, &buf)
     }
@@ -331,6 +342,8 @@ impl Engine {
                     legacy: m.legacy,
                     member_grant: Some(m.grant.clone()),
                     member_session: Some(m.session.clone()),
+                    disconnected: m.disconnected_since.is_some(),
+                    private_capable: member_private_capable(&st, m),
                 })
                 .collect();
             out.push(ActiveRoomView {
@@ -384,6 +397,8 @@ impl Engine {
                     legacy: m.legacy,
                     member_grant: None,
                     member_session: m.session.clone(),
+                    disconnected: m.disconnected,
+                    private_capable: m.private_capable,
                 })
                 .collect();
             out.push(ActiveRoomView {
@@ -436,7 +451,16 @@ impl Engine {
         if rooms.is_empty() {
             return Ok(None);
         }
-        let room_threads = self.state().room_threads.clone();
+        let room_threads = {
+            let st = self.state();
+            let mut threads = st.room_threads.clone();
+            threads.extend(
+                st.private_threads
+                    .iter()
+                    .map(|(th, p)| (th.clone(), (p.host.clone(), p.session.clone()))),
+            );
+            threads
+        };
         let q_lower = trimmed.to_lowercase();
 
         // 1. Broadcast aliases (`everyone`, `all`, `group`, `room`, `others`, `the others`, `*`).
@@ -812,16 +836,25 @@ impl Engine {
         caller_ep: Option<&EndpointId>,
         peer: &str,
         thread_hint: Option<&ThreadId>,
+        private: bool,
     ) -> Option<PeerRouteKey> {
-        match self.resolve_room_target(caller_ep, peer, thread_hint).await {
-            Ok(Some(room_target)) => return Some(room_target.route_key()),
+        let (private_selector, peer) = split_private_selector(peer);
+        let private = private || private_selector;
+        match self
+            .resolve_room_target(caller_ep, &peer, thread_hint)
+            .await
+        {
+            Ok(Some(room_target)) => return room_target.route_key(private),
             Ok(None) => {}
             Err(_) => return None,
         }
-        self.resolve_peer(caller_ep, peer)
-            .await
-            .ok()
-            .map(|r| self.peer_route_key(&r.owner, Some(&r.grant)))
+        let share = self.resolve_peer(caller_ep, &peer).await.ok()?;
+        if private
+            && let Some(room_target) = self.room_target_for_active_grant(caller_ep, &share.grant)
+        {
+            return room_target.route_key(true);
+        }
+        Some(self.peer_route_key(&share.owner, Some(&share.grant)))
     }
 
     pub(crate) fn peer_route_key_for_turn(&self, turn: &ConfinedTurn) -> PeerRouteKey {
@@ -834,6 +867,7 @@ impl Engine {
             turn.peer_route_grant.as_ref(),
             turn.room_host.as_ref(),
             turn.room_session.as_ref(),
+            turn.private_room.as_ref(),
         )
     }
 
@@ -886,6 +920,7 @@ impl Engine {
                 title: hr.title.clone(),
                 host_display,
                 members,
+                private_messages: true,
             };
             if group_chat_matches_query(&summary, query) {
                 group_chats.push(summary);
@@ -937,6 +972,7 @@ impl Engine {
                 title: gr.title.clone(),
                 host_display,
                 members,
+                private_messages: Self::guest_room_private_ready(&self.state(), &me, &gr.grant),
             };
             if group_chat_matches_query(&summary, query) {
                 group_chats.push(summary);

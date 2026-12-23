@@ -472,6 +472,7 @@ impl Engine {
                 guidance: None,
                 group_title: None,
                 members: Vec::new(),
+                group_private_messages: None,
             });
         };
         let peer_device = self.peer_device_label(&record.owner).await;
@@ -518,6 +519,8 @@ impl Engine {
             peer_device,
             peer_source,
             guidance: None,
+            group_private_messages: self
+                .group_private_messages(&record.grant, group_title.as_ref()),
             group_title,
             members,
         })
@@ -708,7 +711,15 @@ impl Engine {
         let _ = runs_in;
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
+        let had_private = self
+            .state()
+            .peer_grant_caps
+            .get(grant)
+            .is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_PRIVATE_V1));
         self.record_peer_grant_caps(grant, caps).await;
+        let has_private = caps
+            .iter()
+            .any(|c| c == agentchat_protocol::CAP_ROOM_PRIVATE_V1);
         let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
         self.host_room_register_member(crate::room::MemberRegistration {
             owner_session: &owner_session,
@@ -723,6 +734,7 @@ impl Engine {
             local_pair: false,
             outbound_grant: None,
             local_endpoint: None,
+            private_caps_changed: had_private != has_private,
         })
         .await;
         // `F-04`: On 1:1 targeted shares and 2-party shares where `HostRoom.active == false`,
@@ -963,6 +975,7 @@ impl Engine {
                         to: None,
                         participants: Vec::new(),
                         reply_expected: None,
+                        private: false,
                     },
                     is_note: false,
                     lease: None,
@@ -982,6 +995,7 @@ impl Engine {
                     room_host: None,
                     human_only: false,
                     awaiting_hook_proof: false,
+                    private_room: None,
                     source_envelope_id: None,
                     explicit_read_only_clamp: false,
                     requeue_count: 0,

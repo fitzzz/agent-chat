@@ -5,18 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agentchat_policy::PeerOrigin;
 use agentchat_protocol::{
-    BodyKind, Control, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode, ShareId,
+    BodyKind, Control, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode, RoomTag, ShareId,
     SharedSessionId, TaskId, TaskState, Timestamp,
 };
 use agentchat_server_contract::ConnectGrantRequest;
 
 use super::model::{
-    MAX_LEGACY_BRIDGES_PER_MEMBER, MAX_LEGACY_BRIDGES_TOTAL, MAX_ROOM_THREADS, RoomRelayBridge,
-    RoomTicketMeta, StoredRooms,
+    MAX_LEGACY_BRIDGES_PER_MEMBER, MAX_LEGACY_BRIDGES_TOTAL, MAX_ROOM_THREADS, PrivateRoomRef,
+    RoomRelayBridge, RoomTicketMeta, StoredRooms,
 };
 use super::{
     PEER_GRANT_CAPS_AAD, PEER_GRANT_CAPS_SECRET_KEY, ROOM_HISTORY_AAD, ROOM_HISTORY_SECRET_KEY,
-    ROOM_RELAYS_AAD, ROOM_RELAYS_SECRET_KEY, ROOMS_AAD, ROOMS_SECRET_KEY,
+    ROOM_PRIVATE_RELAYS_AAD, ROOM_PRIVATE_RELAYS_SECRET_KEY, ROOM_RELAYS_AAD,
+    ROOM_RELAYS_SECRET_KEY, ROOMS_AAD, ROOMS_SECRET_KEY,
 };
 use crate::engine::{Direction, Engine, EngineError, Ticket};
 use crate::pipeline::outbound::SendOutcome;
@@ -124,6 +125,40 @@ enum ReannounceOutcome {
     RelayRejected,
 }
 
+const fn relay_secret(private: bool) -> (&'static str, &'static [u8]) {
+    if private {
+        (ROOM_PRIVATE_RELAYS_SECRET_KEY, ROOM_PRIVATE_RELAYS_AAD)
+    } else {
+        (ROOM_RELAYS_SECRET_KEY, ROOM_RELAYS_AAD)
+    }
+}
+
+/// Lookups across public and private relay bridges, whose `hub_task` keys never collide.
+impl crate::engine::State {
+    pub(crate) fn relays(&self) -> impl Iterator<Item = (&TaskId, &RoomRelayBridge)> {
+        self.room_relays.iter().chain(&self.room_private_relays)
+    }
+
+    pub(crate) fn relay(&self, hub_task: &TaskId) -> Option<&RoomRelayBridge> {
+        self.room_relays
+            .get(hub_task)
+            .or_else(|| self.room_private_relays.get(hub_task))
+    }
+
+    pub(crate) fn relay_mut(&mut self, hub_task: &TaskId) -> Option<&mut RoomRelayBridge> {
+        match self.room_relays.get_mut(hub_task) {
+            Some(b) => Some(b),
+            None => self.room_private_relays.get_mut(hub_task),
+        }
+    }
+
+    pub(crate) fn remove_relay(&mut self, hub_task: &TaskId) -> Option<RoomRelayBridge> {
+        self.room_relays
+            .remove(hub_task)
+            .or_else(|| self.room_private_relays.remove(hub_task))
+    }
+}
+
 impl Engine {
     fn room_relay_bridge_ttl_s(
         &self,
@@ -204,6 +239,18 @@ impl Engine {
         st.guest_rooms = stored.guest_rooms;
         st.announced_room_caps = stored.announced_room_caps;
         st.announced_wire_caps = stored.announced_wire_caps;
+        st.host_announced_wire_caps = stored.host_announced_wire_caps;
+        st.private_threads_order = stored
+            .private_threads
+            .keys()
+            .take(MAX_ROOM_THREADS)
+            .cloned()
+            .collect();
+        st.private_threads = stored
+            .private_threads
+            .into_iter()
+            .take(MAX_ROOM_THREADS)
+            .collect();
         st.room_threads.clear();
         st.room_threads_order.clear();
         for (th, target) in stored.room_threads.into_iter().take(MAX_ROOM_THREADS) {
@@ -225,6 +272,8 @@ impl Engine {
                 owner_participant: Some(me_participant),
                 server_url: st.server_url.clone(),
                 room_threads: st.room_threads.clone(),
+                private_threads: st.private_threads.clone(),
+                host_announced_wire_caps: st.host_announced_wire_caps.clone(),
             }
         };
         if let Err(err) = self
@@ -235,14 +284,18 @@ impl Engine {
         }
     }
 
+    /// Loads public and private relay bridges from their separate `SecretStore` keys.
     pub(crate) async fn load_room_relays(&self) {
+        self.load_relays(false).await;
+        self.load_relays(true).await;
+    }
+
+    async fn load_relays(&self, private: bool) {
+        let (key, aad) = relay_secret(private);
         let loaded = {
             let _guard = self.inner.secrets_lock.lock().await;
-            self.get_encrypted_secret::<BTreeMap<TaskId, RoomRelayBridge>>(
-                ROOM_RELAYS_SECRET_KEY,
-                ROOM_RELAYS_AAD,
-            )
-            .await
+            self.get_encrypted_secret::<BTreeMap<TaskId, RoomRelayBridge>>(key, aad)
+                .await
         };
         let Some(loaded) = loaded else {
             return;
@@ -253,6 +306,7 @@ impl Engine {
         let mut pruned = false;
 
         for (hub_task, mut bridge) in loaded {
+            bridge.private = private;
             if !self.room_scope_matches(
                 bridge.owner_participant.as_ref(),
                 bridge.server_url.as_deref(),
@@ -323,7 +377,7 @@ impl Engine {
                     direction: Direction::Outbound,
                     peer: bridge.target_device.clone(),
                     grant: send_grant,
-                    session: target_session,
+                    session: target_session.clone(),
                     endpoint: None,
                     intent: Intent::Ask,
                     state: TaskState::Submitted,
@@ -342,18 +396,35 @@ impl Engine {
                     waiting: 0,
                     content_waiters: 0,
                     live_approved: false,
-                    room: RoomTicketMeta {
-                        reply_optional: false,
-                        room_session: Some(bridge.room_session.clone()),
-                        room_host: Some(me.clone()),
-                        room_author_label: None,
-                        room_to_label: None,
+                    room: if private {
+                        RoomTicketMeta {
+                            private_room: Some(PrivateRoomRef {
+                                host: me.clone(),
+                                session: bridge.room_session.clone(),
+                                peer_session: target_session
+                                    .unwrap_or_else(RoomTag::unroutable_private_session),
+                            }),
+                            ..RoomTicketMeta::default()
+                        }
+                    } else {
+                        RoomTicketMeta {
+                            reply_optional: false,
+                            room_session: Some(bridge.room_session.clone()),
+                            room_host: Some(me.clone()),
+                            room_author_label: None,
+                            room_to_label: None,
+                            private_room: None,
+                        }
                     },
                 });
-            st.room_relays.insert(hub_task, bridge);
+            if private {
+                st.room_private_relays.insert(hub_task, bridge);
+            } else {
+                st.room_relays.insert(hub_task, bridge);
+            }
         }
         if pruned {
-            self.persist_room_relays().await;
+            self.persist_relays(private).await;
         }
     }
 
@@ -364,10 +435,49 @@ impl Engine {
     }
 
     pub(crate) async fn persist_room_relays_strict(&self) -> Result<(), EngineError> {
+        self.persist_relays_strict(false).await
+    }
+
+    pub(crate) async fn persist_room_private_relays(&self) {
+        if let Err(err) = self.persist_room_private_relays_strict().await {
+            tracing::warn!(target: "agentchat::room", %err, "failed to persist private group relays");
+        }
+    }
+
+    pub(crate) async fn persist_room_private_relays_strict(&self) -> Result<(), EngineError> {
+        self.persist_relays_strict(true).await
+    }
+
+    /// Persists the relay map that `bridge` belongs to.
+    pub(crate) async fn persist_relays_of(&self, bridge: &RoomRelayBridge) {
+        self.persist_relays(bridge.private).await;
+    }
+
+    async fn persist_relays(&self, private: bool) {
+        if private {
+            self.persist_room_private_relays().await;
+        } else {
+            self.persist_room_relays().await;
+        }
+    }
+
+    async fn persist_relays_strict(&self, private: bool) -> Result<(), EngineError> {
+        let (key, aad) = relay_secret(private);
         let _guard = self.inner.secrets_lock.lock().await;
-        let snapshot = self.state().room_relays.clone();
-        self.put_encrypted_secret(ROOM_RELAYS_SECRET_KEY, ROOM_RELAYS_AAD, &snapshot)
-            .await
+        let snapshot: BTreeMap<TaskId, RoomRelayBridge> = {
+            let st = self.state();
+            let map = if private {
+                &st.room_private_relays
+            } else {
+                &st.room_relays
+            };
+            // Never let a private bridge reach the key older daemons read.
+            map.iter()
+                .filter(|(_, b)| b.private == private)
+                .map(|(k, b)| (k.clone(), b.clone()))
+                .collect()
+        };
+        self.put_encrypted_secret(key, aad, &snapshot).await
     }
 
     /// Enforces `MAX_LEGACY_BRIDGES_PER_MEMBER` (16) and `MAX_LEGACY_BRIDGES_TOTAL` (512) before
@@ -412,8 +522,7 @@ impl Engine {
     pub(crate) async fn resume_pending_room_relays(&self) {
         let pending: Vec<(TaskId, RoomRelayBridge, TaskState, Option<ReasonCode>)> = {
             let st = self.state();
-            st.room_relays
-                .iter()
+            st.relays()
                 .filter_map(|(tk, b)| {
                     b.pending_terminal
                         .map(|(state, reason)| (tk.clone(), b.clone(), state, reason))
@@ -423,7 +532,7 @@ impl Engine {
         if pending.is_empty() {
             return;
         }
-        let mut removed_any = false;
+        let mut removed = [false; 2];
         for (hub_task, bridge, state, reason) in pending {
             self.set_ticket_state(&hub_task, state, reason);
             let _ = self
@@ -432,8 +541,8 @@ impl Engine {
                 .task_set(&hub_task, state, reason, None)
                 .await;
             if bridge.legacy_broadcast {
-                if self.state().room_relays.remove(&hub_task).is_some() {
-                    removed_any = true;
+                if self.state().remove_relay(&hub_task).is_some() {
+                    removed[usize::from(bridge.private)] = true;
                 }
                 continue;
             }
@@ -441,17 +550,19 @@ impl Engine {
                 .forward_bridge_terminal_status(&bridge, state, reason)
                 .await;
             if settled {
-                if self.state().room_relays.remove(&hub_task).is_some() {
-                    removed_any = true;
+                if self.state().remove_relay(&hub_task).is_some() {
+                    removed[usize::from(bridge.private)] = true;
                 }
                 if state != TaskState::Completed {
-                    self.settle_bystander_bridge_failure(&bridge).await;
+                    self.settle_bridge_failure(&bridge).await;
                 }
             }
         }
-        if removed_any {
-            self.persist_room_relays().await;
-            self.bump();
+        for private in [false, true] {
+            if removed[usize::from(private)] {
+                self.persist_relays(private).await;
+                self.bump();
+            }
         }
     }
 
@@ -462,11 +573,11 @@ impl Engine {
         let now = self.now();
         let mut legacy_expired: Vec<TaskId> = Vec::new();
         let mut marked_pending = false;
+        let mut marked_private = false;
         {
             let mut st = self.state();
             let keys: Vec<TaskId> = st
-                .room_relays
-                .iter()
+                .relays()
                 .filter(|(_, b)| {
                     let bridge_ttl_s = self.room_relay_bridge_ttl_s(b, &st.peer_grant_caps);
                     b.pending_terminal.is_none()
@@ -476,12 +587,13 @@ impl Engine {
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in keys {
-                if let Some(b) = st.room_relays.get_mut(&k) {
+                if let Some(b) = st.relay_mut(&k) {
                     if b.legacy_broadcast {
                         legacy_expired.push(k);
                     } else {
                         b.pending_terminal = Some((TaskState::Rejected, Some(ReasonCode::Expired)));
                         marked_pending = true;
+                        marked_private |= b.private;
                     }
                 }
             }
@@ -491,6 +603,9 @@ impl Engine {
         }
         if !legacy_expired.is_empty() || marked_pending {
             self.persist_room_relays().await;
+        }
+        if marked_private {
+            self.persist_room_private_relays().await;
         }
         for tk in legacy_expired {
             self.set_ticket_state(&tk, TaskState::Rejected, Some(ReasonCode::Expired));
@@ -654,6 +769,9 @@ impl Engine {
                         }
                         st.in_flight_history_requests.remove(g);
                         if st.announced_wire_caps.remove(g).is_some() {
+                            rc = true;
+                        }
+                        if st.host_announced_wire_caps.remove(g).is_some() {
                             rc = true;
                         }
                         if st.announced_room_caps.remove(g) {
@@ -1086,10 +1204,13 @@ impl Engine {
     }
 
     /// Host side: on startup or reconnect, unicasts a legacy-readable `Control::RoomState` (same
-    /// `rev`, carrying `local_wire_caps()`) to active non-legacy room members whose `peer_grant_caps`
-    /// lacks `CAP_ROOM_HISTORY_V1`, so guests that upgraded BEFORE the host immediately negotiate
-    /// 7-day TTL and room history replay with zero roster change (`F-04` / `ASTRA-01`).
+    /// `rev`, carrying `local_wire_caps()`) with zero roster change to active non-legacy room
+    /// members that either:
+    /// - were never sent this daemon's current capabilities (`host_announced_wire_caps`), so a
+    ///   host upgrade reaches members that upgraded first (`ICR ROOM-PRIVATE-001`); or
+    /// - have not advertised `CAP_ROOM_HISTORY_V1` themselves (`F-04` / `ASTRA-01`).
     pub(crate) async fn reannounce_host_room_caps(&self, on_reconnect: bool) {
+        let current: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
         let targets: Vec<(super::HostRoom, super::HostRoomMember)> = {
             let st = self.state();
             let mut out = Vec::new();
@@ -1105,7 +1226,11 @@ impl Engine {
                         .peer_grant_caps
                         .get(&m.grant)
                         .is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_HISTORY_V1));
-                    if peer_has_hist {
+                    let announced = st
+                        .host_announced_wire_caps
+                        .get(&m.grant)
+                        .is_some_and(|c| current.is_subset(c));
+                    if peer_has_hist && announced {
                         continue;
                     }
                     if !on_reconnect && st.boot_probed_host_room_members.contains(&m.grant) {
@@ -1554,6 +1679,12 @@ impl Engine {
             st.boot_announced_wire_caps.clear();
             st.boot_probed_host_room_members.clear();
             st.room_relays.clear();
+            st.room_private_relays.clear();
+            st.private_threads.clear();
+            st.private_threads_order.clear();
+            st.private_auto_streak.clear();
+            st.host_announced_wire_caps.clear();
+            st.private_caps_refresh_at.clear();
             st.room_history.clear();
             st.room_history_member_envelopes.clear();
             st.in_flight_history_requests.clear();
@@ -1581,6 +1712,7 @@ impl Engine {
         for key in [
             ROOMS_SECRET_KEY,
             ROOM_RELAYS_SECRET_KEY,
+            ROOM_PRIVATE_RELAYS_SECRET_KEY,
             ROOM_HISTORY_SECRET_KEY,
             PEER_GRANT_CAPS_SECRET_KEY,
             GRANT_EXPIRIES_SECRET_KEY,
@@ -1824,6 +1956,7 @@ mod tests {
         let mem_env1 = EnvelopeId::from_timestamp_and_random(100_001, [12; 10]);
         let seq1 = eng
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof: super::super::audience::RoomWide::for_public_send(),
                 room_session: room_sid.clone(),
                 envelope_id: env1.clone(),
                 sent_at: Timestamp(100_001),
@@ -1887,6 +2020,7 @@ mod tests {
         let env2 = EnvelopeId::from_timestamp_and_random(100_003, [21; 10]);
         let seq2 = eng2
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof: super::super::audience::RoomWide::for_public_send(),
                 room_session: room_sid.clone(),
                 envelope_id: env2,
                 sent_at: Timestamp(100_003),
@@ -2072,6 +2206,7 @@ mod tests {
         );
         eng.state().host_rooms.insert(live_sid.clone(), hr);
         eng.record_room_history_entry(RoomHistoryRecordSpec {
+            proof: super::super::audience::RoomWide::for_public_send(),
             room_session: live_sid.clone(),
             envelope_id: EnvelopeId::from_timestamp_and_random(200_002, [13; 10]),
             sent_at: Timestamp(200_002),
@@ -2156,6 +2291,7 @@ mod tests {
                     server_url: Some("https://chat.test".into()),
                     forwarded: true,
                     pending_terminal: None,
+                    private: false,
                 },
             )
         };
@@ -2191,6 +2327,149 @@ mod tests {
                 .get(&tk_modern)
                 .is_none_or(|b| b.pending_terminal.is_some()),
             "ttl_7d_v1 directed bridge must expire after 7 d"
+        );
+    }
+
+    /// ICR ROOM-PRIVATE-001: private bridges live under their own key (an N-1 daemon fans out the
+    /// reply of every bridge it reads from `agentchat/room-relays`), survive a restart, and expire
+    /// without ever moving to the public map.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_relays_persist_apart_from_public_relays_and_expire_privately() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (eng, _) = make_engine_with_secrets(secrets, clock.clone(), store, 91);
+        let bridge = |seed: u8, private: bool| {
+            let addr = DeviceAddr {
+                participant: ParticipantId::from_timestamp_and_random(1, [seed; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [seed; 10]),
+            };
+            let author = RoomAuthor {
+                participant: addr.participant.clone(),
+                device: addr.device.clone(),
+                handle: "m".into(),
+                display_name: "M".into(),
+                session_title: String::new(),
+            };
+            RoomRelayBridge {
+                room_session: SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+                hub_task: TaskId::from_timestamp_and_random(1, [seed; 10]),
+                asker_device: addr.clone(),
+                asker_grant: GrantId::from_timestamp_and_random(1, [seed; 10]),
+                asker_task: TaskId::from_timestamp_and_random(1, [seed + 1; 10]),
+                asker_author: author.clone(),
+                target_device: addr,
+                target_grant: GrantId::from_timestamp_and_random(1, [seed + 2; 10]),
+                target_author: author,
+                thread: ThreadId::from_timestamp_and_random(1, [seed; 10]),
+                question_text: String::new(),
+                legacy_broadcast: false,
+                created_at: Timestamp(1_000_000),
+                target_send_grant: None,
+                owner_participant: Some(eng.me().participant),
+                server_url: Some("https://chat.test".into()),
+                forwarded: true,
+                pending_terminal: None,
+                private,
+            }
+        };
+        let (public, private) = (bridge(10, false), bridge(20, true));
+        {
+            let mut st = eng.state();
+            st.room_relays
+                .insert(public.hub_task.clone(), public.clone());
+            st.room_private_relays
+                .insert(private.hub_task.clone(), private.clone());
+        }
+        eng.persist_relays_of(&public).await;
+        eng.persist_relays_of(&private).await;
+        let stored = async |key: &'static str, aad: &'static [u8]| {
+            eng.get_encrypted_secret::<BTreeMap<TaskId, serde_json::Value>>(key, aad)
+                .await
+                .unwrap()
+        };
+        let public_blob = stored(ROOM_RELAYS_SECRET_KEY, ROOM_RELAYS_AAD).await;
+        assert_eq!(public_blob.keys().collect::<Vec<_>>(), [&public.hub_task]);
+        assert!(public_blob[&public.hub_task].get("private").is_none());
+        let private_blob = stored(ROOM_PRIVATE_RELAYS_SECRET_KEY, ROOM_PRIVATE_RELAYS_AAD).await;
+        assert_eq!(private_blob.keys().collect::<Vec<_>>(), [&private.hub_task]);
+
+        // Restart.
+        {
+            let mut st = eng.state();
+            st.room_relays.clear();
+            st.room_private_relays.clear();
+            st.tickets.clear();
+        }
+        eng.load_room_relays().await;
+        {
+            let st = eng.state();
+            assert!(st.room_relays.contains_key(&public.hub_task));
+            assert!(!st.room_relays.contains_key(&private.hub_task));
+            assert!(st.room_private_relays[&private.hub_task].private);
+            let rebuilt = &st.tickets[&private.hub_task].room;
+            assert!(rebuilt.is_private() && rebuilt.room_session.is_none());
+            assert!(st.tickets[&public.hub_task].room.room_session.is_some());
+        }
+
+        // Expiry marks it for the asker only; it stays in the private map until settled.
+        clock.advance_ms(80 * 3_600 * 1_000);
+        eng.sweep_expired_room_relays().await;
+        let st = eng.state();
+        assert!(!st.room_relays.contains_key(&private.hub_task));
+        assert!(
+            st.room_private_relays
+                .get(&private.hub_task)
+                .is_none_or(|b| b.pending_terminal.is_some())
+        );
+    }
+
+    /// ICR ROOM-PRIVATE-001: a host that upgraded after a member re-announces its capabilities
+    /// even though that member already advertised every capability itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgraded_host_reannounces_caps_it_never_announced() {
+        let (eng, ep) = make_engine_with_secrets(
+            Arc::new(FaultySecretStore::default()),
+            Arc::new(FakeClock::new(1_000_000)),
+            Arc::new(InMemoryStore::new()),
+            92,
+        );
+        let sid = SharedSessionId::from_timestamp_and_random(1, [1; 10]);
+        let current: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
+        let mut v142 = current.clone();
+        assert!(v142.remove(agentchat_protocol::CAP_ROOM_PRIVATE_V1));
+        let grant = |n: u8| GrantId::from_timestamp_and_random(1, [n; 10]);
+        {
+            let mut st = eng.state();
+            let mut members = serde_json::Map::new();
+            for n in [2u8, 3, 4] {
+                members.insert(
+                    grant(n).to_string(),
+                    serde_json::json!({
+                        "grant": grant(n),
+                        "participant": ParticipantId::from_timestamp_and_random(1, [n; 10]),
+                        "device": DeviceId::from_timestamp_and_random(1, [n; 10]),
+                        "display_name": "M",
+                        "session": SharedSessionId::from_timestamp_and_random(1, [n; 10]),
+                    }),
+                );
+                st.peer_grant_caps.insert(grant(n), current.clone());
+            }
+            let room: HostRoom = serde_json::from_value(serde_json::json!({
+                "session": sid, "endpoint": ep, "title": "AOS", "group_capable": true,
+                "active": true, "rev": 1, "next_seq": 1, "members": members,
+            }))
+            .unwrap();
+            st.host_rooms.insert(sid, room);
+            // Member 2 heard everything, member 3 only what v0.142 announced, member 4 nothing
+            // recorded (v0.142 never kept this map).
+            st.host_announced_wire_caps.insert(grant(2), current);
+            st.host_announced_wire_caps.insert(grant(3), v142);
+        }
+        eng.reannounce_host_room_caps(false).await;
+        assert_eq!(
+            eng.state().boot_probed_host_room_members,
+            BTreeSet::from([grant(3), grant(4)])
         );
     }
 
@@ -2266,6 +2545,7 @@ mod tests {
                         legacy: false,
                         session: Some(host_sid.clone()),
                         disconnected: false,
+                        private_capable: false,
                     }],
                     self_session: None,
                     self_session_title: None,

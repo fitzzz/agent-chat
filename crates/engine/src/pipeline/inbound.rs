@@ -28,6 +28,8 @@ use crate::engine::{
 };
 use crate::local::LoopbackEnvelope;
 use crate::origin::OriginEvidence;
+use crate::room::audience::RoomWide;
+use crate::room::private::{PrivateIntake, private_failure_guidance, private_wake_title};
 use crate::tripwire;
 
 const PENDING_INBOX_INDEX_KEY: &str = "agentchat/pending-inbox-index";
@@ -1644,6 +1646,33 @@ impl Engine {
             }
             self.persist_rate_state().await;
         }
+        // ICR ROOM-PRIVATE-001: decide who a private group message is for before anything can be
+        // shown, held, or relayed.
+        let private_intake = match &body.kind {
+            BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                let private = rt.private.as_ref()?;
+                Some(self.classify_private_intake(&header, rt, &private.peer))
+            }),
+            _ => None,
+        };
+        let verdict = match private_intake {
+            None | Some(PrivateIntake::Own) => verdict,
+            Some(intake) => match self.gate_private_transit(verdict, intake) {
+                Ok(verdict) => verdict,
+                Err(code) => {
+                    let _ = self
+                        .send_status(
+                            &header.from,
+                            &header.grant,
+                            &body,
+                            TaskState::Rejected,
+                            Some(code),
+                        )
+                        .await;
+                    return InboundOutcome::Processed;
+                }
+            },
+        };
         let raw_legacy_inform = matches!(
             &body.kind,
             BodyKind::Request(req) if req.intent == Intent::Inform
@@ -1836,7 +1865,10 @@ impl Engine {
                         .await;
                 }
                 // `T-16`: Skip recording noisy `BlockedByPolicy` activity for late/unsolicited `Status` frames.
-                if !matches!(body.kind, BodyKind::Status(_)) {
+                // A private message this host only relays never shows in its own activity either.
+                if !matches!(body.kind, BodyKind::Status(_))
+                    && private_intake != Some(PrivateIntake::HubTransit)
+                {
                     self.record_activity(
                         agentchat_server_contract::ActivityEventKind::BlockedByPolicy,
                         format!("Blocked an incoming message ({code:?})."),
@@ -1850,6 +1882,44 @@ impl Engine {
             InboundVerdict::Drop { .. } => {}
         }
         InboundOutcome::Processed
+    }
+
+    /// Applies the host's own policy verdict to a private request it only relays, or cannot place
+    /// (ICR ROOM-PRIVATE-001).
+    ///
+    /// Holds that protect the host's own agent do not apply to a message it never sees: the hub
+    /// still runs outbound DLP and the recipient runs its full policy. Any other hold rejects
+    /// back to the sender, because a hold card would show the message to the host.
+    fn gate_private_transit(
+        &self,
+        verdict: InboundVerdict,
+        intake: PrivateIntake,
+    ) -> Result<InboundVerdict, ReasonCode> {
+        use agentchat_policy::HoldReason;
+        match verdict {
+            InboundVerdict::Deliver(_) | InboundVerdict::Hold(_)
+                if intake == PrivateIntake::Unroutable =>
+            {
+                Err(ReasonCode::Unavailable)
+            }
+            InboundVerdict::Hold(held) => match held.get().reason {
+                HoldReason::AskMeFirstMode
+                | HoldReason::LiveConfinementUnavailable
+                | HoldReason::SensitiveContent => agentchat_policy::release(
+                    held,
+                    agentchat_policy::OwnerDecision::ApproveLive,
+                    self.now(),
+                )
+                .map(InboundVerdict::Deliver)
+                .ok_or(ReasonCode::PolicyDenied),
+                HoldReason::Paused => Err(ReasonCode::Unavailable),
+                HoldReason::BudgetExceeded | HoldReason::LoopBreaker => {
+                    Err(ReasonCode::RateLimited)
+                }
+                _ => Err(ReasonCode::PolicyDenied),
+            },
+            other => Ok(other),
+        }
     }
 
     pub(crate) async fn open_inbound_ticket(
@@ -1890,31 +1960,40 @@ impl Engine {
         {
             return;
         }
-        let verified_room = req.room.as_ref().and_then(|rt| {
-            if let Some(gk) = self.room_binding_for_inbound(header, &rt.session) {
-                let host = self
+        let private_meta = req
+            .room
+            .as_ref()
+            .and_then(|rt| self.private_inbound(&header.from, &header.grant, rt))
+            .map(|p| p.ticket_meta());
+        let verified_room = req
+            .room
+            .as_ref()
+            .filter(|rt| rt.private.is_none())
+            .and_then(|rt| {
+                if let Some(gk) = self.room_binding_for_inbound(header, &rt.session) {
+                    let host = self
+                        .state()
+                        .guest_rooms
+                        .get(&gk)
+                        .map(|gr| gr.host.clone())
+                        .unwrap_or_else(|| header.from.clone());
+                    Some((rt, host))
+                } else if self
                     .state()
-                    .guest_rooms
-                    .get(&gk)
-                    .map(|gr| gr.host.clone())
-                    .unwrap_or_else(|| header.from.clone());
-                Some((rt, host))
-            } else if self
-                .state()
-                .host_rooms
-                .get(&rt.session)
-                .is_some_and(|hr| hr.active && hr.members.contains_key(&header.grant))
-            {
-                Some((rt, self.me()))
-            } else {
-                None
-            }
-        });
+                    .host_rooms
+                    .get(&rt.session)
+                    .is_some_and(|hr| hr.active && hr.members.contains_key(&header.grant))
+                {
+                    Some((rt, self.me()))
+                } else {
+                    None
+                }
+            });
         let (reply_optional, room_session, room_host) = match verified_room {
             Some((rt, host)) => (!rt.reply_expected, Some(rt.session.clone()), Some(host)),
             None => (false, None, None),
         };
-        let effective_evidence = if room_session.is_some() {
+        let effective_evidence = if room_session.is_some() || private_meta.is_some() {
             None
         } else {
             origin_evidence
@@ -1940,13 +2019,14 @@ impl Engine {
             waiting: 0,
             content_waiters: 0,
             live_approved: false,
-            room: crate::room::RoomTicketMeta {
+            room: private_meta.unwrap_or(crate::room::RoomTicketMeta {
                 reply_optional,
                 room_session,
                 room_host,
                 room_author_label: None,
                 room_to_label: None,
-            },
+                private_room: None,
+            }),
         };
         let _ = self
             .inner
@@ -1965,6 +2045,23 @@ impl Engine {
     ) -> bool {
         let header = opened.header().clone();
         let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
+        if let BodyKind::Request(req) = &delivery.get().body.kind
+            && let Some(rt) = req.room.as_ref().filter(|rt| rt.private.is_some())
+        {
+            if let Some(ok) = self.hub_handle_room_request(&delivery, false).await {
+                return ok;
+            }
+            // Not a hub relay, so it must be verifiably addressed to this session. Never fall
+            // through to delivering someone else's private message as an ordinary 1:1.
+            if self
+                .private_inbound(&header.from, &header.grant, rt)
+                .is_none()
+            {
+                self.reject_request(&delivery, ReasonCode::Unavailable)
+                    .await;
+                return true;
+            }
+        }
         match delivery.get().route {
             Route::ReplyToAsker => self.on_reply(&header, &delivery, evidence).await,
             Route::NoteNoWake => match delivery.get().body.kind.clone() {
@@ -2035,6 +2132,7 @@ impl Engine {
                                 to: Some(to_label),
                                 participants,
                                 reply_expected: Some(false),
+                                private: false,
                             },
                             is_note: false,
                             human_only: true,
@@ -2054,6 +2152,7 @@ impl Engine {
                             quiet_ride_along: room_tag.quiet,
                             room_session: Some(room_tag.session.clone()),
                             room_host: Some(host_addr),
+                            private_room: None,
                             source_envelope_id: Some(delivery.get().envelope_id.clone()),
                             explicit_read_only_clamp: false,
                             requeue_count: 0,
@@ -2181,6 +2280,8 @@ impl Engine {
                 .is_some()
         });
         let is_room_msg = verified_room_tag.is_some();
+        let private_info =
+            verified_room_tag.and_then(|rt| self.private_inbound(&header.from, &header.grant, rt));
         let Some(session_id) = d.effective_target().cloned() else {
             self.reject_request(&delivery, ReasonCode::PolicyDenied)
                 .await;
@@ -2239,6 +2340,18 @@ impl Engine {
             return true;
         }
         let room_meta = verified_room_tag.map(|rt| {
+            // Private messages bypass `guest_room_inbound_meta`, which updates the shared thread
+            // and sequence tracking.
+            if let Some(p) = &private_info {
+                return (
+                    rt.clone(),
+                    p.title.clone(),
+                    p.from_label.clone(),
+                    p.to_label.clone(),
+                    p.participants(),
+                    p.room.host.clone(),
+                );
+            }
             let (room_title, from_label, to_label, participants, host_addr, needs_persist) =
                 self.guest_room_inbound_meta(&header, &d.body.thread, rt);
             room_needs_persist = needs_persist;
@@ -2251,6 +2364,10 @@ impl Engine {
                 host_addr,
             )
         });
+        if let Some(p) = &private_info {
+            room_needs_persist = self.record_private_thread(&d.body.thread, &p.room);
+        }
+        let private_room = private_info.map(|p| p.room);
         if room_needs_persist {
             self.persist_rooms().await;
         }
@@ -2269,7 +2386,9 @@ impl Engine {
                 t.live_approved = true;
                 t.endpoint = Some(session.endpoint.clone());
                 t.session = Some(session_id.clone());
-                if let Some((ref rt, _, ref from_label, _, _, ref host_addr)) = room_meta {
+                if private_room.is_some() {
+                    t.origin_evidence = None;
+                } else if let Some((ref rt, _, ref from_label, _, _, ref host_addr)) = room_meta {
                     t.room.reply_optional = !rt.reply_expected;
                     t.room.room_session = Some(rt.session.clone());
                     t.room.room_host = Some(host_addr.clone());
@@ -2357,8 +2476,8 @@ impl Engine {
                     parts.clone(),
                     Some(rt.reply_expected),
                     rt.quiet,
-                    Some(rt.session.clone()),
-                    Some(host_addr.clone()),
+                    private_room.is_none().then(|| rt.session.clone()),
+                    private_room.is_none().then(|| host_addr.clone()),
                 )
             } else {
                 let source = self.classify_origin(&d.from, Some(&evidence)).await;
@@ -2408,6 +2527,7 @@ impl Engine {
                         to: to_label,
                         participants,
                         reply_expected,
+                        private: private_room.is_some(),
                     },
                     is_note: false,
                     human_only: false,
@@ -2427,6 +2547,7 @@ impl Engine {
                     quiet_ride_along,
                     room_session: room_session.clone(),
                     room_host: room_host.clone(),
+                    private_room: private_room.clone(),
                     source_envelope_id: Some(d.envelope_id.clone()),
                     explicit_read_only_clamp: capability == ConfineCapability::ReadOnly,
                     requeue_count: 0,
@@ -2456,8 +2577,9 @@ impl Engine {
                 Some(&session.id),
             );
             if !was_uncertain && !quiet_ride_along {
-                let incoming_route = match (room_host, room_session) {
-                    (Some(host), Some(rs)) => {
+                let incoming_route = match (&private_room, room_host, room_session) {
+                    (Some(p), _, _) => p.route_key(),
+                    (None, Some(host), Some(rs)) => {
                         crate::origin::PeerRouteKey::Room { host, session: rs }
                     }
                     _ => self.peer_route_key(&d.from, Some(&d.grant)),
@@ -2471,11 +2593,18 @@ impl Engine {
                     }
                 };
                 if !busy {
+                    let topic = room_meta.as_ref().map(|(_, t, _, _, _, _)| {
+                        if private_room.is_some() {
+                            private_wake_title(t)
+                        } else {
+                            t.clone()
+                        }
+                    });
                     self.ring_live_with_title(
                         &session.endpoint,
                         &delivery,
                         Some(&from_display),
-                        room_meta.as_ref().map(|(_, t, _, _, _, _)| t.as_str()),
+                        topic.as_deref(),
                     )
                     .await;
                 }
@@ -2534,13 +2663,14 @@ impl Engine {
             }
         }
 
-        let ticket_room_info = matched_ticket.room.room_session.clone().map(|rs| {
+        let ticket_room_info = matched_ticket.room.room_ref().map(|(host, rs)| {
             (
-                rs,
-                matched_ticket.room.room_host.clone(),
+                rs.clone(),
+                host.cloned(),
                 matched_ticket.room.room_author_label.clone(),
             )
         });
+        let private_room = matched_ticket.room.private_room.clone();
         let me = self.me();
         let is_local_pair = self.is_local_pair_grant(&d.grant);
         // `T-01`: Honor `reply.author` ONLY when the matched outbound ticket belongs to a verified
@@ -2559,7 +2689,23 @@ impl Engine {
                 let hr_meta = ticket_room_info
                     .as_ref()
                     .and_then(|(rs, _, _)| self.state().host_rooms.get(rs).cloned());
-                let from_label = if allow_reply_author && let Some(author) = &reply.author {
+                // Only the addressed member can answer a private ask, so name them from the roster
+                // (exact session) rather than from the relayed author.
+                let private_label = private_room.as_ref().and_then(|p| {
+                    let roster = &gr_meta.as_ref()?.members;
+                    let m = roster
+                        .iter()
+                        .find(|m| m.session.as_ref() == Some(&p.peer_session))?;
+                    Some(crate::room::format_safe_peer_member_label(
+                        &m.handle,
+                        &m.display_name,
+                        crate::room::member_disambiguator(m, roster),
+                        &self.display_name(),
+                    ))
+                });
+                let from_label = if let Some(label) = private_label {
+                    label
+                } else if allow_reply_author && let Some(author) = &reply.author {
                     let roster = gr_meta.as_ref().map_or(&[][..], |g| g.members.as_slice());
                     self.guest_room_author_label(author, roster)
                 } else if let Some((_, _, Some(label))) = &ticket_room_info {
@@ -2612,6 +2758,15 @@ impl Engine {
                 )
             };
 
+        let private_title = private_room
+            .as_ref()
+            .map(|_| private_wake_title(room_title.as_deref().unwrap_or("group chat")));
+        let (reply_to, participants) = if private_room.is_some() {
+            let own = self.own_group_label(Some(&d.grant));
+            (Some(own.clone()), vec![from_display.clone(), own])
+        } else {
+            (None, participants)
+        };
         let endpoint = matched_ticket.endpoint.clone();
         let content_waiters = matched_ticket.content_waiters;
         let thread_label = matched_ticket.session.clone();
@@ -2640,9 +2795,10 @@ impl Engine {
                     from_device,
                     item_kind: Some(InboxItemKind::Reply),
                     room: room_title,
-                    to: None,
+                    to: reply_to,
                     participants,
                     reply_expected: None,
+                    private: private_room.is_some(),
                 },
                 is_note: false,
                 human_only: false,
@@ -2660,8 +2816,9 @@ impl Engine {
                 seq: 0,
                 reply_optional: false,
                 quiet_ride_along: false,
-                room_session: ticket_room_info.as_ref().map(|(rs, _, _)| rs.clone()),
-                room_host: ticket_room_info.as_ref().and_then(|(_, rh, _)| rh.clone()),
+                room_session: matched_ticket.room.room_session.clone(),
+                room_host: matched_ticket.room.room_host.clone(),
+                private_room: private_room.clone(),
                 source_envelope_id: Some(d.envelope_id.clone()),
                 explicit_read_only_clamp: false,
                 requeue_count: 0,
@@ -2701,7 +2858,10 @@ impl Engine {
             .task_set(&task, TaskState::Completed, None, Some(&d.sanitized_text))
             .await;
         // `T-12`: Fan out reply to host bystanders strictly AFTER `persist_inbox_strict()` succeeds.
-        if let Some((ref room_sid, _, _)) = ticket_room_info
+        // A private ticket yields no proof, so neither fan-out nor history can happen.
+        let proof = RoomWide::from_public_ticket(&matched_ticket.room);
+        if let Some(proof) = proof
+            && let Some((ref room_sid, _, _)) = ticket_room_info
             && self
                 .state()
                 .host_rooms
@@ -2709,6 +2869,7 @@ impl Engine {
                 .is_some_and(|r| r.active)
         {
             self.fanout_reply_to_host_bystanders(
+                proof,
                 room_sid,
                 &d.grant,
                 &d.envelope_id,
@@ -2718,12 +2879,15 @@ impl Engine {
                 &reply.refs,
             )
             .await;
-        } else if ticket_room_info.is_some() {
+        } else if proof.is_some() {
             self.record_guest_room_seen_envelope(&d.grant, d.envelope_id.clone())
                 .await;
         }
         self.bump();
-        let label = self.received_title(thread_label.as_ref()).await;
+        let label = match private_title {
+            Some(title) => title,
+            None => self.received_title(thread_label.as_ref()).await,
+        };
         if content_waiters > 0 {
             self.record_local_activity(
                 format!("{from_display} replied on {label} (delivered)"),
@@ -2798,7 +2962,7 @@ impl Engine {
         }
         let d = delivery.get();
         let task = d.body.task.clone();
-        let (known, terminal, wake_info) = {
+        let (known, terminal, wake_info, recheck_private_caps) = {
             let mut st = self.state();
             match st.tickets.get_mut(&task) {
                 Some(t) if ticket_matches_response(t, header, &d.body) => {
@@ -2824,13 +2988,20 @@ impl Engine {
                             t.session.clone(),
                             t.room.room_session.clone(),
                             t.room.room_host.clone(),
+                            t.room.private_room.clone(),
                         ))
                     } else {
                         None
                     };
-                    (true, is_terminal, wake)
+                    let recheck_caps = t.room.is_private()
+                        && status.state == TaskState::Rejected
+                        && matches!(
+                            status.reason,
+                            Some(ReasonCode::Unavailable | ReasonCode::PolicyDenied)
+                        );
+                    (true, is_terminal, wake, recheck_caps)
                 }
-                _ => (false, false, None),
+                _ => (false, false, None, false),
             }
         };
         if terminal {
@@ -2844,9 +3015,16 @@ impl Engine {
                 .await;
             self.bump();
         }
-        if let Some((endpoint, _session, room_session, room_host)) = wake_info {
+        if recheck_private_caps {
+            self.refresh_host_private_caps(&d.grant).await;
+        }
+        if let Some((endpoint, _session, room_session, room_host, private_room)) = wake_info {
             let (from_display, _, _trust_label) = self.peer_trust_label(&d.from).await;
+            let private_failure = private_room
+                .as_ref()
+                .and_then(|_| private_failure_guidance(status.state, status.reason));
             let detail = match status.reason {
+                _ if let Some(text) = private_failure => text.to_string(),
                 Some(r) => format!("Request {:?} ({r:?})", status.state),
                 None => format!("Request {:?}", status.state),
             };
@@ -2868,6 +3046,7 @@ impl Engine {
                     to: None,
                     participants: Vec::new(),
                     reply_expected: None,
+                    private: false,
                 },
                 is_note: false,
                 human_only: false,
@@ -2887,6 +3066,7 @@ impl Engine {
                 quiet_ride_along: false,
                 room_session,
                 room_host,
+                private_room,
                 source_envelope_id: Some(d.envelope_id.clone()),
                 explicit_read_only_clamp: false,
                 requeue_count: 0,

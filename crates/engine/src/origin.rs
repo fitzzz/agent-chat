@@ -72,6 +72,43 @@ pub(crate) enum PeerRouteKey {
         host: DeviceAddr,
         session: SharedSessionId,
     },
+    /// One private pair inside a group chat (ICR ROOM-PRIVATE-001).
+    RoomPrivate {
+        host: DeviceAddr,
+        session: SharedSessionId,
+        peer_session: SharedSessionId,
+    },
+}
+
+impl PeerRouteKey {
+    /// Whether a confined turn on this route may send to `target` (`max_hops = 1`): the same
+    /// route, or narrowing from a group message to one private pair of that same group. A turn
+    /// started by a private message can never widen to the group or to another member.
+    #[must_use]
+    pub(crate) fn permits_outbound(&self, target: &Self) -> bool {
+        self == target
+            || matches!(
+                (self, target),
+                (
+                    Self::Room { host, session },
+                    Self::RoomPrivate { host: h, session: s, .. },
+                ) if host == h && session == s
+            )
+    }
+
+    /// Static reason shown when [`Self::permits_outbound`] refuses, overriding `default` for
+    /// turns started by a private message.
+    #[must_use]
+    pub(crate) fn scope_error(&self, default: &str) -> EngineError {
+        EngineError::Forbidden(
+            if matches!(self, Self::RoomPrivate { .. }) {
+                agentchat_policy::guidance::GROUP_PRIVATE_TURN_SCOPE
+            } else {
+                default
+            }
+            .to_string(),
+        )
+    }
 }
 
 fn hold_origin_key(hold: &HoldId) -> String {
@@ -409,7 +446,7 @@ impl Engine {
             return item;
         }
         // Group-chat traffic is ALWAYS fail-closed `PeerOrigin::Peer` (ICR GROUP-CHAT-001).
-        if entry.room_session.is_some() || item.room.is_some() {
+        if entry.is_room() || item.room.is_some() {
             item.source = PeerOrigin::Peer;
             return item;
         }
@@ -447,7 +484,7 @@ impl Engine {
             return item;
         }
         // Group-chat traffic is ALWAYS fail-closed `PeerOrigin::Peer` (ICR GROUP-CHAT-001).
-        if entry.room_session.is_some() || item.room.is_some() {
+        if entry.is_room() || item.room.is_some() {
             item.source = PeerOrigin::Peer;
             return item;
         }
@@ -786,5 +823,47 @@ impl Engine {
             }
         }
         self.persist_confined_turns().await;
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn private_routes_narrow_from_their_room_and_never_widen() {
+        let host = |n: u8| DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [n; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [n; 10]),
+        };
+        let sid = |n: u8| SharedSessionId::from_timestamp_and_random(1, [n; 10]);
+        let room = |h: u8, s: u8| PeerRouteKey::Room {
+            host: host(h),
+            session: sid(s),
+        };
+        let pair = |h: u8, s: u8, p: u8| PeerRouteKey::RoomPrivate {
+            host: host(h),
+            session: sid(s),
+            peer_session: sid(p),
+        };
+        let remote = PeerRouteKey::Remote {
+            addr: host(1),
+            grant: None,
+        };
+        assert!(room(1, 1).permits_outbound(&room(1, 1)));
+        assert!(room(1, 1).permits_outbound(&pair(1, 1, 5)));
+        assert!(pair(1, 1, 5).permits_outbound(&pair(1, 1, 5)));
+        for (from, to) in [
+            (pair(1, 1, 5), room(1, 1)),
+            (pair(1, 1, 5), pair(1, 1, 6)),
+            (pair(1, 1, 5), remote.clone()),
+            (room(1, 1), room(1, 2)),
+            (room(1, 1), pair(1, 2, 5)),
+            (room(1, 1), pair(2, 1, 5)),
+            (room(1, 1), remote.clone()),
+            (remote.clone(), pair(1, 1, 5)),
+        ] {
+            assert!(!from.permits_outbound(&to), "{from:?} -> {to:?}");
+        }
     }
 }

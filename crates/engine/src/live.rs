@@ -59,6 +59,8 @@ use crate::engine::{
 };
 use crate::holds::DecideOutcome;
 use crate::origin::{OriginEvidence, PeerRouteKey};
+use crate::room::audience::RoomWide;
+use crate::room::private::private_wake_title;
 use crate::room::route_key_for_live_item;
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
@@ -143,6 +145,10 @@ pub struct ConfinedTurn {
     /// Host device address when this turn belongs to a group chat (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_host: Option<DeviceAddr>,
+    /// Set ONLY on turns started by a private 1-member group message, whose `room_session` and
+    /// `room_host` stay `None` (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_room: Option<crate::room::PrivateRoomRef>,
     /// `true` when this turn started directly in `Cooling` (optional-only group wake); the first
     /// `PreInvocation` clears this flag instead of releasing confinement (`T-02`).
     #[serde(default)]
@@ -326,6 +332,7 @@ pub(crate) fn live_entry_visible(
             entry.peer_route_grant.as_ref(),
             entry.room_host.as_ref(),
             entry.room_session.as_ref(),
+            entry.private_room.as_ref(),
         )
     });
     let allowed = match filter {
@@ -334,6 +341,8 @@ pub(crate) fn live_entry_visible(
         LiveFilter::SamePeer(route) => {
             if let Some(ref er) = entry_route {
                 er == route
+            } else if let Some(p) = &entry.private_room {
+                p.route_key() == *route
             } else if let (Some(h), Some(s)) = (&entry.room_host, &entry.room_session) {
                 PeerRouteKey::Room {
                     host: h.clone(),
@@ -637,6 +646,11 @@ pub(crate) fn delegated_cannot_clamp(
 }
 
 impl ConfinedTurn {
+    /// `true` for turns started by any public or private group-chat message.
+    pub(crate) fn is_room(&self) -> bool {
+        self.room_session.is_some() || self.private_room.is_some()
+    }
+
     /// `true` once a host-delegated turn's `Cooling` window is over.
     pub(crate) fn delegated_cooling_is_over(&self, now: Timestamp) -> bool {
         self.host_delegated && self.phase == ConfinePhase::Cooling && self.marker_expires_at <= now
@@ -2078,6 +2092,7 @@ impl Engine {
                 t.peer_route_grant.as_ref(),
                 t.room_host.as_ref(),
                 t.room_session.as_ref(),
+                t.private_room.as_ref(),
             )),
         }
     }
@@ -2353,10 +2368,8 @@ impl Engine {
                                 Some(sid) => self.session_record(sid).await.ok(),
                                 None => None,
                             };
-                            let base_cap = self.turn_base_capability(
-                                session_rec.as_ref(),
-                                turn.room_session.is_some(),
-                            );
+                            let base_cap =
+                                self.turn_base_capability(session_rec.as_ref(), turn.is_room());
                             turn.phase = ConfinePhase::Cooling;
                             turn.capability = base_cap;
                             turn.allow_once_digests.clear();
@@ -2399,6 +2412,7 @@ impl Engine {
                                         room_host: turn.room_host.clone(),
                                         room_author_label: None,
                                         room_to_label: None,
+                                        private_room: turn.private_room.clone(),
                                     },
                                 });
                         }
@@ -2723,7 +2737,7 @@ impl Engine {
             .position(|(t, _)| !t.room.reply_optional)
             .unwrap_or(resolved.len() - 1);
         let (primary_ticket, _raw_cap) = resolved[primary_idx].clone();
-        let is_room = primary_ticket.room.room_session.is_some();
+        let is_room = primary_ticket.room.is_room();
         let primary_cap = if batch_read_only {
             ConfineCapability::ReadOnly
         } else {
@@ -2785,6 +2799,7 @@ impl Engine {
             peer_route_grant: Some(primary_ticket.grant.clone()),
             room_session: primary_ticket.room.room_session.clone(),
             room_host: primary_ticket.room.room_host.clone(),
+            private_room: primary_ticket.room.private_room.clone(),
             started_in_cooling,
             host_delegated,
             released_tickets,
@@ -2882,9 +2897,7 @@ impl Engine {
             st.turns
                 .get(endpoint)
                 .filter(|t| &t.ticket == ticket)
-                .map_or((None, false), |t| {
-                    (t.session.clone(), t.room_session.is_some())
-                })
+                .map_or((None, false), |t| (t.session.clone(), t.is_room()))
         };
         let session_rec = match &session_id {
             Some(sid) => self.session_record(sid).await.ok(),
@@ -2934,7 +2947,7 @@ impl Engine {
             Some(sid) => self.session_record(sid).await.ok(),
             None => None,
         };
-        let is_room = ticket.room.room_session.is_some();
+        let is_room = ticket.room.is_room();
         let now = self.now();
         let until = now.saturating_add_secs(self.delegated_cooling_s());
         Some(ConfinedTurn {
@@ -2960,6 +2973,7 @@ impl Engine {
             peer_route_grant: Some(ticket.grant.clone()),
             room_session: ticket.room.room_session.clone(),
             room_host: ticket.room.room_host.clone(),
+            private_room: ticket.room.private_room.clone(),
             started_in_cooling: false,
             host_delegated: true,
             released_tickets: BTreeSet::from([ticket.task.clone()]),
@@ -3225,8 +3239,11 @@ impl Engine {
             }
             self.forget_stored_inbound_ticket(&entry.ticket).await;
             self.remove_local_task_bridge(&entry.ticket).await;
-            if let Some(ref room_session) = entry.host_directed_room {
+            if let Some(ref room_session) = entry.host_directed_room
+                && let Some(proof) = RoomWide::from_public_close(&entry)
+            {
                 self.settle_bystander_host_decline(
+                    proof,
                     room_session,
                     &entry.grant,
                     &entry.peer.participant,
@@ -3504,10 +3521,14 @@ impl Engine {
                 let delivery = st.live_deliveries.get(&e.item.ticket)?.clone();
                 Some((
                     delivery,
-                    e.room_session
-                        .is_some()
-                        .then(|| e.item.from_display.clone()),
-                    e.item.room.clone(),
+                    e.is_room().then(|| e.item.from_display.clone()),
+                    e.item.room.as_deref().map(|title| {
+                        if e.private_room.is_some() {
+                            private_wake_title(title)
+                        } else {
+                            title.to_string()
+                        }
+                    }),
                 ))
             })
         };
@@ -3915,11 +3936,12 @@ impl Engine {
             .get("thread")
             .and_then(Value::as_str)
             .and_then(|s| ThreadId::parse(s).ok());
+        let private = tool_input.get("visibility").and_then(Value::as_str) == Some("private");
         let same_peer_target = match tool_input.get("peer").and_then(Value::as_str) {
             Some(peer) => self
-                .resolve_peer_route_key(Some(endpoint), peer, thread_hint.as_ref())
+                .resolve_peer_route_key(Some(endpoint), peer, thread_hint.as_ref(), private)
                 .await
-                .is_some_and(|route| route == turn_route),
+                .is_some_and(|route| turn_route.permits_outbound(&route)),
             None => false,
         };
         let verdict = evaluate_tool_with_scope(
@@ -3999,7 +4021,7 @@ impl Engine {
         }
         // Standing policy: an unforgeable ActGrant upgrades the turn without asking.
         // NEVER auto-upgrade group-chat turns (`T-02`, ICR GROUP-CHAT-001).
-        if turn.room_session.is_none()
+        if !turn.is_room()
             && let Some(record) = &session
         {
             let policy = self.effective_action_policy(record);
@@ -4053,7 +4075,7 @@ impl Engine {
             let _ = self.write_marker(&turn).await;
             self.persist_confined_turns().await;
             if let Some(session) = turn.session.clone() {
-                let peer_display = if turn.room_session.is_some() {
+                let peer_display = if turn.is_room() {
                     self.ticket(&turn.ticket)
                         .and_then(|t| t.room.room_author_label)
                         .unwrap_or_else(|| "group member".to_string())
@@ -4083,7 +4105,7 @@ impl Engine {
         let now = self.now();
         let wait_s = u64::from(self.limits().inbox_wait_max_s);
         let confirm_code = format!("{:06}", self.inner.ids.u64() % 1_000_000);
-        let (from_display, from_verified, peer_device) = if turn.room_session.is_some() {
+        let (from_display, from_verified, peer_device) = if turn.is_room() {
             // `T-08`: Attribute group action cards to verified RoomAuthor (`from_verified = false`),
             // never misattributing relayed messages to the host!
             let author = self
@@ -4204,7 +4226,7 @@ impl Engine {
                 h.session.clone(),
                 h.confirm_code.clone(),
                 matching_turn.is_some(),
-                matching_turn.is_some_and(|t| t.room_session.is_some()),
+                matching_turn.is_some_and(ConfinedTurn::is_room),
             )
         };
         if caller.kind == ClientKind::Cli && confirm_code != Some(expected_code.as_str()) {
@@ -4374,6 +4396,7 @@ impl Engine {
                         e.peer_route_grant.as_ref(),
                         e.room_host.as_ref(),
                         e.room_session.as_ref(),
+                        e.private_room.as_ref(),
                     ) == *target_route
                 })
         })
@@ -4526,6 +4549,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             is_note: false,
             human_only: false,
@@ -4550,6 +4574,7 @@ mod tests {
             quiet_ride_along: false,
             room_session: None,
             room_host: None,
+            private_room: None,
             source_envelope_id: None,
             explicit_read_only_clamp: live,
             requeue_count: 0,
@@ -5033,6 +5058,7 @@ mod tests {
             pending_terminal: None,
             owner_participant: None,
             server_url: None,
+            private: false,
         };
         engine.state().room_relays.insert(hub_task.clone(), bridge);
         engine.persist_room_relays().await;
@@ -5099,6 +5125,7 @@ mod tests {
                     room_host: Some(test_me()),
                     room_author_label: None,
                     room_to_label: None,
+                    private_room: None,
                 },
             },
         );
@@ -5200,6 +5227,7 @@ mod tests {
                 in_reply_to: None,
                 to_sessions: vec![],
                 auto_paused_notice: false,
+                private: None,
             },
             "Missed messages".into(),
             vec!["destructive_git".into()],

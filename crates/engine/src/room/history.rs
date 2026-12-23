@@ -76,6 +76,9 @@ pub(crate) struct StoredRoomHistory {
 
 /// Typed Parameter Object for recording a delivered room post or reply in the host ring buffer.
 pub(crate) struct RoomHistoryRecordSpec {
+    /// Proof that this message is not private (`ICR ROOM-PRIVATE-001`): history is replayed to
+    /// every member.
+    pub proof: super::audience::RoomWide,
     pub room_session: SharedSessionId,
     pub envelope_id: EnvelopeId,
     pub sent_at: Timestamp,
@@ -174,6 +177,7 @@ impl Engine {
         &self,
         spec: RoomHistoryRecordSpec,
     ) -> Option<u64> {
+        let _: super::audience::RoomWide = spec.proof;
         let max_entries = usize::from(self.limits().room_history_max_entries).max(1);
         let raw_text = truncate_utf8_bytes(&spec.text, MAX_HISTORY_ENTRY_TEXT_BYTES);
         // Defense-in-depth DLP (`F-09`): never persist raw High/Critical/unredactable secrets
@@ -944,6 +948,7 @@ impl Engine {
             in_reply_to: None,
             to_sessions: Vec::new(),
             auto_paused_notice: false,
+            private: None,
         };
         let catchup_delivery = if live_mode_eligible {
             build_room_catchup_delivery(
@@ -983,6 +988,7 @@ impl Engine {
             to: Some("everyone".to_string()),
             participants,
             reply_expected: Some(false),
+            private: false,
         };
 
         let entry = InboxEntry {
@@ -1006,6 +1012,7 @@ impl Engine {
             quiet_ride_along: false,
             room_session: Some(guest_room.host_session.clone()),
             room_host: Some(guest_room.host.clone()),
+            private_room: None,
             source_envelope_id: Some(header.id.clone()),
             explicit_read_only_clamp: store_as_live && live_cap == ConfineCapability::ReadOnly,
             requeue_count: 0,
@@ -1039,6 +1046,7 @@ impl Engine {
                     room_host: Some(guest_room.host.clone()),
                     room_author_label: Some(from_display.clone()),
                     room_to_label: Some("everyone".to_string()),
+                    private_room: None,
                 },
             })
         } else {

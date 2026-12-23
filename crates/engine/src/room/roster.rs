@@ -15,6 +15,7 @@ use agentchat_protocol::{
 use agentchat_server_contract::DirectoryParticipant;
 
 use super::model::{GuestRoom, HostRoom, HostRoomMember, MAX_ROOM_THREADS, MemberRegistration};
+use super::private::member_private_capable;
 use super::{
     format_member_label, format_safe_peer_member_label, member_disambiguator, resolve_to_label,
     roster_participant_labels, split_handle_and_display,
@@ -41,6 +42,14 @@ pub(crate) struct InboundRoomState<'a> {
 }
 
 impl Engine {
+    /// `true` iff `grant` belongs to an active member of the group this daemon hosts as `session`.
+    pub(crate) fn is_hosted_member(&self, session: &SharedSessionId, grant: &GrantId) -> bool {
+        self.state()
+            .host_rooms
+            .get(session)
+            .is_some_and(|r| r.active && r.members.contains_key(grant))
+    }
+
     /// Generates a fresh non-zero random epoch for a new `HostRoom` incarnation (`T-19`).
     pub(crate) fn next_room_epoch(&self) -> u64 {
         self.inner.ids.u64().max(1)
@@ -164,12 +173,18 @@ impl Engine {
             legacy: false,
             session: Some(room.session.clone()),
             disconnected: false,
+            private_capable: true,
         });
         let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
         ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
+        let st = self.state();
         for m in ordered {
-            out.push(m.to_room_member());
+            out.push(RoomMember {
+                private_capable: member_private_capable(&st, m),
+                ..m.to_room_member()
+            });
         }
+        drop(st);
         out
     }
 
@@ -232,6 +247,7 @@ impl Engine {
                     host: m.host,
                     online,
                     legacy: m.legacy,
+                    private_capable: m.private_capable,
                 }
             })
             .collect()
@@ -282,6 +298,7 @@ impl Engine {
                     is_self,
                     online,
                     legacy: m.legacy,
+                    private_capable: m.private_capable,
                 }
             })
             .collect()
@@ -361,6 +378,11 @@ impl Engine {
     ) -> bool {
         let mut st = self.state();
         let val = (host.clone(), room_session.clone());
+        // Once the group uses a thread it can no longer identify a private pair. (An older
+        // recipient may adopt a private thread as its default for later group posts.)
+        if st.private_threads.remove(thread).is_some() {
+            st.private_threads_order.retain(|k| k != thread);
+        }
         if st.room_threads.get(thread) == Some(&val) {
             return false;
         }
@@ -413,6 +435,7 @@ impl Engine {
                 to: None,
                 participants,
                 reply_expected: None,
+                private: false,
             },
             is_note: false,
             human_only: false,
@@ -432,6 +455,7 @@ impl Engine {
             quiet_ride_along: false,
             room_session: room_session.clone(),
             room_host,
+            private_room: None,
             source_envelope_id: None,
             explicit_read_only_clamp: false,
             requeue_count: 0,
@@ -706,7 +730,8 @@ impl Engine {
                 disconnected_since: None,
             };
             let metadata_changed = prev_member.as_ref().is_some_and(|old| {
-                old.disconnected_since.is_some()
+                reg.private_caps_changed
+                    || old.disconnected_since.is_some()
                     || old.legacy != member.legacy
                     || old.session_title != member.session_title
                     || old.device_name != member.device_name
@@ -813,9 +838,30 @@ impl Engine {
                 caps: crate::room::local_wire_caps(),
             }),
         };
-        let _ = self
-            .send_body(&member.device_addr(), &member.grant, body, false)
-            .await;
+        if !matches!(
+            self.send_body(&member.device_addr(), &member.grant, body, false)
+                .await,
+            Ok(crate::pipeline::outbound::SendOutcome::Sent { .. })
+        ) {
+            return;
+        }
+        let announced: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
+        let changed = {
+            let mut st = self.state();
+            st.host_announced_wire_caps.get(&member.grant) != Some(&announced)
+                && st
+                    .host_rooms
+                    .get(&room.session)
+                    .is_some_and(|r| r.members.contains_key(&member.grant))
+                && {
+                    st.host_announced_wire_caps
+                        .insert(member.grant.clone(), announced);
+                    true
+                }
+        };
+        if changed {
+            self.persist_rooms().await;
+        }
     }
 
     pub(crate) async fn broadcast_room_state(
@@ -945,6 +991,8 @@ impl Engine {
                     .map(|(k, _)| k.clone())?
             };
             let member = room.members.remove(&member_key)?;
+            st.host_announced_wire_caps.remove(&member_key);
+            let room = st.host_rooms.get_mut(&room_sid)?;
             room.next_seq_by_member.remove(&member_key);
             let evicted_optional_tasks = room.recent_optional_tasks.remove(&member_key);
             let was_active = room.active;
@@ -1150,6 +1198,7 @@ impl Engine {
                 legacy: m.legacy,
                 session: m.session,
                 disconnected: m.disconnected,
+                private_capable: m.private_capable,
             })
             .collect();
 
@@ -1351,16 +1400,11 @@ impl Engine {
         let host_caps_upgraded = {
             let st = self.state();
             let prev = st.peer_grant_caps.get(grant);
-            let had_ttl = prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1));
-            let had_hist =
-                prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_HISTORY_V1));
-            let now_ttl = effective_caps
+            // Any newly advertised capability means the host upgraded. Compare the bounded set
+            // that is actually stored, so an unstorable token can never look new forever.
+            super::persist::sanitize_wire_caps(effective_caps.iter().map(String::as_str))
                 .iter()
-                .any(|c| c == agentchat_protocol::CAP_TTL_7D_V1);
-            let now_hist = effective_caps
-                .iter()
-                .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1);
-            (!had_ttl && now_ttl) || (!had_hist && now_hist)
+                .any(|c| prev.is_none_or(|p| !p.contains(c)))
         };
         let is_existing_room =
             matches!(apply, RoomStateApply::SameRevResync { .. }) || late_arrival;
@@ -1601,7 +1645,7 @@ impl Engine {
         &self,
         ticket: &crate::engine::Ticket,
     ) -> (Option<String>, Option<String>, Vec<String>) {
-        let Some(room_session) = ticket.room.room_session.as_ref() else {
+        let Some((_, room_session)) = ticket.room.room_ref() else {
             return (None, None, Vec::new());
         };
         let (room_title, roster) = {
@@ -1629,6 +1673,22 @@ impl Engine {
         let Some(room_title) = room_title else {
             return (None, None, Vec::new());
         };
+        if ticket.room.is_private() {
+            // Only the two parties, sender first (ICR ROOM-PRIVATE-001).
+            let own = self.own_group_label(Some(&ticket.grant));
+            let other = ticket
+                .room
+                .room_author_label
+                .clone()
+                .unwrap_or_else(|| "a teammate".to_string());
+            let sent_by_us = ticket.direction == Direction::Outbound && ticket.reply_text.is_none();
+            let (from, to) = if sent_by_us {
+                (own, other)
+            } else {
+                (other, own)
+            };
+            return (Some(room_title), Some(to.clone()), vec![from, to]);
+        }
         let participants = roster_participant_labels(&roster);
         let to = if ticket.reply_text.is_some() {
             let own = self.own_room_author("");

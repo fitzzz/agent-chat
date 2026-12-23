@@ -1879,6 +1879,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             legacy: false,
             session: Some(lum_rec.session.clone()),
             disconnected: false,
+            private_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -1891,6 +1892,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             legacy: false,
             session: None,
             disconnected: false,
+            private_capable: false,
         },
     ];
     send_signed_control(
@@ -2324,6 +2326,7 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
                 in_reply_to: None,
                 to_sessions: vec![lum_rec.session.clone()],
                 auto_paused_notice: false,
+                private: None,
             }),
         }),
     };
@@ -2525,6 +2528,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             legacy: false,
             session: Some(lum_rec.session.clone()),
             disconnected: false,
+            private_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -2537,6 +2541,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             legacy: false,
             session: None,
             disconnected: false,
+            private_capable: false,
         },
     ];
     send_signed_control(
@@ -3650,6 +3655,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             legacy: false,
             session: Some(lum_rec.session.clone()),
             disconnected: false,
+            private_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -3662,6 +3668,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             legacy: false,
             session: None,
             disconnected: false,
+            private_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: kris.addr.participant.clone(),
@@ -3674,6 +3681,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             legacy: false,
             session: None,
             disconnected: false,
+            private_capable: false,
         },
     ];
     let caps = vec![

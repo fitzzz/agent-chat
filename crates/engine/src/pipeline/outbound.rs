@@ -362,10 +362,11 @@ impl Engine {
                                 if let Some(caps) = st.peer_grant_caps.get_mut(&grant) {
                                     let r1 = caps.remove(agentchat_protocol::CAP_TTL_7D_V1);
                                     let r2 = caps.remove(agentchat_protocol::CAP_ROOM_HISTORY_V1);
+                                    let r3 = caps.remove(agentchat_protocol::CAP_ROOM_PRIVATE_V1);
                                     if caps.is_empty() {
                                         st.peer_grant_caps.remove(&grant);
                                     }
-                                    r1 || r2
+                                    r1 || r2 || r3
                                 } else {
                                     false
                                 }

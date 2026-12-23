@@ -40,7 +40,45 @@ pub const CAP_MESSAGE_V1: &str = "message_v1";
 /// `participants=`), reply-optional items, `ConnectResult`/`ShareSessionResult` rosters, and
 /// `AskResult.posted_to` (ICR GROUP-CHAT-001).
 pub const CAP_ROOM_V1: &str = "room_v1";
-pub use agentchat_protocol::{CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_TTL_7D_V1};
+pub use agentchat_protocol::{
+    CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_TTL_7D_V1,
+};
+
+/// Canonical `AskParams.peer` prefix for a private 1-member group message
+/// (ICR ROOM-PRIVATE-001). Privacy travels inside `peer` rather than in a new field so that an
+/// older daemon, which would silently ignore an unknown field and post to everyone, instead fails
+/// to resolve the target and sends nothing.
+pub const PRIVATE_SELECTOR_PREFIX: &str = "private:";
+
+fn strip_private_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let head = trimmed.get(..PRIVATE_SELECTOR_PREFIX.len())?;
+    head.eq_ignore_ascii_case(PRIVATE_SELECTOR_PREFIX)
+        .then(|| trimmed[PRIVATE_SELECTOR_PREFIX.len()..].trim())
+}
+
+/// Splits an `AskParams.peer` selector into `(is_private, selector_without_prefix)`, accepting
+/// both `private:<member>` and `<room>/private:<member>` (case-insensitive).
+#[must_use]
+pub fn split_private_selector(raw: &str) -> (bool, String) {
+    let trimmed = raw.trim();
+    if let Some(member) = strip_private_prefix(trimmed) {
+        return (true, member.to_string());
+    }
+    if let Some((room, member)) = trimmed.split_once('/')
+        && let Some(member) = strip_private_prefix(member)
+    {
+        return (true, format!("{}/{member}", room.trim()));
+    }
+    (false, trimmed.to_string())
+}
+
+/// Canonicalizes any selector into `private:<selector>` (idempotent).
+#[must_use]
+pub fn to_private_selector(raw: &str) -> String {
+    let (_, inner) = split_private_selector(raw);
+    format!("{PRIVATE_SELECTOR_PREFIX}{inner}")
+}
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -546,6 +584,10 @@ pub struct GroupMemberSummary {
     /// (ICR ROOM-PRESENCE-001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disconnected: bool,
+    /// `true` iff this member's daemon marks private group messages as private
+    /// (ICR ROOM-PRIVATE-001). Members without it still receive private messages privately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_capable: bool,
 }
 
 /// Active group chat visible to the calling session (ICR GROUP-CHAT-001).
@@ -556,6 +598,9 @@ pub struct GroupChatSummary {
     pub host_display: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<GroupMemberSummary>,
+    /// `true` iff this group chat can deliver private 1-member messages (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_messages: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -683,6 +728,10 @@ pub struct AskResult {
     /// Connected owner labels in the group chat (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// `true` iff this was a private 1-member group message: only that member can see it and
+    /// their reply (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -704,6 +753,10 @@ pub struct ReplyResult {
     pub has_active_interest: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
+    /// `true` iff this reply answered a private 1-member group message and went only to its
+    /// sender (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -749,6 +802,10 @@ pub struct InboxItem {
     /// `Some(true)` = directed group ticket requiring `reply`; `Some(false)` = reply-optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_expected: Option<bool>,
+    /// `true` iff only the sender and this session can see this group message
+    /// (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -803,6 +860,9 @@ pub struct TicketStatusResult {
     /// Connected owner labels in the group chat (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// `true` iff this ticket is a private 1-member group message (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
@@ -981,6 +1041,10 @@ pub struct ConnectResult {
     pub group_title: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<GroupMemberSummary>,
+    /// Whether the joined group chat can deliver private 1-member messages; absent outside a
+    /// group chat (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_private_messages: Option<bool>,
 }
 
 /// `close_session` MCP tool params — ZERO caller-session args (Law L9).
@@ -1191,6 +1255,97 @@ pub struct HookEventParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_selector_split_and_canonicalize() {
+        for (raw, private, inner) in [
+            ("private:Kris", true, "Kris"),
+            ("PRIVATE: Kris", true, "Kris"),
+            ("  Private:  @kb (Kris)  ", true, "@kb (Kris)"),
+            ("AOS/private:Kris", true, "AOS/Kris"),
+            ("AOS / PRIVATE: Kris/kb", true, "AOS/Kris/kb"),
+            ("private:AOS/Kris", true, "AOS/Kris"),
+            ("private:", true, ""),
+            ("Kris", false, "Kris"),
+            ("  everyone ", false, "everyone"),
+            ("Kris/kb", false, "Kris/kb"),
+            ("privateer", false, "privateer"),
+            ("private", false, "private"),
+            ("Kris, private:Lum", false, "Kris, private:Lum"),
+            ("prïvate:Kris", false, "prïvate:Kris"),
+        ] {
+            assert_eq!(
+                split_private_selector(raw),
+                (private, inner.to_string()),
+                "{raw:?}"
+            );
+        }
+        for raw in ["Kris", "private:Kris", "PRIVATE: Kris", " Kris "] {
+            assert_eq!(to_private_selector(raw), "private:Kris", "{raw:?}");
+        }
+        assert_eq!(to_private_selector("AOS/private:Kris"), "private:AOS/Kris");
+        assert_eq!(
+            to_private_selector(&to_private_selector("AOS/Kris")),
+            "private:AOS/Kris"
+        );
+    }
+
+    #[test]
+    fn room_private_response_fields_are_additive() {
+        let id = |n: u8| [n; 10];
+        // A v0.142 daemon's item parses as public, and a public item adds no key.
+        let old = serde_json::json!({
+            "ticket": TaskId::from_timestamp_and_random(1, id(1)),
+            "thread": ThreadId::from_timestamp_and_random(1, id(2)),
+            "from_display": "@kb (Kris)",
+            "intent": "ask",
+            "framed_text": "hi",
+            "received_at": 1,
+        });
+        let mut item: InboxItem = serde_json::from_value(old).unwrap();
+        assert!(!item.private);
+        assert!(
+            serde_json::to_value(&item)
+                .unwrap()
+                .get("private")
+                .is_none()
+        );
+        item.private = true;
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["private"], true);
+        assert_eq!(serde_json::from_value::<InboxItem>(v).unwrap(), item);
+
+        let chat: GroupChatSummary = serde_json::from_value(serde_json::json!({
+            "session": SharedSessionId::from_timestamp_and_random(1, id(3)),
+            "title": "AOS",
+            "host_display": "@fitz (Fitz)",
+            "members": [{
+                "participant": ParticipantId::from_timestamp_and_random(1, id(4)),
+                "display_name": "Kris"
+            }]
+        }))
+        .unwrap();
+        assert!(!chat.private_messages);
+        assert!(!chat.members[0].private_capable);
+        let v = serde_json::to_value(&chat).unwrap();
+        assert!(v.get("private_messages").is_none());
+        assert!(v["members"][0].get("private_capable").is_none());
+
+        // Privacy never travels as a request field that an older daemon would ignore.
+        let params = AskParams {
+            peer: to_private_selector("Kris"),
+            text: "hi".into(),
+            intent: Intent::Ask,
+            thread: None,
+            refs: Vec::new(),
+            wait_s: None,
+            turn_budget: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({ "peer": "private:Kris", "text": "hi", "intent": "ask" })
+        );
+    }
 
     #[test]
     fn mcp_shim_cannot_approve_or_trust_plugins() {

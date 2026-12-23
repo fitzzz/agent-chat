@@ -12,6 +12,7 @@ use agentchat_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::audience::RoomWide;
 use super::format_member_label;
 use crate::engine::{MAX_LABEL_CHARS, sanitize_label};
 use crate::origin::PeerRouteKey;
@@ -26,6 +27,33 @@ pub(crate) const MAX_LEGACY_BRIDGES_TOTAL: usize = 512;
 
 /// Maximum non-default room thread mappings retained (`T-13`).
 pub(crate) const MAX_ROOM_THREADS: usize = 1_024;
+
+/// The two ends of a private 1-member group message (`ICR ROOM-PRIVATE-001`).
+///
+/// Private tickets, inbox entries, and confined turns carry this INSTEAD of `room_session` /
+/// `room_host`, which stay `None`. Daemons before `room_private_v1` decide who sees a reply from
+/// `room_session` alone, so after a rollback they treat these records as plain 1:1 traffic and
+/// answer only the sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateRoomRef {
+    /// The group host's device.
+    pub host: DeviceAddr,
+    /// The host's shared session (canonical room anchor).
+    pub session: SharedSessionId,
+    /// The other party's member session (`session` itself when the other party is the host).
+    pub peer_session: SharedSessionId,
+}
+
+impl PrivateRoomRef {
+    #[must_use]
+    pub(crate) fn route_key(&self) -> PeerRouteKey {
+        PeerRouteKey::RoomPrivate {
+            host: self.host.clone(),
+            session: self.session.clone(),
+            peer_session: self.peer_session.clone(),
+        }
+    }
+}
 
 /// Shared group-chat metadata embedded on `Ticket`, `StoredInboundTicket`, and
 /// `StoredOutboundTicket` via `#[serde(flatten, default)]` (`T-12`, `T-26`).
@@ -48,6 +76,46 @@ pub struct RoomTicketMeta {
     /// preserves named subset addressees instead of flipping to `"everyone"` (`T-35` / `AST-005`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_to_label: Option<String>,
+    /// Set ONLY on private 1-member group tickets, whose `room_session` and `room_host` stay
+    /// `None` (`ICR ROOM-PRIVATE-001`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_room: Option<PrivateRoomRef>,
+}
+
+impl RoomTicketMeta {
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.private_room.is_some()
+    }
+
+    /// `(room host, room session)` of a public OR private group ticket. Code that decides who may
+    /// see something must read `room_session` (public only) or take a `RoomWide` instead.
+    #[must_use]
+    pub fn room_ref(&self) -> Option<(Option<&DeviceAddr>, &SharedSessionId)> {
+        room_ref(
+            self.room_host.as_ref(),
+            self.room_session.as_ref(),
+            self.private_room.as_ref(),
+        )
+    }
+
+    /// `true` for any public or private group-chat ticket.
+    #[must_use]
+    pub fn is_room(&self) -> bool {
+        self.room_ref().is_some()
+    }
+}
+
+/// `(room host, room session)` shared by tickets, inbox entries, and confined turns.
+pub(crate) fn room_ref<'a>(
+    host: Option<&'a DeviceAddr>,
+    session: Option<&'a SharedSessionId>,
+    private: Option<&'a PrivateRoomRef>,
+) -> Option<(Option<&'a DeviceAddr>, &'a SharedSessionId)> {
+    match private {
+        Some(p) => Some((Some(&p.host), &p.session)),
+        None => session.map(|s| (host, s)),
+    }
 }
 
 /// Outcome of advancing a `HostRoom`'s automatic-chatter streak breaker (`T-15`).
@@ -138,6 +206,7 @@ impl HostRoomMember {
             legacy: self.legacy,
             session: Some(self.session.clone()),
             disconnected: self.disconnected_since.is_some(),
+            private_capable: false,
         }
     }
 }
@@ -378,6 +447,14 @@ pub struct StoredRooms {
     /// Persisted bounded non-default room thread -> `(host, host_session)` mapping (`T-13`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub room_threads: BTreeMap<ThreadId, (DeviceAddr, SharedSessionId)>,
+    /// Private pair threads, never shared with the group (`ICR ROOM-PRIVATE-001`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_threads: BTreeMap<ThreadId, PrivateRoomRef>,
+    /// Wire capabilities this host actually announced to each member in `RoomState.caps`, so an
+    /// upgraded host re-announces once even when the member upgraded first
+    /// (`ICR ROOM-PRIVATE-001`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
 }
 
 fn default_true() -> bool {
@@ -424,6 +501,11 @@ pub struct RoomRelayBridge {
     /// Terminal status awaiting durable enqueue back to the asker (`T-08` / `AST-064`, `T-24` / `AST-037`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_terminal: Option<(TaskState, Option<ReasonCode>)>,
+    /// `true` for a private member-to-member relay (`ICR ROOM-PRIVATE-001`). Such bridges live
+    /// ONLY in `agentchat/room-private-relays`: an older daemon would read this record from
+    /// `agentchat/room-relays`, ignore the flag, and show the reply to the group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -439,6 +521,10 @@ pub(crate) struct RoomTargetMember {
     /// Present on host side (`HostRoomMember.grant`).
     pub member_grant: Option<GrantId>,
     pub member_session: Option<SharedSessionId>,
+    /// The member's session stopped unexpectedly (`ICR ROOM-PRESENCE-001`).
+    pub disconnected: bool,
+    /// The member's daemon marks private messages as private (`ICR ROOM-PRIVATE-001`).
+    pub private_capable: bool,
 }
 
 impl RoomTargetMember {
@@ -460,6 +546,15 @@ pub(crate) struct ActiveRoomView {
 }
 
 impl ActiveRoomView {
+    #[must_use]
+    pub fn private_ref(&self, peer_session: SharedSessionId) -> PrivateRoomRef {
+        PrivateRoomRef {
+            host: self.host.clone(),
+            session: self.session.clone(),
+            peer_session,
+        }
+    }
+
     #[must_use]
     pub fn route_key(&self) -> PeerRouteKey {
         PeerRouteKey::Room {
@@ -495,9 +590,19 @@ impl ResolvedRoomTarget {
         }
     }
 
+    /// Route key of this target. `None` for a private message that does not name exactly one
+    /// member with a known session (`ICR ROOM-PRIVATE-001`).
     #[must_use]
-    pub fn route_key(&self) -> PeerRouteKey {
-        self.room().route_key()
+    pub fn route_key(&self, private: bool) -> Option<PeerRouteKey> {
+        if !private {
+            return Some(self.room().route_key());
+        }
+        match self {
+            Self::Directed { room, target } => {
+                Some(room.private_ref(target.member_session.clone()?).route_key())
+            }
+            Self::Broadcast { .. } | Self::Subset { .. } => None,
+        }
     }
 }
 
@@ -526,6 +631,8 @@ impl DeliveryClass {
 
 /// Typed Parameter Object for `Engine::hub_fanout_members` (`T-26`).
 pub(crate) struct FanoutSpec<'a> {
+    /// Proof that this message is not private (`ICR ROOM-PRIVATE-001`).
+    pub proof: RoomWide,
     pub room_session: &'a SharedSessionId,
     pub room_title: &'a str,
     pub thread: &'a ThreadId,
@@ -569,6 +676,9 @@ pub(crate) struct MemberRegistration<'a> {
     pub local_pair: bool,
     pub outbound_grant: Option<GrantId>,
     pub local_endpoint: Option<EndpointId>,
+    /// The member's `room_private_v1` support changed with this connect, so the roster must be
+    /// broadcast again (`ICR ROOM-PRIVATE-001`).
+    pub private_caps_changed: bool,
 }
 
 /// Typed Parameter Object for `Engine::deliver_room_entry_to_host_endpoint` (`T-26`).
@@ -584,6 +694,8 @@ pub(crate) struct HostDeliverySpec<'a> {
     /// `true` when the local owner just explicitly approved a hub transit hold (`T-03` / `AST-050`),
     /// routing a host-directed ask straight to `approve_live` without re-holding in `AskMeFirst`.
     pub owner_approved: bool,
+    /// The sender's member session when this is a private message (`ICR ROOM-PRIVATE-001`).
+    pub private_peer: Option<SharedSessionId>,
 }
 
 /// Three-way outcome of delivering a room entry to the host's local endpoint (`T-04`).
@@ -655,6 +767,7 @@ impl AskResultExt for AskResult {
             room_title,
             to: None,
             participants: Vec::new(),
+            private: false,
         }
     }
 
@@ -678,6 +791,7 @@ impl AskResultExt for AskResult {
             room_title: outcome.room_title,
             to: outcome.to,
             participants: outcome.participants,
+            private: false,
         }
     }
 }
@@ -687,6 +801,75 @@ mod tests {
     use super::*;
     use crate::engine::{StoredInboundTicket, StoredOutboundTicket};
     use agentchat_protocol::{DeviceId, Intent, ParticipantId, ShareId};
+
+    /// ICR ROOM-PRIVATE-001: a v0.142 daemon reading a private record after a rollback must see
+    /// plain 1:1 traffic, because it shows the group every reply whose record has `room_session`.
+    #[test]
+    fn v0142_daemons_read_private_records_as_one_to_one() {
+        #[derive(Deserialize)]
+        struct RoomTicketMetaV142 {
+            #[serde(default)]
+            reply_optional: bool,
+            #[serde(default)]
+            room_session: Option<SharedSessionId>,
+            #[serde(default)]
+            room_host: Option<DeviceAddr>,
+        }
+        #[derive(Deserialize)]
+        struct StoredTicketV142 {
+            #[serde(flatten, default)]
+            room: RoomTicketMetaV142,
+        }
+        let id = |n: u8| [n; 10];
+        let host = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, id(1)),
+            device: DeviceId::from_timestamp_and_random(1, id(2)),
+        };
+        let session = SharedSessionId::from_timestamp_and_random(1, id(3));
+        let stored = |room: RoomTicketMeta| StoredOutboundTicket {
+            thread: ThreadId::from_timestamp_and_random(1, id(4)),
+            peer: host.clone(),
+            grant: GrantId::from_timestamp_and_random(1, id(5)),
+            session: Some(session.clone()),
+            endpoint: None,
+            intent: Intent::Ask,
+            created_at: Timestamp(1),
+            reply_from: None,
+            room,
+        };
+        let private = stored(RoomTicketMeta {
+            room_author_label: Some("@kb (Kris)".into()),
+            private_room: Some(PrivateRoomRef {
+                host: host.clone(),
+                session: session.clone(),
+                peer_session: SharedSessionId::from_timestamp_and_random(1, id(6)),
+            }),
+            ..RoomTicketMeta::default()
+        });
+        let json = serde_json::to_value(&private).unwrap();
+        let old: StoredTicketV142 = serde_json::from_value(json.clone()).unwrap();
+        assert!(!old.room.reply_optional);
+        assert_eq!(old.room.room_session, None);
+        assert_eq!(old.room.room_host, None);
+        assert_eq!(
+            serde_json::from_value::<StoredOutboundTicket>(json).unwrap(),
+            private
+        );
+
+        // Public records gain no key, and v0.142 records load as not private.
+        let public = stored(RoomTicketMeta {
+            room_session: Some(session.clone()),
+            room_host: Some(host.clone()),
+            ..RoomTicketMeta::default()
+        });
+        let json = serde_json::to_value(&public).unwrap();
+        assert!(json.get("private_room").is_none());
+        let loaded: StoredOutboundTicket = serde_json::from_value(json).unwrap();
+        assert!(!loaded.room.is_private());
+        let rooms = serde_json::to_value(StoredRooms::default()).unwrap();
+        assert!(rooms.get("private_threads").is_none());
+        assert!(rooms.get("host_announced_wire_caps").is_none());
+    }
 
     #[test]
     fn v0128_persisted_room_and_ticket_fixtures_round_trip() {

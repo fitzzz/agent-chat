@@ -2232,6 +2232,7 @@ async fn t01_forged_member_author_rejected_and_unauthenticated_1to1_room_strippe
                 in_reply_to: None,
                 to_sessions: vec![],
                 auto_paused_notice: false,
+                private: None,
             }),
         }),
     };
@@ -2333,6 +2334,7 @@ async fn t01_forged_member_author_rejected_and_unauthenticated_1to1_room_strippe
                 in_reply_to: None,
                 to_sessions: vec![],
                 auto_paused_notice: false,
+                private: None,
             }),
         }),
     };

@@ -20,6 +20,7 @@ use agentchat_protocol::{
 };
 use agentchat_server_contract::ActivityEventKind;
 
+use super::audience::RoomWide;
 use super::history::RoomHistoryRecordSpec;
 use super::model::{
     DeliveryClass, FanoutReport, FanoutSpec, HostDeliveryOutcome, HostDeliverySpec, HostRoomMember,
@@ -40,6 +41,7 @@ enum DirectedTarget {
 }
 
 struct InboundRoomRequestCtx<'a> {
+    proof: RoomWide,
     room_snapshot: &'a super::model::HostRoom,
     sender_member: &'a HostRoomMember,
     delivery: &'a Cleared<InboundDelivery>,
@@ -53,6 +55,7 @@ struct InboundRoomRequestCtx<'a> {
 }
 
 struct LegacyBroadcastReplyCtx<'a> {
+    proof: RoomWide,
     room_snapshot: &'a super::model::HostRoom,
     speaker_grant: &'a GrantId,
     speaker_author: &'a RoomAuthor,
@@ -81,7 +84,7 @@ impl Engine {
     }
 
     /// Rejects a hub-bound room request with `TaskState::Rejected` and `code` (`T-35` / `FABLE-12`).
-    async fn reject_room_request(
+    pub(crate) async fn reject_room_request(
         &self,
         from: &DeviceAddr,
         grant: &GrantId,
@@ -172,6 +175,36 @@ impl Engine {
                     .await,
             );
         }
+
+        // ICR ROOM-PRIVATE-001: branch off before any group-visible state (default thread, streak,
+        // sequence numbers) or addressee parsing. Locally held copies have a masked session.
+        if let Some(rt) = &req.room
+            && rt.private.is_some()
+        {
+            if rt.session != room_snapshot.session
+                && rt.session != RoomTag::unroutable_private_session()
+            {
+                return Some(
+                    self.reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::NotAuthorized)
+                        .await,
+                );
+            }
+            return Some(
+                Box::pin(self.hub_handle_private_request(
+                    &room_snapshot,
+                    &sender_member,
+                    delivery,
+                    req,
+                    rt,
+                    owner_approved,
+                ))
+                .await,
+            );
+        }
+        let proof = match &req.room {
+            Some(rt) => RoomWide::from_public_tag(rt)?,
+            None => RoomWide::for_public_send(),
+        };
 
         // `T-06`: Validate `RoomTag.session == room_snapshot.session` when present.
         if let Some(rt) = &req.room
@@ -271,6 +304,7 @@ impl Engine {
             };
 
             let req_ctx = InboundRoomRequestCtx {
+                proof,
                 room_snapshot: &room_snapshot,
                 sender_member: &sender_member,
                 delivery,
@@ -348,6 +382,7 @@ impl Engine {
                     in_reply_to: in_reply_to.clone(),
                     to_sessions: to_sessions.clone(),
                     auto_paused_notice: false,
+                    private: None,
                 }),
             }),
         };
@@ -423,6 +458,7 @@ impl Engine {
         if !other_members.is_empty() {
             match self
                 .hub_fanout_members(FanoutSpec {
+                    proof,
                     room_session: &updated_room.session,
                     room_title: &updated_room.title,
                     thread: &d.body.thread,
@@ -484,6 +520,7 @@ impl Engine {
             in_reply_to,
             to_sessions: to_sessions.clone(),
             auto_paused_notice: false,
+            private: None,
         };
         let host_outcome = self
             .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
@@ -496,6 +533,7 @@ impl Engine {
                 room_tag: host_tag,
                 delivery_class,
                 owner_approved,
+                private_peer: None,
             })
             .await;
         if host_outcome == HostDeliveryOutcome::PersistFailed {
@@ -506,6 +544,7 @@ impl Engine {
 
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof,
                 room_session: updated_room.session.clone(),
                 envelope_id: d.envelope_id.clone(),
                 sent_at: d.sent_at.unwrap_or_else(|| self.now()),
@@ -532,6 +571,7 @@ impl Engine {
 
     async fn hub_handle_host_directed_request(&self, ctx: InboundRoomRequestCtx<'_>) -> bool {
         let InboundRoomRequestCtx {
+            proof,
             room_snapshot,
             sender_member,
             delivery,
@@ -590,6 +630,7 @@ impl Engine {
             in_reply_to: in_reply_to.clone(),
             to_sessions: vec![updated_room.session.clone()],
             auto_paused_notice: false,
+            private: None,
         };
         match self
             .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
@@ -602,6 +643,7 @@ impl Engine {
                 room_tag: host_tag,
                 delivery_class: DeliveryClass::Directed,
                 owner_approved,
+                private_peer: None,
             })
             .await
         {
@@ -618,6 +660,7 @@ impl Engine {
         // Send quiet ride-along of sender's question to all other non-legacy bystanders.
         let bystander_report = self
             .hub_fanout_members(FanoutSpec {
+                proof,
                 room_session: &updated_room.session,
                 room_title: &updated_room.title,
                 thread: &d.body.thread,
@@ -648,6 +691,7 @@ impl Engine {
         };
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof,
                 room_session: updated_room.session.clone(),
                 envelope_id: d.envelope_id.clone(),
                 sent_at: d.sent_at.unwrap_or_else(|| self.now()),
@@ -673,6 +717,7 @@ impl Engine {
         target_member: HostRoomMember,
     ) -> bool {
         let InboundRoomRequestCtx {
+            proof,
             room_snapshot,
             sender_member,
             delivery,
@@ -736,6 +781,7 @@ impl Engine {
                     in_reply_to: in_reply_to.clone(),
                     to_sessions: vec![target_member.session.clone()],
                     auto_paused_notice: false,
+                    private: None,
                 }),
             }),
         };
@@ -840,6 +886,7 @@ impl Engine {
                 server_url,
                 forwarded: false,
                 pending_terminal: None,
+                private: false,
             };
             {
                 let mut st = self.state();
@@ -873,6 +920,7 @@ impl Engine {
                             room_host: Some(me.clone()),
                             room_author_label: Some(target_label.clone()),
                             room_to_label: Some(target_label.clone()),
+                            private_room: None,
                         },
                     },
                 );
@@ -925,6 +973,7 @@ impl Engine {
                     in_reply_to: in_reply_to.clone(),
                     to_sessions: vec![target_member.session.clone()],
                     auto_paused_notice: false,
+                    private: None,
                 }),
             )
         };
@@ -985,6 +1034,7 @@ impl Engine {
                     in_reply_to: in_reply_to.clone(),
                     to_sessions: vec![target_member.session.clone()],
                     auto_paused_notice: false,
+                    private: None,
                 };
                 let _ = self
                     .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
@@ -997,10 +1047,12 @@ impl Engine {
                         room_tag: host_tag,
                         delivery_class: DeliveryClass::QuietRideAlong,
                         owner_approved,
+                        private_peer: None,
                     })
                     .await;
                 let bystander_report = self
                     .hub_fanout_members(FanoutSpec {
+                        proof,
                         room_session: &updated_room.session,
                         room_title: &updated_room.title,
                         thread: &d.body.thread,
@@ -1033,6 +1085,7 @@ impl Engine {
                 };
                 let _ = self
                     .record_room_history_entry(RoomHistoryRecordSpec {
+                        proof,
                         room_session: updated_room.session.clone(),
                         envelope_id: d.envelope_id.clone(),
                         sent_at: d.sent_at.unwrap_or_else(|| self.now()),
@@ -1095,6 +1148,7 @@ impl Engine {
         &self,
         spec: FanoutSpec<'_>,
     ) -> Result<FanoutReport, ReasonCode> {
+        let _: RoomWide = spec.proof;
         let me = self.me();
         let max_body_bytes = self.limits().max_body_bytes as usize;
         let quiet = spec.delivery_class.quiet();
@@ -1159,6 +1213,7 @@ impl Engine {
                     server_url,
                     forwarded: true,
                     pending_terminal: None,
+                    private: false,
                 };
                 {
                     let mut st = self.state();
@@ -1192,6 +1247,7 @@ impl Engine {
                                 room_host: Some(me.clone()),
                                 room_author_label: None,
                                 room_to_label: Some(spec.to_label.to_string()),
+                                private_room: None,
                             },
                         },
                     );
@@ -1338,6 +1394,7 @@ impl Engine {
                         in_reply_to: spec.in_reply_to.clone(),
                         to_sessions: spec.to_sessions.to_vec(),
                         auto_paused_notice: false,
+                        private: None,
                     }),
                 }),
             };
@@ -1387,6 +1444,7 @@ impl Engine {
                                             room_host: Some(me.clone()),
                                             room_author_label: None,
                                             room_to_label: Some(spec.to_label.to_string()),
+                                            private_room: None,
                                         },
                                     },
                                 );
@@ -1488,6 +1546,7 @@ impl Engine {
                         in_reply_to: None,
                         to_sessions: Vec::new(),
                         auto_paused_notice: true, // `T-15`: intercepted pre-policy/pre-hold/pre-G9!
+                        private: None,
                     }),
                 }),
             };
@@ -1518,7 +1577,7 @@ impl Engine {
 
         // Crash-replay host-inbox deduplication (`T-12`).
         if self.state().inbox.iter().any(|e| {
-            e.room_session.as_ref() == Some(&spec.room.session)
+            e.room_ref().is_some_and(|(_, s)| *s == spec.room.session)
                 && e.source_envelope_id.as_ref() == Some(&d.envelope_id)
                 && e.endpoint.as_ref() == Some(&session.endpoint)
         }) {
@@ -1564,6 +1623,29 @@ impl Engine {
         let quiet = spec.delivery_class.quiet();
         let reply_optional = !reply_expected;
         let safe_room_title = SafeLabel::new(&spec.room.title).as_str().to_string();
+        // ICR ROOM-PRIVATE-001: private records reference the room only through `private_room`.
+        let private_room = spec
+            .private_peer
+            .as_ref()
+            .map(|peer| super::PrivateRoomRef {
+                host: self.me(),
+                session: spec.room.session.clone(),
+                peer_session: peer.clone(),
+            });
+        let is_private = private_room.is_some();
+        let (room_session, room_host) = if is_private {
+            (None, None)
+        } else {
+            (Some(spec.room.session.clone()), Some(self.me()))
+        };
+        let activity = if is_private {
+            format!(
+                "{} messaged you privately in {safe_room_title}",
+                spec.from_label
+            )
+        } else {
+            format!("{} posted in {safe_room_title}", spec.from_label)
+        };
 
         // Rebind cleared delivery onto `local_task` (Law L6: minted inside `policy`, `T-04`).
         let rebound_delivery =
@@ -1617,10 +1699,11 @@ impl Engine {
                     live_approved: false,
                     room: RoomTicketMeta {
                         reply_optional: false,
-                        room_session: Some(spec.room.session.clone()),
-                        room_host: Some(self.me()),
+                        room_session: room_session.clone(),
+                        room_host: room_host.clone(),
                         room_author_label: Some(spec.from_label.to_string()),
                         room_to_label: Some(spec.to_label.to_string()),
+                        private_room: private_room.clone(),
                     },
                 };
                 let _ = self
@@ -1718,6 +1801,7 @@ impl Engine {
                     to: Some(spec.to_label.to_string()),
                     participants: spec.participants,
                     reply_expected: Some(false),
+                    private: false,
                 },
                 is_note: false,
                 human_only: true,
@@ -1737,6 +1821,7 @@ impl Engine {
                 quiet_ride_along: quiet,
                 room_session: Some(spec.room.session.clone()),
                 room_host: Some(self.me()),
+                private_room: None,
                 source_envelope_id: Some(d.envelope_id.clone()),
                 explicit_read_only_clamp: false,
                 requeue_count: 0,
@@ -1749,7 +1834,7 @@ impl Engine {
             }
             self.record_activity(
                 ActivityEventKind::RequestReceived,
-                format!("{} posted in {safe_room_title}", spec.from_label),
+                activity,
                 Some(effective_mode),
                 0,
                 Some(&d.from),
@@ -1797,6 +1882,7 @@ impl Engine {
                             to: Some(spec.to_label.to_string()),
                             participants: spec.participants,
                             reply_expected: Some(false),
+                            private: false,
                         },
                         is_note: false,
                         human_only: true,
@@ -1816,6 +1902,7 @@ impl Engine {
                         quiet_ride_along: quiet,
                         room_session: Some(spec.room.session.clone()),
                         room_host: Some(self.me()),
+                        private_room: None,
                         source_envelope_id: Some(d.envelope_id.clone()),
                         explicit_read_only_clamp: true,
                         requeue_count: 0,
@@ -1865,10 +1952,11 @@ impl Engine {
             live_approved: true,
             room: RoomTicketMeta {
                 reply_optional,
-                room_session: Some(spec.room.session.clone()),
-                room_host: Some(self.me()),
+                room_session: room_session.clone(),
+                room_host: room_host.clone(),
                 room_author_label: Some(spec.from_label.to_string()),
                 room_to_label: Some(spec.to_label.to_string()),
+                private_room: private_room.clone(),
             },
         };
         let _ = self
@@ -1898,6 +1986,7 @@ impl Engine {
                     to: Some(spec.to_label.to_string()),
                     participants: spec.participants,
                     reply_expected: Some(reply_expected),
+                    private: is_private,
                 },
                 is_note: false,
                 human_only: false,
@@ -1915,8 +2004,9 @@ impl Engine {
                 seq: d.body.seq,
                 reply_optional,
                 quiet_ride_along: quiet,
-                room_session: Some(spec.room.session.clone()),
-                room_host: Some(self.me()),
+                room_session,
+                room_host,
+                private_room: private_room.clone(),
                 source_envelope_id: Some(d.envelope_id.clone()),
                 explicit_read_only_clamp: host_clamped,
                 requeue_count: 0,
@@ -1932,7 +2022,7 @@ impl Engine {
         self.persist_live_deliveries().await;
         self.record_activity(
             ActivityEventKind::RequestReceived,
-            format!("{} posted in {safe_room_title}", spec.from_label),
+            activity,
             Some(AnsweringMode::LiveReadOnly),
             0,
             Some(&spec.delivery.get().from),
@@ -1940,9 +2030,17 @@ impl Engine {
         );
 
         if !quiet && !awaiting_host_hook_proof {
-            let incoming_route = PeerRouteKey::Room {
-                host: self.me(),
-                session: spec.room.session.clone(),
+            let incoming_route = private_room.as_ref().map_or_else(
+                || PeerRouteKey::Room {
+                    host: self.me(),
+                    session: spec.room.session.clone(),
+                },
+                super::PrivateRoomRef::route_key,
+            );
+            let topic = if is_private {
+                super::private::private_wake_title(&spec.room.title)
+            } else {
+                safe_room_title.clone()
             };
             let busy = match self.confined_turn(&session.endpoint) {
                 None => false,
@@ -1952,7 +2050,7 @@ impl Engine {
                 }
             };
             if !busy {
-                let wake_title = self.decorate_wake_title(&session.endpoint, &safe_room_title);
+                let wake_title = self.decorate_wake_title(&session.endpoint, &topic);
                 if let Some(bell) = build_doorbell(&rebound_delivery, spec.from_label, &wake_title)
                 {
                     if let Ok(ring_res) = self
@@ -1971,7 +2069,7 @@ impl Engine {
                     let bell = build_daemon_notice_doorbell(
                         self.inner.ids.envelope(),
                         spec.from_label,
-                        &safe_room_title,
+                        &topic,
                         spec.local_task,
                         self.now(),
                     );
@@ -1997,7 +2095,7 @@ impl Engine {
     ) -> Option<bool> {
         let d = delivery.get();
         let hub_task = &d.body.task;
-        let bridge = self.state().room_relays.get(hub_task).cloned()?;
+        let bridge = self.state().relay(hub_task).cloned()?;
         let is_terminal = matches!(
             status.state,
             TaskState::Completed
@@ -2012,19 +2110,22 @@ impl Engine {
         if is_terminal && !bridge.legacy_broadcast {
             {
                 let mut st = self.state();
-                if let Some(b) = st.room_relays.get_mut(hub_task) {
+                if let Some(b) = st.relay_mut(hub_task) {
                     b.pending_terminal = Some((status.state, status.reason));
                 }
             }
-            self.persist_room_relays().await;
+            self.persist_relays_of(&bridge).await;
         }
 
         self.set_ticket_state(hub_task, status.state, status.reason);
-        let _ = self
-            .inner
-            .store
-            .task_set(hub_task, status.state, status.reason, None)
-            .await;
+        // Open private relays never get a store row (see `hub_relay_private_to_member`).
+        if is_terminal || !bridge.private {
+            let _ = self
+                .inner
+                .store
+                .task_set(hub_task, status.state, status.reason, None)
+                .await;
+        }
 
         if is_terminal {
             if bridge.legacy_broadcast {
@@ -2041,10 +2142,10 @@ impl Engine {
                     self.bump();
                     return Some(false);
                 }
-                self.state().room_relays.remove(hub_task);
-                self.persist_room_relays().await;
+                self.state().remove_relay(hub_task);
+                self.persist_relays_of(&bridge).await;
                 if status.state != TaskState::Completed {
-                    self.settle_bystander_bridge_failure(&bridge).await;
+                    self.settle_bridge_failure(&bridge).await;
                 }
             }
         } else if !bridge.legacy_broadcast {
@@ -2120,13 +2221,13 @@ impl Engine {
     ) {
         let bridge = {
             let mut st = self.state();
-            let Some(b) = st.room_relays.get_mut(hub_task) else {
+            let Some(b) = st.relay_mut(hub_task) else {
                 return;
             };
             b.pending_terminal = Some((state, Some(reason)));
             b.clone()
         };
-        self.persist_room_relays().await;
+        self.persist_relays_of(&bridge).await;
         self.set_ticket_state(hub_task, state, Some(reason));
         let _ = self
             .inner
@@ -2141,9 +2242,9 @@ impl Engine {
                 .forward_bridge_terminal_status(&bridge, state, Some(reason))
                 .await;
             if settled {
-                self.state().room_relays.remove(hub_task);
-                self.persist_room_relays().await;
-                self.settle_bystander_bridge_failure(&bridge).await;
+                self.state().remove_relay(hub_task);
+                self.persist_relays_of(&bridge).await;
+                self.settle_bridge_failure(&bridge).await;
             }
         }
     }
@@ -2152,8 +2253,7 @@ impl Engine {
         let bridges: Vec<RoomRelayBridge> = {
             let mut st = self.state();
             let keys: Vec<TaskId> = st
-                .room_relays
-                .iter()
+                .relays()
                 .filter(|(_, b)| {
                     b.target_grant == *grant
                         || b.asker_grant == *grant
@@ -2162,13 +2262,18 @@ impl Engine {
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
-                .filter_map(|k| st.room_relays.remove(&k))
+                .filter_map(|k| st.remove_relay(&k))
                 .collect()
         };
         if bridges.is_empty() {
             return;
         }
-        self.persist_room_relays().await;
+        for b in [true, false]
+            .into_iter()
+            .filter_map(|private| bridges.iter().find(|b| b.private == private))
+        {
+            self.persist_relays_of(b).await;
+        }
         for b in bridges {
             self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
             let _ = self
@@ -2181,7 +2286,7 @@ impl Engine {
             {
                 self.forward_bridge_terminal_status(&b, TaskState::Rejected, Some(reason))
                     .await;
-                self.settle_bystander_bridge_failure(&b).await;
+                self.settle_bridge_failure(&b).await;
             }
         }
     }
@@ -2194,19 +2299,23 @@ impl Engine {
         let bridges: Vec<RoomRelayBridge> = {
             let mut st = self.state();
             let keys: Vec<TaskId> = st
-                .room_relays
-                .iter()
+                .relays()
                 .filter(|(_, b)| b.room_session == *session_id)
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
-                .filter_map(|k| st.room_relays.remove(&k))
+                .filter_map(|k| st.remove_relay(&k))
                 .collect()
         };
         if bridges.is_empty() {
             return;
         }
-        self.persist_room_relays().await;
+        for b in [true, false]
+            .into_iter()
+            .filter_map(|private| bridges.iter().find(|b| b.private == private))
+        {
+            self.persist_relays_of(b).await;
+        }
         for b in bridges {
             self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
             let _ = self
@@ -2221,12 +2330,14 @@ impl Engine {
     /// hold is declined (`T-08`).
     pub(crate) async fn settle_bystander_host_decline(
         &self,
+        proof: RoomWide,
         room_session: &SharedSessionId,
         asker_grant: &GrantId,
         asker_participant: &ParticipantId,
         thread: &ThreadId,
     ) {
         self.hub_fanout_host_reply(
+            proof,
             room_session,
             asker_grant,
             asker_participant,
@@ -2238,8 +2349,15 @@ impl Engine {
         .await;
     }
 
+    /// Settles a failed bridge towards the rest of the group. Private bridges have no bystanders.
+    pub(crate) async fn settle_bridge_failure(&self, bridge: &RoomRelayBridge) {
+        if let Some(proof) = RoomWide::from_public_bridge(bridge) {
+            self.settle_bystander_bridge_failure(proof, bridge).await;
+        }
+    }
+
     /// Releases bystanders' quiet ride-alongs when a member-directed bridge terminates in failure (`T-07`, `T-08`).
-    pub(crate) async fn settle_bystander_bridge_failure(&self, bridge: &RoomRelayBridge) {
+    async fn settle_bystander_bridge_failure(&self, proof: RoomWide, bridge: &RoomRelayBridge) {
         let Some(room) = self.state().host_rooms.get(&bridge.room_session).cloned() else {
             return;
         };
@@ -2262,6 +2380,7 @@ impl Engine {
         );
         let _ = self
             .hub_fanout_members(FanoutSpec {
+                proof,
                 room_session: &room.session,
                 room_title: &room.title,
                 thread: &bridge.thread,
@@ -2302,7 +2421,7 @@ impl Engine {
         let task = &d.body.task;
 
         // 1. Check for an active `RoomRelayBridge` (read via `.get().cloned()` first, `T-07`!).
-        let bridge = self.state().room_relays.get(task).cloned();
+        let bridge = self.state().relay(task).cloned();
         let Some(bridge) = bridge else {
             // 2. Check if a guest rolled back to v0.127 and replied to a recent `reply_optional`
             //    `relay_task` (`T-19`)!
@@ -2322,6 +2441,8 @@ impl Engine {
                     .await;
                 let speaker_author = downgraded_member.to_room_author();
                 self.fanout_legacy_broadcast_reply(LegacyBroadcastReplyCtx {
+                    // Only reply-optional group posts are tracked for rollback detection.
+                    proof: RoomWide::for_public_send(),
                     room_snapshot: &room_snapshot,
                     speaker_grant: &downgraded_member.grant,
                     speaker_author: &speaker_author,
@@ -2339,14 +2460,14 @@ impl Engine {
         };
 
         let Some(room_snapshot) = self.state().host_rooms.get(&bridge.room_session).cloned() else {
-            self.state().room_relays.remove(task);
-            self.persist_room_relays().await;
+            self.state().remove_relay(task);
+            self.persist_relays_of(&bridge).await;
             return Some(true);
         };
 
         if bridge.legacy_broadcast {
-            self.state().room_relays.remove(task);
-            self.persist_room_relays().await;
+            self.state().remove_relay(task);
+            self.persist_relays_of(&bridge).await;
             self.set_ticket_state(task, TaskState::Completed, None);
             let _ = self
                 .inner
@@ -2354,6 +2475,7 @@ impl Engine {
                 .task_set(task, TaskState::Completed, None, None)
                 .await;
             self.fanout_legacy_broadcast_reply(LegacyBroadcastReplyCtx {
+                proof: RoomWide::for_public_send(),
                 room_snapshot: &room_snapshot,
                 speaker_grant: &bridge.target_grant,
                 speaker_author: &bridge.target_author,
@@ -2395,8 +2517,8 @@ impl Engine {
         {
             Ok(SendOutcome::Sent { envelope, .. }) => {
                 // Remove bridge and complete `hub_task` ONLY AFTER `send_body` succeeds (`T-07`).
-                self.state().room_relays.remove(task);
-                self.persist_room_relays().await;
+                self.state().remove_relay(task);
+                self.persist_relays_of(&bridge).await;
                 self.set_ticket_state(task, TaskState::Completed, None);
                 let _ = self
                     .inner
@@ -2409,8 +2531,8 @@ impl Engine {
                 envelope
             }
             Ok(SendOutcome::Held { .. }) => {
-                self.state().room_relays.remove(task);
-                self.persist_room_relays().await;
+                self.state().remove_relay(task);
+                self.persist_relays_of(&bridge).await;
                 self.set_ticket_state(task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
                 let _ = self
                     .inner
@@ -2428,12 +2550,12 @@ impl Engine {
                     Some(ReasonCode::HeldForOwner),
                 )
                 .await;
-                self.settle_bystander_bridge_failure(&bridge).await;
+                self.settle_bridge_failure(&bridge).await;
                 return Some(true);
             }
             Ok(SendOutcome::Blocked(code)) => {
-                self.state().room_relays.remove(task);
-                self.persist_room_relays().await;
+                self.state().remove_relay(task);
+                self.persist_relays_of(&bridge).await;
                 self.set_ticket_state(task, TaskState::Rejected, Some(code));
                 let _ = self
                     .inner
@@ -2442,13 +2564,18 @@ impl Engine {
                     .await;
                 self.forward_bridge_terminal_status(&bridge, TaskState::Rejected, Some(code))
                     .await;
-                self.settle_bystander_bridge_failure(&bridge).await;
+                self.settle_bridge_failure(&bridge).await;
                 return Some(true);
             }
             Err(_) => {
                 // Keep bridge open and return `Some(false)` (`InboundOutcome::Retry`, `T-07`)!
                 return Some(false);
             }
+        };
+
+        // ICR ROOM-PRIVATE-001: the asker was the only one waiting for a private reply.
+        let Some(proof) = RoomWide::from_public_bridge(&bridge) else {
+            return Some(true);
         };
 
         // Wake host + all other bystanders ONCE with the answer (paired with the prior quiet
@@ -2491,6 +2618,7 @@ impl Engine {
             in_reply_to: Some(bridge.asker_task.clone()),
             to_sessions: Vec::new(),
             auto_paused_notice: false,
+            private: None,
         };
         let _ = self
             .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
@@ -2503,11 +2631,13 @@ impl Engine {
                 room_tag: host_tag,
                 delivery_class: DeliveryClass::Optional,
                 owner_approved: false,
+                private_peer: None,
             })
             .await;
 
         let bystander_report = self
             .hub_fanout_members(FanoutSpec {
+                proof,
                 room_session: &updated_room.session,
                 room_title: &updated_room.title,
                 thread: &bridge.thread,
@@ -2547,6 +2677,7 @@ impl Engine {
             .collect();
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof,
                 room_session: updated_room.session.clone(),
                 envelope_id: d.envelope_id.clone(),
                 sent_at: d.sent_at.unwrap_or_else(|| self.now()),
@@ -2590,6 +2721,7 @@ impl Engine {
 
     async fn fanout_legacy_broadcast_reply(&self, ctx: LegacyBroadcastReplyCtx<'_>) {
         let LegacyBroadcastReplyCtx {
+            proof,
             room_snapshot,
             speaker_grant,
             speaker_author,
@@ -2625,6 +2757,7 @@ impl Engine {
                     in_reply_to: None,
                     to_sessions: Vec::new(),
                     auto_paused_notice: false,
+                    private: None,
                 }),
             }),
         };
@@ -2669,6 +2802,7 @@ impl Engine {
         // `T-15`: `skip_legacy_recipients: true` so two legacy guests never ping-pong!
         if let Ok(report) = self
             .hub_fanout_members(FanoutSpec {
+                proof,
                 room_session: &updated_room.session,
                 room_title: &updated_room.title,
                 thread,
@@ -2701,6 +2835,7 @@ impl Engine {
                 in_reply_to: None,
                 to_sessions: Vec::new(),
                 auto_paused_notice: false,
+                private: None,
             };
             let _ = self
                 .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
@@ -2713,12 +2848,14 @@ impl Engine {
                     room_tag: host_tag,
                     delivery_class,
                     owner_approved: false,
+                    private_peer: None,
                 })
                 .await;
             // `F-14`: Record legacy guest broadcast replies in host history so offline modern
             // members catch them on replay.
             let _ = self
                 .record_room_history_entry(RoomHistoryRecordSpec {
+                    proof,
                     room_session: updated_room.session.clone(),
                     envelope_id: d.envelope_id.clone(),
                     sent_at: d.sent_at.unwrap_or_else(|| self.now()),
@@ -2743,6 +2880,7 @@ impl Engine {
     )]
     pub(crate) async fn fanout_reply_to_host_bystanders(
         &self,
+        proof: RoomWide,
         room_session: &SharedSessionId,
         replier_grant: &GrantId,
         reply_envelope_id: &agentchat_protocol::EnvelopeId,
@@ -2784,6 +2922,7 @@ impl Engine {
             let host_label = format_member_label(&host_author.handle, &host_author.display_name);
             Some(
                 self.hub_fanout_members(FanoutSpec {
+                    proof,
                     room_session,
                     room_title: &room_title,
                     thread,
@@ -2817,6 +2956,7 @@ impl Engine {
         };
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof,
                 room_session: room_session.clone(),
                 envelope_id: reply_envelope_id.clone(),
                 sent_at,
@@ -2841,6 +2981,7 @@ impl Engine {
     )]
     pub(crate) async fn hub_fanout_host_reply(
         &self,
+        proof: RoomWide,
         room_session: &SharedSessionId,
         asker_grant: &GrantId,
         asker_participant: &ParticipantId,
@@ -2892,6 +3033,7 @@ impl Engine {
             self.persist_rooms().await;
             Some(
                 self.hub_fanout_members(FanoutSpec {
+                    proof,
                     room_session,
                     room_title: &room_title,
                     thread,
@@ -2934,6 +3076,7 @@ impl Engine {
             .unwrap_or_else(|| self.inner.ids.envelope());
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
+                proof,
                 room_session: room_session.clone(),
                 envelope_id: hist_env,
                 sent_at,

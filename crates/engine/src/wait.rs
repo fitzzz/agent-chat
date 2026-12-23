@@ -27,6 +27,7 @@ use futures_util::StreamExt as _;
 use crate::ask::{WaitGuard, preambles_for_items, preambles_for_reply};
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
 use crate::live::{LiveBatchState, live_entry_visible};
+use crate::room::private::private_failure_guidance;
 
 /// Legacy `DoorbellKind` variants known to `v0.116`/`v0.117` shims before `doorbell_fallback_v1`
 /// negotiation (Invariant U3). Any future post-v0.117 variant MUST stay outside this set so
@@ -288,13 +289,18 @@ impl Engine {
                             (PeerOrigin::Peer, None)
                         };
                     let (room, to, participants) = self.room_meta_for_ticket(&t);
+                    let private = t.room.is_private();
+                    let guidance = (private && t.reply_text.is_none())
+                        .then(|| private_failure_guidance(t.state, t.reason))
+                        .flatten()
+                        .map(str::to_string);
                     // Law L6 (ES-36, ES-63): never leak reply text or peer-authored provenance
                     // to prompt-authority channels/hooks.
                     let reply_text = (params.kind == ListenerKind::ToolResult)
                         .then_some(t.reply_text)
                         .flatten();
                     let (preamble_own, preamble_peer) =
-                        preambles_for_reply(caller, reply_text.is_some(), reply_source);
+                        preambles_for_reply(caller, reply_text.is_some(), reply_source, private);
                     let status = TicketStatusResult {
                         ticket: t.task,
                         thread: t.thread,
@@ -306,12 +312,13 @@ impl Engine {
                         reason: t.reason,
                         reply_source,
                         reply_from,
-                        guidance: None,
+                        guidance,
                         preamble_own: preamble_own.clone(),
                         preamble_peer: preamble_peer.clone(),
                         room,
                         to,
                         participants,
+                        private,
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((
@@ -845,6 +852,7 @@ mod tests {
                         to: None,
                         participants: Vec::new(),
                         reply_expected: None,
+                        private: false,
                     },
                     is_note: true,
                     lease: None,
@@ -864,6 +872,7 @@ mod tests {
                     room_host: None,
                     human_only: false,
                     awaiting_hook_proof: false,
+                    private_room: None,
                     source_envelope_id: None,
                     explicit_read_only_clamp: false,
                     requeue_count: 0,
@@ -963,6 +972,7 @@ mod tests {
                     to: None,
                     participants: Vec::new(),
                     reply_expected: None,
+                    private: false,
                 },
                 is_note,
                 lease: None,
@@ -982,6 +992,7 @@ mod tests {
                 room_host: None,
                 human_only: false,
                 awaiting_hook_proof: false,
+                private_room: None,
                 source_envelope_id: None,
                 explicit_read_only_clamp: false,
                 requeue_count: 0,

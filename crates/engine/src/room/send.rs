@@ -12,6 +12,7 @@ use agentchat_protocol::{
 };
 use agentchat_server_contract::ActivityEventKind;
 
+use super::audience::RoomWide;
 use super::history::RoomHistoryRecordSpec;
 
 use super::model::{
@@ -328,6 +329,7 @@ impl Engine {
                             in_reply_to: None,
                             to_sessions: to_sessions.clone(),
                             auto_paused_notice: false,
+                            private: None,
                         }),
                     }),
                 };
@@ -381,6 +383,7 @@ impl Engine {
                 let post_sent_at = self.now();
                 let fanout_res = self
                     .hub_fanout_members(FanoutSpec {
+                        proof: RoomWide::for_public_send(),
                         room_session: &room_session,
                         room_title: &room_title,
                         thread: &thread,
@@ -469,6 +472,7 @@ impl Engine {
                     .unwrap_or_else(|| self.inner.ids.envelope());
                 let _ = self
                     .record_room_history_entry(RoomHistoryRecordSpec {
+                        proof: RoomWide::for_public_send(),
                         room_session: room_session.clone(),
                         envelope_id: hist_env,
                         sent_at: post_sent_at,
@@ -689,6 +693,7 @@ impl Engine {
                             in_reply_to: None,
                             to_sessions: vec![target_member.session.clone()],
                             auto_paused_notice: false,
+                            private: None,
                         }),
                     )
                 };
@@ -719,6 +724,7 @@ impl Engine {
                     room_host: Some(me.clone()),
                     room_author_label: Some(target_label.clone()),
                     room_to_label: Some(target_label.clone()),
+                    private_room: None,
                 };
                 {
                     let mut st = self.state();
@@ -812,6 +818,7 @@ impl Engine {
                         // Send quiet ride-along of host's question to all other non-legacy members.
                         let bystander_report = self
                             .hub_fanout_members(FanoutSpec {
+                                proof: RoomWide::for_public_send(),
                                 room_session: &room_session,
                                 room_title: &room_title,
                                 thread: &thread,
@@ -844,6 +851,7 @@ impl Engine {
                         };
                         let _ = self
                             .record_room_history_entry(RoomHistoryRecordSpec {
+                                proof: RoomWide::for_public_send(),
                                 room_session: room_session.clone(),
                                 envelope_id: envelope,
                                 sent_at: ask_sent_at,
@@ -919,8 +927,12 @@ impl Engine {
                     .reply_text
                     .as_ref()
                     .and_then(|_| ticket.reply_from.clone().or(Some(target_label.clone())));
-                let (preamble_own, preamble_peer) =
-                    preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
+                let (preamble_own, preamble_peer) = preambles_for_reply(
+                    caller,
+                    ticket.reply_text.is_some(),
+                    PeerOrigin::Peer,
+                    false,
+                );
                 let turns_remaining = self.turns_remaining(&thread);
                 Ok((
                     AskResult {
@@ -943,6 +955,7 @@ impl Engine {
                         room_title: resolved_room.or(Some(room_title)),
                         to: to.or(Some(target_label)),
                         participants,
+                        private: false,
                     },
                     reply_delivery,
                 ))
@@ -1135,6 +1148,7 @@ impl Engine {
                     in_reply_to: None,
                     to_sessions,
                     auto_paused_notice: false,
+                    private: None,
                 }),
             }),
         };
@@ -1153,6 +1167,7 @@ impl Engine {
             room_host: Some(room.host.clone()),
             room_author_label: target_label_opt,
             room_to_label: guest_to_label,
+            private_room: None,
         };
         {
             let mut st = self.state();
@@ -1369,7 +1384,7 @@ impl Engine {
             None => false,
         };
         let (preamble_own, preamble_peer) =
-            preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
+            preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer, false);
         // `T-35` (`AST-022`): Emit distinct `GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE` for directed
         // offline asks so MCP shims park directed asks waiting for a reply without parking
         // optional offline broadcasts.
@@ -1402,6 +1417,7 @@ impl Engine {
                 room_title: resolved_room.or(Some(room.title)),
                 to,
                 participants,
+                private: false,
             },
             reply_delivery,
         ))
@@ -1425,6 +1441,7 @@ impl Engine {
             room_host: Some(host.clone()),
             room_author_label: None,
             room_to_label: to_label,
+            private_room: None,
         };
         self.state().tickets.insert(
             task.clone(),
@@ -1536,6 +1553,7 @@ impl Engine {
                         in_reply_to: Some(ticket.task.clone()),
                         to_sessions: Vec::new(),
                         auto_paused_notice: false,
+                        private: None,
                     }),
                 }),
             };
@@ -1576,6 +1594,7 @@ impl Engine {
             let reply_sent_at = self.now();
             let host_reply_report = match self
                 .hub_fanout_members(FanoutSpec {
+                    proof: RoomWide::for_public_send(),
                     room_session: &room_session,
                     room_title: &room_title,
                     thread: &ticket.thread,
@@ -1623,6 +1642,7 @@ impl Engine {
                 .unwrap_or_else(|| self.inner.ids.envelope());
             let _ = self
                 .record_room_history_entry(RoomHistoryRecordSpec {
+                    proof: RoomWide::for_public_send(),
                     room_session: room_session.clone(),
                     envelope_id: hist_env,
                     sent_at: reply_sent_at,
@@ -1672,6 +1692,7 @@ impl Engine {
                 room_host: Some(guest_room.host.clone()),
                 room_author_label: None,
                 room_to_label: Some("everyone".to_string()),
+                private_room: None,
             };
             {
                 let mut st = self.state();
@@ -1746,6 +1767,7 @@ impl Engine {
                         in_reply_to: Some(ticket.task.clone()),
                         to_sessions: Vec::new(),
                         auto_paused_notice: false,
+                        private: None,
                     }),
                 }),
             };
@@ -1811,6 +1833,7 @@ impl Engine {
             has_active_interest,
             guidance: (caller.kind == ClientKind::McpShim)
                 .then(|| guidance::REPLY_GUIDANCE.to_string()),
+            private: false,
         })
     }
 
@@ -1824,6 +1847,11 @@ impl Engine {
         refs: &[ContentRef],
         reply_envelope: Option<agentchat_protocol::EnvelopeId>,
     ) {
+        // A private ticket has no `RoomWide` proof: its answer already went to the only person who
+        // may see it (`ICR ROOM-PRIVATE-001`).
+        let Some(proof) = RoomWide::from_public_ticket(&ticket.room) else {
+            return;
+        };
         let room_sid = match caller {
             Some(c) => self.host_room_for_caller(c, ticket),
             None => {
@@ -1848,6 +1876,7 @@ impl Engine {
         };
         if let Some(room_sid) = room_sid {
             self.hub_fanout_host_reply(
+                proof,
                 &room_sid,
                 &ticket.grant,
                 &ticket.peer.participant,

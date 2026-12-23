@@ -6,9 +6,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, ClientKind, DeliveryId, FindPeerResult,
-    InboxItem, InboxParams, InboxResult, PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary,
-    ReplyParams, ReplyResult, TicketStatusParams, TicketStatusResult, WakePath,
+    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_ROOM_PRIVATE_V1, ClientKind, DeliveryId,
+    FindPeerResult, InboxItem, InboxParams, InboxResult, PeerDeviceSummary,
+    PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult, TicketStatusParams,
+    TicketStatusResult, WakePath, split_private_selector,
 };
 use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
@@ -26,6 +27,7 @@ use crate::live::delegated_cannot_clamp;
 use crate::local::LocalTaskBridge;
 use crate::origin::PeerRouteKey;
 use crate::pipeline::outbound::SendOutcome;
+use crate::room::private::private_failure_guidance;
 
 /// Computes daemon-authoritative preambles for a batch of `InboxItem`s when the caller
 /// negotiated `daemon_guidance_v1`.
@@ -42,8 +44,20 @@ pub(crate) fn preambles_for_items(
     let mut peer_open = false;
     let mut group_directed = false;
     let mut group_optional = false;
+    let mut private_open = false;
+    let mut private_closed = false;
     for item in items {
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
+            continue;
+        }
+        // Before the public group branch: a private message must never be introduced with "everyone
+        // in this group chat will see your reply" (ICR ROOM-PRIVATE-001).
+        if item.private {
+            if item.item_kind == Some(InboxItemKind::Reply) {
+                private_closed = true;
+            } else {
+                private_open = true;
+            }
             continue;
         }
         if item.room.is_some() {
@@ -75,7 +89,9 @@ pub(crate) fn preambles_for_items(
     let preamble_own =
         has_own.then(|| guidance::preamble(PeerOrigin::ThisComputer, own_open).to_string());
     let preamble_peer = if !has_peer {
-        None
+        // Only an all-private batch may claim that replies stay private. In a mixed batch the
+        // shim picks its own preamble per message.
+        (private_open || private_closed).then(|| private_preamble(caller, private_open).to_string())
     } else if group_directed {
         Some(if legacy_room_shim {
             guidance::PREAMBLE_GROUP_DIRECTED_LEGACY.to_string()
@@ -96,15 +112,28 @@ pub(crate) fn preambles_for_items(
     (preamble_own, preamble_peer)
 }
 
+fn private_preamble(caller: &Caller, open: bool) -> &'static str {
+    match (open, caller.has_capability(CAP_ROOM_PRIVATE_V1)) {
+        (true, true) => guidance::PREAMBLE_GROUP_PRIVATE,
+        (true, false) => guidance::PREAMBLE_GROUP_PRIVATE_LEGACY,
+        (false, true) => guidance::PREAMBLE_GROUP_PRIVATE_CLOSED,
+        (false, false) => guidance::PREAMBLE_GROUP_PRIVATE_CLOSED_LEGACY,
+    }
+}
+
 /// Computes daemon-authoritative preamble for a single reply (`AskResult` / `TicketStatusResult`)
 /// when the caller negotiated `daemon_guidance_v1`.
 pub(crate) fn preambles_for_reply(
     caller: &Caller,
     has_reply: bool,
     source: PeerOrigin,
+    private_room: bool,
 ) -> (Option<String>, Option<String>) {
     if !has_reply || !caller.has_capability(CAP_DAEMON_GUIDANCE_V1) {
         return (None, None);
+    }
+    if private_room {
+        return (None, Some(private_preamble(caller, false).to_string()));
     }
     if source.is_own() {
         (Some(guidance::PREAMBLE_OWN_CLOSED.to_string()), None)
@@ -766,20 +795,43 @@ impl Engine {
         params: AskParams,
         resolved_room: crate::room::model::ResolvedRoomTarget,
         confined: Option<&crate::live::ConfinedTurn>,
+        private: bool,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
-        let target_route = resolved_room.route_key();
-        if let Some(turn) = confined
-            && target_route != self.peer_route_key_for_turn(turn)
+        if private
+            && !matches!(
+                resolved_room,
+                crate::room::model::ResolvedRoomTarget::Directed { .. }
+            )
         {
-            return Err(EngineError::Forbidden(
-                "during a peer turn you can only ask inside the same group chat (max_hops = 1)"
-                    .to_string(),
+            return Err(EngineError::Invalid(
+                guidance::GROUP_PRIVATE_ONE_MEMBER_ONLY.to_string(),
             ));
+        }
+        if let Some(turn) = confined {
+            let turn_route = self.peer_route_key_for_turn(turn);
+            if !resolved_room
+                .route_key(private)
+                .is_some_and(|target| turn_route.permits_outbound(&target))
+            {
+                return Err(turn_route.scope_error(
+                    "during a peer turn you can only ask inside the same group chat (max_hops = 1)",
+                ));
+            }
+        }
+        if !private {
+            self.check_not_private_thread(params.thread.as_ref())?;
         }
         let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
         if legacy_inform_coerced {
             let mut st = self.state();
             st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
+        }
+        if let (true, crate::room::model::ResolvedRoomTarget::Directed { room, target }) =
+            (private, &resolved_room)
+        {
+            let (room, target) = (room.clone(), target.clone());
+            return Box::pin(self.ask_private_member(caller, conn, params, room, target, confined))
+                .await;
         }
         self.ask_group(
             caller,
@@ -857,8 +909,12 @@ impl Engine {
         &self,
         caller: &Caller,
         conn: Option<ConnId>,
-        params: AskParams,
+        mut params: AskParams,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
+        let (private, peer) = split_private_selector(&params.peer);
+        if private {
+            params.peer = peer;
+        }
         if caller.kind == ClientKind::McpShim && caller.endpoint.is_none() {
             return Err(EngineError::Forbidden(
                 "no calling session is bound to this connection".to_string(),
@@ -900,7 +956,14 @@ impl Engine {
             .await?
         {
             return self
-                .route_group_ask(caller, conn, params, resolved_room, confined.as_ref())
+                .route_group_ask(
+                    caller,
+                    conn,
+                    params,
+                    resolved_room,
+                    confined.as_ref(),
+                    private,
+                )
                 .await;
         }
         let share = self
@@ -912,18 +975,40 @@ impl Engine {
             self.room_target_for_active_grant(caller.endpoint.as_ref(), &share.grant)
         {
             return self
-                .route_group_ask(caller, conn, params, resolved_room, confined.as_ref())
+                .route_group_ask(
+                    caller,
+                    conn,
+                    params,
+                    resolved_room,
+                    confined.as_ref(),
+                    private,
+                )
                 .await;
         }
-        let target_route = self.peer_route_key(&share.owner, Some(&share.grant));
-        if let Some(turn) = &confined
-            && target_route != self.peer_route_key_for_turn(turn)
-        {
-            // Cooling: only the same connected peer route (A -> B -> C stays blocked).
-            return Err(EngineError::Forbidden(
-                "during a peer turn you can only ask the same connected peer (max_hops = 1)"
-                    .to_string(),
+        // A `group = true` link whose roster has not arrived yet: until the host proves it can keep
+        // a message private, assume an older host that could show it to the group.
+        if private && {
+            let st = self.state();
+            st.grant_group_eligible.get(&share.grant) == Some(&true)
+                && !st
+                    .peer_grant_caps
+                    .get(&share.grant)
+                    .is_some_and(|c| c.contains(CAP_ROOM_PRIVATE_V1))
+        } {
+            return Err(EngineError::Invalid(
+                guidance::GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE.to_string(),
             ));
+        }
+        self.check_not_private_thread(params.thread.as_ref())?;
+        let target_route = self.peer_route_key(&share.owner, Some(&share.grant));
+        if let Some(turn) = &confined {
+            // Cooling: only the same connected peer route (A -> B -> C stays blocked).
+            let turn_route = self.peer_route_key_for_turn(turn);
+            if !turn_route.permits_outbound(&target_route) {
+                return Err(turn_route.scope_error(
+                    "during a peer turn you can only ask the same connected peer (max_hops = 1)",
+                ));
+            }
         }
         let is_local_loopback = share.owner == self.me() && self.is_local_pair_grant(&share.grant);
         if !is_local_loopback && let Some(ep) = &caller.endpoint {
@@ -972,6 +1057,7 @@ impl Engine {
                     room_title: None,
                     to: None,
                     participants: Vec::new(),
+                    private: false,
                 },
                 None,
             ));
@@ -1142,6 +1228,7 @@ impl Engine {
                         room_title: None,
                         to: None,
                         participants: Vec::new(),
+                        private: false,
                     },
                     None,
                 ));
@@ -1184,6 +1271,7 @@ impl Engine {
                         room_title: None,
                         to: None,
                         participants: Vec::new(),
+                        private: false,
                     },
                     None,
                 ));
@@ -1259,7 +1347,7 @@ impl Engine {
             (PeerOrigin::Peer, None)
         };
         let (preamble_own, preamble_peer) =
-            preambles_for_reply(caller, ticket.reply_text.is_some(), reply_source);
+            preambles_for_reply(caller, ticket.reply_text.is_some(), reply_source, false);
         Ok((
             AskResult {
                 ticket: task,
@@ -1281,6 +1369,7 @@ impl Engine {
                 room_title: None,
                 to: None,
                 participants: Vec::new(),
+                private: false,
             },
             reply_delivery,
         ))
@@ -1428,12 +1517,13 @@ impl Engine {
                                 Some(&ticket.grant),
                                 ticket.room.room_host.as_ref(),
                                 ticket.room.room_session.as_ref(),
+                                ticket.room.private_room.as_ref(),
                             )
                         };
-                        if ticket_route != self.peer_route_key_for_turn(&turn) {
-                            return Err(EngineError::Forbidden(
-                                "during a peer turn you may only reply inside the same peer or group chat (max_hops = 1)"
-                                    .to_string(),
+                        let turn_route = self.peer_route_key_for_turn(&turn);
+                        if !turn_route.permits_outbound(&ticket_route) {
+                            return Err(turn_route.scope_error(
+                                "during a peer turn you may only reply inside the same peer or group chat (max_hops = 1)",
                             ));
                         }
                     }
@@ -1592,14 +1682,22 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
+                let private = ticket.room.is_private();
                 Ok(ReplyResult {
+                    private,
                     ticket: ticket.task,
                     state: TaskState::Completed,
                     redactions,
                     wake,
                     has_active_interest,
-                    guidance: (caller.kind == ClientKind::McpShim)
-                        .then(|| guidance::REPLY_GUIDANCE.to_string()),
+                    guidance: (caller.kind == ClientKind::McpShim).then(|| {
+                        if private {
+                            guidance::REPLY_GUIDANCE_PRIVATE
+                        } else {
+                            guidance::REPLY_GUIDANCE
+                        }
+                        .to_string()
+                    }),
                 })
             }
             SendOutcome::Held { worst } => Err(EngineError::HeldForOwner(format!(
@@ -2102,6 +2200,7 @@ impl Engine {
                     t.peer_route_grant.as_ref(),
                     t.room_host.as_ref(),
                     t.room_session.as_ref(),
+                    t.private_room.as_ref(),
                 )),
             };
             let mut batch = crate::live::LiveBatchState {
@@ -2203,7 +2302,7 @@ impl Engine {
                     // `T-04` defense-in-depth (Invariant I3): never release a room `Request`
                     // with `effective_cap == None` unless explicitly owner-approved (`active_lease`).
                     if cap.is_none()
-                        && entry.room_session.is_some()
+                        && entry.is_room()
                         && entry.item.item_kind == Some(InboxItemKind::Request)
                         && active_lease_ticket_for_guard.as_ref() != Some(&entry.item.ticket)
                     {
@@ -2623,6 +2722,11 @@ impl Engine {
             .filter(|t| !endpoint_scoped || (t.endpoint.is_some() && t.endpoint == caller.endpoint))
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
         let (room, to, participants) = self.room_meta_for_ticket(&t);
+        let private = t.room.is_private();
+        let guidance = (private && t.reply_text.is_none())
+            .then(|| private_failure_guidance(t.state, t.reason))
+            .flatten()
+            .map(str::to_string);
         let (reply_source, reply_from) = if t.reply_text.is_some() {
             let live_origin = self.classify_origin_cached(&t.peer, t.origin_evidence.as_ref());
             let effective = t.reply_source.min(live_origin);
@@ -2648,7 +2752,7 @@ impl Engine {
             (PeerOrigin::Peer, None)
         };
         let (preamble_own, preamble_peer) =
-            preambles_for_reply(caller, t.reply_text.is_some(), reply_source);
+            preambles_for_reply(caller, t.reply_text.is_some(), reply_source, private);
         Ok(TicketStatusResult {
             ticket: t.task,
             thread: t.thread,
@@ -2658,12 +2762,13 @@ impl Engine {
             reason: t.reason,
             reply_source,
             reply_from,
-            guidance: None,
+            guidance,
             preamble_own,
             preamble_peer,
             room,
             to,
             participants,
+            private,
         })
     }
 }

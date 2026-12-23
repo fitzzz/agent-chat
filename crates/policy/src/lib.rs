@@ -1649,6 +1649,23 @@ fn evaluate_request(
     if let Err(note) = authorize_request(header, body, req.intent, ctx) {
         return ev.reject(Stage::Authorization, note, ReasonCode::NotAuthorized, true);
     }
+    // ICR ROOM-PRIVATE-001: a private group message is always one plain, reply-expected ask. Any
+    // other shape is malformed and must never fall through to a group-visible path.
+    if req.room.as_ref().is_some_and(|rt| {
+        rt.private.is_some()
+            && (!rt.reply_expected
+                || rt.quiet
+                || rt.auto_paused_notice
+                || rt.in_reply_to.is_some()
+                || canonical_request_intent(req.intent) != Intent::Ask)
+    }) {
+        return ev.reject(
+            Stage::Authorization,
+            "g4:room_private_invalid",
+            ReasonCode::PolicyDenied,
+            true,
+        );
+    }
     // LEGACY-INFORM-COMPAT (L-011): record content-free audit evidence when a legacy wire
     // `Intent::Inform` envelope is unified onto the waking `Intent::Ask` pipeline.
     let was_legacy_inform = req.intent == Intent::Inform;
@@ -2398,10 +2415,27 @@ fn record_mac(
     mac.finalize().into_bytes().into()
 }
 
+/// Hides the room of a private group message in a locally persisted copy (ICR ROOM-PRIVATE-001).
+///
+/// Daemons before `room_private_v1` ignore `RoomTag.private` and treat any record whose
+/// `RoomTag.session` names a hosted room as group-visible: after a rollback they would announce
+/// its decline, or fan out the owner's edited reply, to the whole group. With an unroutable
+/// session they handle it as a plain 1:1 request that answers only its sender. Current daemons
+/// recover the room from the authenticated grant.
+fn mask_private_room(body: &mut EnvelopeBody) {
+    if let BodyKind::Request(req) = &mut body.kind
+        && let Some(room) = req.room.as_mut().filter(|r| r.private.is_some())
+    {
+        room.session = RoomTag::unroutable_private_session();
+    }
+}
+
 /// Serializes and MACs a `Cleared<HeldRequest>` for safe persistence in local SQLite.
 #[must_use]
 pub fn to_record(held: &Cleared<HeldRequest>, key: &ClearanceKey) -> HeldRecord {
-    let payload_json = serde_json::to_string(held.get()).unwrap_or_default();
+    let mut payload = held.get().clone();
+    mask_private_room(&mut payload.body);
+    let payload_json = serde_json::to_string(&payload).unwrap_or_default();
     let receipt_json = serde_json::to_string(held.receipt()).unwrap_or_default();
     let mac = held_mac(key, &payload_json, &receipt_json);
     HeldRecord {
@@ -2444,7 +2478,9 @@ pub fn to_delivery_record(
     {
         return None;
     }
-    let payload_json = serde_json::to_string(d).ok()?;
+    let mut payload = d.clone();
+    mask_private_room(&mut payload.body);
+    let payload_json = serde_json::to_string(&payload).ok()?;
     let receipt_json = serde_json::to_string(delivery.receipt()).ok()?;
     let mac = record_mac(DELIVERY_RECORD_DOMAIN, key, &payload_json, &receipt_json);
     Some(DeliveryRecord {
@@ -2918,6 +2954,28 @@ fn sanitize_room_csv_labels(raw: &str, max_items: usize) -> String {
 /// can forge banner attributes or sentinels.
 #[must_use]
 pub fn frame_room_peer_message(frame: &PeerFrame<'_>, meta: &RoomFrameMeta<'_>) -> String {
+    frame_room_peer_message_inner(frame, meta, false)
+}
+
+/// [`frame_room_peer_message`] for a private 1-member group message (ICR ROOM-PRIVATE-001).
+/// The daemon-attested `visibility="private"` attribute follows `room="..."`; peers cannot forge
+/// it because every label is sanitized and every body line is gutter-prefixed. Callers pass only
+/// the two parties in `meta.participants`.
+#[must_use]
+pub fn frame_private_room_peer_message(frame: &PeerFrame<'_>, meta: &RoomFrameMeta<'_>) -> String {
+    frame_room_peer_message_inner(frame, meta, true)
+}
+
+fn frame_room_peer_message_inner(
+    frame: &PeerFrame<'_>,
+    meta: &RoomFrameMeta<'_>,
+    private: bool,
+) -> String {
+    let visibility = if private {
+        " visibility=\"private\""
+    } else {
+        ""
+    };
     let ticket = sanitize_header_token(frame.ticket);
     let source = frame.source.as_token();
     let intent = sanitize_header_token(frame.intent);
@@ -2943,14 +3001,14 @@ pub fn frame_room_peer_message(frame: &PeerFrame<'_>, meta: &RoomFrameMeta<'_>) 
     let body = neutralize_peer_body(frame.text);
     if participants.is_empty() {
         format!(
-            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\"{FRAME_CLOSE_SENTINEL}\n\
+            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\"{visibility}{FRAME_CLOSE_SENTINEL}\n\
              {body}\n\
              {FRAME_OPEN_SENTINEL}END PEER MESSAGE ticket={ticket}{FRAME_CLOSE_SENTINEL}"
         )
     } else {
         let joined = participants.join(", ");
         format!(
-            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\" participants=\"{joined}\"{FRAME_CLOSE_SENTINEL}\n\
+            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\"{visibility} participants=\"{joined}\"{FRAME_CLOSE_SENTINEL}\n\
              {body}\n\
              {FRAME_OPEN_SENTINEL}END PEER MESSAGE ticket={ticket}{FRAME_CLOSE_SENTINEL}"
         )

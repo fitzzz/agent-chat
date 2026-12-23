@@ -1173,7 +1173,7 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
         json!(agentchat_policy::guidance::TOOL_DESC_ASK_LEGACY_INTENT)
     );
 
-    // 2. Epoch-2 shim advertising `CAP_MESSAGE_V1` receives clean unified `TOOL_DESC_ASK` copy
+    // 2. Epoch-2 shim advertising `CAP_MESSAGE_V1` with `CAP_ROOM_PRIVATE_V1` receives `TOOL_DESC_ASK`
     //    with zero mention of the retired `intent` argument.
     let mut modern = connect(&f.server, peer(4002));
     let mut modern_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
@@ -1183,7 +1183,8 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
         "capabilities": [
             agentchat_ipc_contract::CAP_DAEMON_GUIDANCE_V1,
             agentchat_ipc_contract::CAP_TOOL_CATALOG_V1,
-            agentchat_ipc_contract::CAP_MESSAGE_V1
+            agentchat_ipc_contract::CAP_MESSAGE_V1,
+            agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1
         ]
     });
     assert!(
@@ -1203,6 +1204,38 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
     assert_eq!(
         modern_bundle["tool_descriptions"]["ask"],
         json!(agentchat_policy::guidance::TOOL_DESC_ASK)
+    );
+
+    // 3. An epoch-4 shim still running after a daemon update has no `visibility` argument, so it is
+    //    taught the `private:` prefix, and it is not told to restart.
+    let mut epoch4 = connect(&f.server, peer(4003));
+    let mut epoch4_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
+    epoch4_hello["client_build"] = json!({
+        "release": "0.142",
+        "shim_epoch": 4,
+        "capabilities": [
+            agentchat_ipc_contract::CAP_DAEMON_GUIDANCE_V1,
+            agentchat_ipc_contract::CAP_TOOL_CATALOG_V1,
+            agentchat_ipc_contract::CAP_MESSAGE_V1,
+            agentchat_ipc_contract::CAP_ROOM_V1
+        ]
+    });
+    let hello = epoch4
+        .call("daemon.hello", epoch4_hello)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(hello["daemon_build"]["restart_level"], json!("none"));
+    let bundle = epoch4
+        .call("mcp.guidance", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        bundle["tool_descriptions"]["ask"],
+        json!(agentchat_policy::guidance::TOOL_DESC_ASK_PRIVATE_SELECTOR)
     );
 }
 

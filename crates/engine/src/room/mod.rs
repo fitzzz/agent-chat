@@ -13,11 +13,13 @@
 //! - Pre-update isolation: only shares created with `group = true` (untargeted shares post-update)
 //!   activate sticky group mode when 2+ guests connect.
 
+pub(crate) mod audience;
 pub mod history;
 pub mod hub;
 pub mod model;
 pub mod persist;
 pub mod presence;
+pub(crate) mod private;
 pub mod resolve;
 pub mod roster;
 pub mod send;
@@ -25,7 +27,8 @@ pub mod send;
 use std::collections::BTreeMap;
 
 use agentchat_ipc_contract::{
-    CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_V1, CAP_TTL_7D_V1, ClientKind, InboxItem,
+    CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, CAP_TTL_7D_V1,
+    ClientKind, InboxItem,
 };
 use agentchat_policy::{InboxItemKind, PeerOrigin, SafeLabel};
 use agentchat_protocol::{DeviceAddr, GrantId, ParticipantId, RoomMember, SharedSessionId};
@@ -35,8 +38,8 @@ use crate::origin::PeerRouteKey;
 
 pub(crate) use model::MemberRegistration;
 pub use model::{
-    GuestRoom, HostRoom, HostRoomMember, RoomRelayBridge, RoomTicketMeta, StoredRooms,
-    StreakAdvance,
+    GuestRoom, HostRoom, HostRoomMember, PrivateRoomRef, RoomRelayBridge, RoomTicketMeta,
+    StoredRooms, StreakAdvance,
 };
 
 /// Encrypted `SecretStore` key persisting host and guest group-chat rooms across restarts.
@@ -46,6 +49,12 @@ pub(crate) const ROOMS_AAD: &[u8] = b"agentchat/v1/rooms";
 /// Encrypted `SecretStore` key persisting active hub two-`TaskId` group relay bridges.
 pub const ROOM_RELAYS_SECRET_KEY: &str = "agentchat/room-relays";
 pub(crate) const ROOM_RELAYS_AAD: &[u8] = b"agentchat/v1/room-relays";
+
+/// Encrypted `SecretStore` key persisting private member-to-member relay bridges
+/// (`ICR ROOM-PRIVATE-001`), kept apart from [`ROOM_RELAYS_SECRET_KEY`] because older daemons fan
+/// out the reply of every bridge they find there.
+pub const ROOM_PRIVATE_RELAYS_SECRET_KEY: &str = "agentchat/room-private-relays";
+pub(crate) const ROOM_PRIVATE_RELAYS_AAD: &[u8] = b"agentchat/v1/room-private-relays";
 
 /// Encrypted `SecretStore` key persisting host room history ring buffers (`ICR ROOM-HISTORY-001`).
 pub const ROOM_HISTORY_SECRET_KEY: &str = "agentchat/room-history";
@@ -64,6 +73,7 @@ pub(crate) fn local_wire_caps() -> Vec<String> {
         CAP_TTL_7D_V1.to_string(),
         CAP_ROOM_HISTORY_V1.to_string(),
         CAP_ROOM_PRESENCE_V1.to_string(),
+        CAP_ROOM_PRIVATE_V1.to_string(),
     ]
 }
 
@@ -211,7 +221,11 @@ pub(crate) fn route_key_for_live_item(
     grant: Option<&GrantId>,
     room_host: Option<&DeviceAddr>,
     room_session: Option<&SharedSessionId>,
+    private_room: Option<&PrivateRoomRef>,
 ) -> PeerRouteKey {
+    if let Some(p) = private_room {
+        return p.route_key();
+    }
     if let (Some(host), Some(session)) = (room_host, room_session) {
         return PeerRouteKey::Room {
             host: host.clone(),
@@ -300,8 +314,28 @@ pub(crate) fn route_key_with_rooms(
 /// Downgrades `reply_expected == Some(false)` group items to `InboxItemKind::Reply` strictly for
 /// legacy `McpShim` callers lacking `CAP_ROOM_V1` so older shims never prompt the agent to call
 /// `reply`, while CLI/Tray/UI callers keep accurate typed `Request` metadata (`T-22`).
+///
+/// Shims lacking `CAP_ROOM_PRIVATE_V1` get private group messages framed as plain 1:1 messages:
+/// their compiled group preamble would claim that everyone in the chat sees the reply
+/// (`ICR ROOM-PRIVATE-001`).
 pub(crate) fn gate_inbox_items_for_caller(caller: &Caller, items: &mut [InboxItem]) {
-    if caller.kind != ClientKind::McpShim || caller.has_capability(CAP_ROOM_V1) {
+    if caller.kind != ClientKind::McpShim {
+        return;
+    }
+    if !caller.has_capability(CAP_ROOM_PRIVATE_V1) {
+        for item in items.iter_mut().filter(|i| i.private) {
+            if let Some(room) = item.room.take() {
+                item.from_display =
+                    SafeLabel::new(&format!("{} - private in {room}", item.from_display))
+                        .as_str()
+                        .to_string();
+            }
+            item.to = None;
+            item.participants.clear();
+            item.reply_expected = None;
+        }
+    }
+    if caller.has_capability(CAP_ROOM_V1) {
         return;
     }
     for item in items {
@@ -327,6 +361,26 @@ pub(crate) fn format_legacy_group_prefix(
     let safe_author = SafeLabel::new(author_label);
     let safe_to = SafeLabel::new(to_label);
     let prefix = format!("[Group \"{safe_room}\" - {safe_author} to {safe_to}]\n");
+    budget_legacy_body(&prefix, text, max_body_bytes)
+}
+
+/// [`format_legacy_group_prefix`] for a private 1-member message (`ICR ROOM-PRIVATE-001`).
+#[must_use]
+pub(crate) fn format_legacy_private_group_prefix(
+    room_title: &str,
+    author_label: &str,
+    to_label: &str,
+    text: &str,
+    max_body_bytes: usize,
+) -> String {
+    let safe_room = SafeLabel::new(room_title);
+    let safe_author = SafeLabel::new(author_label);
+    let safe_to = SafeLabel::new(to_label);
+    let prefix = format!("[Private in group \"{safe_room}\" - {safe_author} to {safe_to}]\n");
+    budget_legacy_body(&prefix, text, max_body_bytes)
+}
+
+fn budget_legacy_body(prefix: &str, text: &str, max_body_bytes: usize) -> String {
     // Leave generous envelope JSON serialization overhead (2 KiB) inside `max_body_bytes`.
     let budget = max_body_bytes.saturating_sub(2048);
     if prefix.len().saturating_add(text.len()) <= budget || budget <= prefix.len() + 32 {

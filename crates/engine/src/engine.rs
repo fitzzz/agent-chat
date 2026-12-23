@@ -103,6 +103,9 @@ pub const MAX_TRACKED_THREADS: usize = 4_096;
 const DIRTY_SESSION_MODES_KEY: &str = "agentchat/dirty-session-modes";
 const PENDING_SERVER_STOPS_KEY: &str = "agentchat/pending-server-stops";
 const HOLD_DRAFTS_SECRET_KEY: &str = "agentchat/hold-drafts";
+/// First `SHIM_EPOCH` whose shims suppress `notifications/tools/list_changed` for Antigravity.
+/// Pinned: comparing against the current epoch would flag every healthy shim after each bump.
+const AGY_LIST_CHANGED_SAFE_SHIM_EPOCH: u32 = 4;
 
 /// Strips ANSI/C1 escapes (CSI, OSC, DCS, SOS, PM, APC), ASCII/Unicode control chars,
 /// BiDi override characters, zero-width formatters, and invisible Unicode Tag characters
@@ -388,6 +391,10 @@ pub struct InboxEntry {
     /// Host device address when this entry belongs to a group chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_host: Option<DeviceAddr>,
+    /// Set ONLY on private 1-member group entries, whose `room_session` and `room_host` stay
+    /// `None` (ICR ROOM-PRIVATE-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_room: Option<crate::room::PrivateRoomRef>,
     /// Source wire `EnvelopeId` for crash-replay host-inbox deduplication (`T-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_envelope_id: Option<EnvelopeId>,
@@ -398,6 +405,24 @@ pub struct InboxEntry {
     /// Bounded redelivery counter for unacknowledged directed deliveries returned to inbox (`AC134-21`).
     #[serde(default)]
     pub requeue_count: u8,
+}
+
+impl InboxEntry {
+    /// `(room host, room session)` of a public OR private group entry.
+    #[must_use]
+    pub(crate) fn room_ref(&self) -> Option<(Option<&DeviceAddr>, &SharedSessionId)> {
+        crate::room::model::room_ref(
+            self.room_host.as_ref(),
+            self.room_session.as_ref(),
+            self.private_room.as_ref(),
+        )
+    }
+
+    /// `true` for any public or private group-chat entry.
+    #[must_use]
+    pub(crate) fn is_room(&self) -> bool {
+        self.room_ref().is_some()
+    }
 }
 
 /// Durable pending terminal status for unanswered live turns / legacy NoAnswer cleanup (`AC134-07`, `AC134-14`).
@@ -775,6 +800,19 @@ pub struct State {
     pub boot_probed_host_room_members: BTreeSet<GrantId>,
     /// Active hub two-`TaskId` group relay bridges keyed by `hub_task` (`T_Y`).
     pub room_relays: BTreeMap<TaskId, crate::room::RoomRelayBridge>,
+    /// Private member-to-member relay bridges keyed by `hub_task`, persisted only to
+    /// `agentchat/room-private-relays` (ICR ROOM-PRIVATE-001).
+    pub room_private_relays: BTreeMap<TaskId, crate::room::RoomRelayBridge>,
+    /// Private pair threads and their insertion order (ICR ROOM-PRIVATE-001).
+    pub private_threads: BTreeMap<ThreadId, crate::room::PrivateRoomRef>,
+    pub private_threads_order: VecDeque<ThreadId>,
+    /// Hub-side automatic-message streak per private pair, keyed by room and the pair's two
+    /// member sessions in order (ICR ROOM-PRIVATE-001). Never touches `HostRoom.auto_streak`.
+    pub private_auto_streak: BTreeMap<(SharedSessionId, SharedSessionId, SharedSessionId), u16>,
+    /// Wire capabilities this host announced to each room member (ICR ROOM-PRIVATE-001).
+    pub host_announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
+    /// Last time a rejected private message made this guest re-check the host's capabilities.
+    pub private_caps_refresh_at: BTreeMap<GrantId, Timestamp>,
     /// Cumulative sequence gaps observed across guest group chats during this boot.
     pub group_seq_gaps: u64,
     /// Cumulative hub auto-streak breaker trips during this boot.
@@ -1586,6 +1624,7 @@ impl Engine {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             is_note: false,
             human_only: false,
@@ -1605,6 +1644,7 @@ impl Engine {
             quiet_ride_along: false,
             room_session: None,
             room_host: None,
+            private_room: None,
             source_envelope_id: None,
             explicit_read_only_clamp: false,
             requeue_count: 0,
@@ -1614,8 +1654,9 @@ impl Engine {
         self.bump();
     }
 
-    /// `true` iff a connected MCP shim is an older Antigravity build (`shim_epoch < SHIM_EPOCH`)
-    /// predating client-side `notifications/tools/list_changed` suppression (`AC134-18`).
+    /// `true` iff a connected MCP shim is an older Antigravity build predating client-side
+    /// `notifications/tools/list_changed` suppression (`AC134-18`,
+    /// [`AGY_LIST_CHANGED_SAFE_SHIM_EPOCH`]).
     #[must_use]
     pub fn is_legacy_antigravity_shim(
         harness: Option<&str>,
@@ -1628,7 +1669,7 @@ impl Engine {
                 || lower.contains("antigravity")
                 || lower.contains("jetski")
         });
-        is_agy && client_build.is_some_and(|b| b.shim_epoch < agentchat_brand::SHIM_EPOCH)
+        is_agy && client_build.is_some_and(|b| b.shim_epoch < AGY_LIST_CHANGED_SAFE_SHIM_EPOCH)
     }
 
     /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`.
@@ -1695,10 +1736,11 @@ impl Engine {
     ) -> GuidanceBundle {
         let tool_descriptions = if is_legacy_antigravity_shim {
             BTreeMap::new()
-        } else if caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1) {
-            agentchat_policy::guidance::tool_descriptions()
         } else {
-            agentchat_policy::guidance::tool_descriptions_for_legacy_intent()
+            agentchat_policy::guidance::tool_descriptions_for(
+                caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1),
+                caller.has_capability(agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1),
+            )
         };
         GuidanceBundle {
             daemon_version: agentchat_brand::RELEASE_VERSION.to_string(),
@@ -3183,7 +3225,7 @@ impl Engine {
         for tk in st.replying_tickets.iter() {
             pinned.insert(tk.clone());
         }
-        for tk in st.room_relays.keys() {
+        for tk in st.room_relays.keys().chain(st.room_private_relays.keys()) {
             pinned.insert(tk.clone());
         }
         // `T-03` & `T-23`: Expire orphaned open inbound AND outbound `reply_optional` tickets
@@ -3309,6 +3351,7 @@ impl Engine {
                             room_host: entry.room_host.clone(),
                             room_author_label: None,
                             room_to_label: entry.item.to.clone(),
+                            private_room: entry.private_room.clone(),
                         },
                     });
                 }
@@ -3469,6 +3512,7 @@ impl Engine {
                         .as_ref()
                         .map(|_| entry.item.from_display.clone()),
                     room_to_label: entry.item.to.clone(),
+                    private_room: entry.private_room.clone(),
                 },
             });
             kept_entries.push(entry);
