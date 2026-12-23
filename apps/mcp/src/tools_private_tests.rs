@@ -241,8 +241,28 @@ fn guessed_or_invalid_privacy_args_are_refused() {
             assert_eq!(hint, PRIVATE_ASK_UNKNOWN_ARG_HINT, "{key}");
         }
     }
-    for key in ["Private", "recipient-only", "DM"] {
-        refusal(json!({"peer": "Kris", "text": "x", key: true}));
+    for key in [
+        "Private",
+        "recipient-only",
+        "DM",
+        "isPrivate",
+        "recipientOnly",
+        "visibleTo",
+        "privateMessage",
+        "Private To",
+    ] {
+        let hint = refusal(json!({"peer": "Kris", "text": "x", key: true}));
+        assert_eq!(hint, PRIVATE_ASK_UNKNOWN_ARG_HINT, "{key}");
+    }
+    for (key, val) in [
+        ("visibilty", "private"),
+        ("scope", " Private "),
+        ("mode", "dm"),
+        ("level", "SECRET"),
+        ("sensitivity", "confidential"),
+    ] {
+        let hint = refusal(json!({"peer": "Kris", "text": "x", key: val}));
+        assert_eq!(hint, PRIVATE_ASK_UNKNOWN_ARG_HINT, "{key}={val}");
     }
     for bad in [json!("privte"), json!(""), json!(true), json!(["private"])] {
         let hint = refusal(json!({"peer": "Kris", "text": "x", "visibility": bad}));
@@ -308,6 +328,11 @@ async fn refused_privacy_args_make_zero_daemon_calls() {
     let bad = [
         json!({"peer":"Kris","text":"x","private":true}),
         json!({"peer":"Kris","text":"x","dm":true}),
+        json!({"peer":"Kris","text":"x","isPrivate":true}),
+        json!({"peer":"Kris","text":"x","recipientOnly":true}),
+        json!({"peer":"Kris","text":"x","visibleTo":"Kris"}),
+        json!({"peer":"Kris","text":"x","privateMessage":true}),
+        json!({"peer":"Kris","text":"x","visibilty":"private"}),
         json!({"peer":"Kris","text":"x","visibility":"privte"}),
         json!({"peer":"private:Kris","text":"x","visibility":"all"}),
     ];
@@ -685,6 +710,320 @@ async fn connect_and_share_copy_match_private_support_and_find_peer_stays_raw() 
         assert_eq!(text(1).contains("visibility=\"private\""), epoch >= 5);
         // T-U4: `find_peer` text is the daemon JSON and nothing else.
         assert_eq!(serde_json::from_str::<Value>(text(2)).unwrap(), find);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn known_ask_args_are_never_inspected_and_unrelated_unknown_ones_still_pass() {
+    // The exemption list is exactly what the shim reads, so a new argument cannot be forgotten.
+    let contract = serde_json::to_value(schemars::schema_for!(AskParams)).unwrap();
+    let mut want: BTreeSet<String> = contract["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    want.insert("visibility".into());
+    let known: BTreeSet<String> = KNOWN_ASK_ARGS.iter().map(|k| (*k).to_string()).collect();
+    assert_eq!(known, want);
+    for key in KNOWN_ASK_ARGS {
+        assert!(!GUESSED_PRIVACY_ARGS.contains(key), "{key}");
+    }
+
+    for text in ["private", "dm", "secret", "confidential"] {
+        let p = parse_ask_args(args(
+            json!({"peer": "Kris", "text": text, "intent": "ask", "priority": "high", "urgent": true}),
+        ))
+        .unwrap();
+        assert_eq!((p.peer.as_str(), p.text.as_str()), ("Kris", text));
+    }
+    // A member who happens to be named like a privacy word is still a public recipient.
+    let p = parse_ask_args(args(json!({"peer": "private", "text": "x"}))).unwrap();
+    assert_eq!(p.peer, "private");
+}
+
+#[test]
+fn listen_renders_a_typed_private_reply_without_a_raw_ticket() {
+    let (_, value) = private_ask(
+        "completed",
+        json!({
+            "room": "AOS", "reply_text": "42", "reply_from": "@kb (Kris)", "reply_source": "peer",
+            "to": "@fitz (Fitz)", "participants": ["@kb (Kris)", "@fitz (Fitz)"]
+        }),
+    );
+    let status: TicketStatusResult = serde_json::from_value(value).unwrap();
+    assert!(status.private && status.room.is_some());
+    // The daemon's batch preamble covers 1:1 replies and must not replace the private one.
+    let res = format_listen_ready(
+        &[],
+        &[],
+        &[],
+        Some(&status),
+        None,
+        true,
+        None,
+        None,
+        Some(guidance::PREAMBLE_PEER_CLOSED),
+        Some(&fallback_copy::fallback_guidance_bundle()),
+    );
+    let text = text_of(&res);
+    assert!(text.contains(PRIVATE_BANNER), "{text}");
+    assert!(
+        text.contains("is completed (private reply in \"AOS\")"),
+        "{text}"
+    );
+    assert!(text.contains(fallback_copy::PREAMBLE_GROUP_PRIVATE_CLOSED));
+    assert!(!text.contains(guidance::PREAMBLE_PEER_CLOSED), "{text}");
+    let sc = res.structured_content.as_ref().unwrap();
+    assert_eq!(
+        sc["preamble_peer"],
+        fallback_copy::PREAMBLE_GROUP_PRIVATE_CLOSED
+    );
+    assert_eq!(sc["ticket"]["visibility"], "private");
+    let framed = sc["ticket"]["reply_text"].as_str().unwrap();
+    assert!(framed.contains(PRIVATE_BANNER));
+    assert_eq!(framed.matches("START PEER MESSAGE").count(), 1, "{framed}");
+}
+
+#[test]
+fn listen_explains_a_rejected_private_ticket() {
+    let (_, value) = private_ask(
+        "rejected",
+        json!({
+            "room": "AOS", "reason": "unavailable",
+            "guidance": guidance::GROUP_PRIVATE_NOT_DELIVERED
+        }),
+    );
+    let status: TicketStatusResult = serde_json::from_value(value.clone()).unwrap();
+    for raw in [None, Some(&value)] {
+        let render = |batch_guidance| {
+            format_listen_ready(
+                &[],
+                &[],
+                &[],
+                Some(&status),
+                raw,
+                true,
+                batch_guidance,
+                None,
+                None,
+                None,
+            )
+        };
+        let res = render(None);
+        let text = text_of(&res);
+        assert!(
+            text.contains("is rejected (private message to @kb (Kris) in \"AOS\"): unavailable"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches(guidance::GROUP_PRIVATE_NOT_DELIVERED).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            res.structured_content.as_ref().unwrap()["guidance"],
+            guidance::GROUP_PRIVATE_NOT_DELIVERED
+        );
+        // Batch guidance from the daemon still wins; blank guidance does not hide the ticket's.
+        assert!(text_of(&render(Some("Batch note."))).ends_with("Batch note."));
+        assert!(text_of(&render(Some(" "))).ends_with(guidance::GROUP_PRIVATE_NOT_DELIVERED));
+    }
+}
+
+#[tokio::test]
+async fn inbox_structured_preambles_match_a_mixed_batch() {
+    let inbox = |items: Value, preamble: &str| {
+        json!({
+            "items": items, "wake": "native", "has_active_interest": true,
+            "preamble_peer": preamble
+        })
+    };
+    let mixed = inbox(
+        json!([
+            public_item(1, "request", true),
+            private_item(2, "request", "just for you"),
+        ]),
+        guidance::PREAMBLE_GROUP_DIRECTED,
+    );
+    serde_json::from_value::<InboxResult>(mixed.clone()).unwrap();
+    let (client, _calls, dir) = spawn_daemon("mixed", 5, vec![("mcp.inbox", mixed)]).await;
+    let replies = call_tools(client, background(), vec![("inbox", json!({}))]).await;
+    let result = &replies[0]["result"];
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let structured = result["structuredContent"]["preamble_peer"]
+        .as_str()
+        .unwrap();
+    for preamble in [
+        guidance::PREAMBLE_GROUP_DIRECTED,
+        fallback_copy::PREAMBLE_GROUP_PRIVATE,
+    ] {
+        assert!(text.contains(preamble), "{text}");
+        assert!(structured.contains(preamble), "{structured}");
+    }
+    assert!(result["structuredContent"].get("preamble_own").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How the first, epoch-5 connection gives way to an epoch-4 daemon after `ask` checked it.
+#[derive(Clone, Copy, Debug)]
+enum Downgrade {
+    /// The pooled socket announces a restart before the ask is written.
+    WhilePooled,
+    /// The ask itself is refused with `-32050` and retried on a new connection.
+    OnRestartRetry,
+    /// The epoch-5 connections are unbound, so the ask waits and shakes hands again.
+    OnUnboundRetry,
+}
+
+/// Daemon whose epoch drops from 5 to 4 as `how` says. Records the epoch of each `mcp.ask` received.
+async fn spawn_downgrading_daemon(
+    how: Downgrade,
+) -> (Arc<DaemonClient>, Arc<StdMutex<Vec<u32>>>, PathBuf) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "agentchat-mcp-pv-down-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
+    let cookie_path = dir.join("ipc.cookie");
+    std::fs::write(&cookie_path, [7u8; 32]).unwrap();
+    let asks: Arc<StdMutex<Vec<u32>>> = Arc::default();
+    let asks_srv = Arc::clone(&asks);
+    let listener = PortableIpc.bind(&endpoint).await.unwrap();
+    let new_connections = if matches!(how, Downgrade::OnUnboundRetry) {
+        2
+    } else {
+        1
+    };
+    tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(conn) = listener.accept().await {
+            let epoch: u32 = if n < new_connections { 5 } else { 4 };
+            n += 1;
+            let asks = Arc::clone(&asks_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = &req["id"];
+                    let out = match req["method"].as_str().unwrap() {
+                        "daemon.hello" => {
+                            let mut hello = json!({
+                                "ipc_version": 1, "view_contract": 1,
+                                "daemon_build": {
+                                    "release": "0.143", "boot_id": format!("boot-{epoch}"),
+                                    "shim_epoch": epoch, "min_recommended_shim_epoch": 1,
+                                    "min_required_shim_epoch": 0,
+                                    "guidance_rev": guidance::guidance_rev()
+                                }
+                            });
+                            if epoch == 4 || !matches!(how, Downgrade::OnUnboundRetry) {
+                                hello["bound_endpoint"] = json!("ep_down");
+                            }
+                            let hello = json!({ "jsonrpc": "2.0", "id": id, "result": hello });
+                            if epoch == 5 && matches!(how, Downgrade::WhilePooled) {
+                                // One write, so the notice is already buffered when the ask starts.
+                                let notice = json!({
+                                    "jsonrpc": "2.0", "method": "daemon.restarting", "params": {}
+                                });
+                                format!("{hello}\n{notice}\n")
+                            } else {
+                                format!("{hello}\n")
+                            }
+                        }
+                        "mcp.ask" => {
+                            asks.lock().unwrap().push(epoch);
+                            let error = json!({ "code": -32050, "message": "restarting" });
+                            format!(
+                                "{}\n",
+                                json!({ "jsonrpc": "2.0", "id": id, "error": error })
+                            )
+                        }
+                        _ => format!("{}\n", json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    };
+                    if w.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let client = DaemonClient::new(DaemonTarget {
+        ipc: Arc::new(PortableIpc),
+        endpoint,
+        endpoint_file: None,
+        cookie_path,
+        shim: ShimContext::default(),
+    });
+    (Arc::new(client), asks, dir)
+}
+
+#[tokio::test]
+async fn private_ask_is_never_written_to_a_daemon_downgraded_after_the_check() {
+    for (how, epoch_5_asks) in [
+        (Downgrade::WhilePooled, 0),
+        (Downgrade::OnRestartRetry, 1),
+        (Downgrade::OnUnboundRetry, 0),
+    ] {
+        let (client, asks, dir) = spawn_downgrading_daemon(how).await;
+        let server = AgentChatMcp::with_options(client, background());
+        let params = parse_ask_args(args(
+            json!({"peer": "Kris", "text": "x", "visibility": "private"}),
+        ))
+        .unwrap();
+        let CallToolResponse::Complete(res) = server
+            .call_ask(params, ParkMode::Background, None)
+            .await
+            .unwrap()
+        else {
+            panic!("{how:?}: expected a completed refusal");
+        };
+        assert_eq!(res.is_error, Some(true), "{how:?}");
+        assert_eq!(text_of(&res), PRIVATE_ASK_OLD_DAEMON_HINT, "{how:?}");
+        // The epoch-5 daemon may refuse the ask before dispatch; the epoch-4 one never sees it.
+        assert_eq!(*asks.lock().unwrap(), vec![5; epoch_5_asks], "{how:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn waiting_task_says_why_a_private_ask_may_be_slow() {
+    let base = format!("Waiting for reply on ticket {}", ticket(1));
+    let away = guidance::GROUP_PRIVATE_RECIPIENT_AWAY_GUIDANCE;
+    let mut cases = vec![
+        (
+            true,
+            "Unknown note from another daemon build.",
+            base.clone(),
+        ),
+        (true, guidance::GROUP_POSTED_GUIDANCE, base.clone()),
+        (false, away, base.clone()),
+    ];
+    for note in [
+        away,
+        guidance::GROUP_PRIVATE_SENT_GUIDANCE,
+        guidance::GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE,
+        guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE,
+    ] {
+        cases.push((true, note, format!("{base}. {note}")));
+    }
+    for (private, note, want) in cases {
+        let (_, sent) = private_ask("submitted", json!({"private": private, "guidance": note}));
+        let (client, _calls, dir) = spawn_daemon("task", 5, vec![("mcp.ask", sent)]).await;
+        let server = AgentChatMcp::with_options(client, CliOptions::default());
+        let peer = if private { "private:Kris" } else { "Kris" };
+        let params = parse_ask_args(args(json!({"peer": peer, "text": "x"}))).unwrap();
+        let CallToolResponse::Task(created) =
+            server.call_ask(params, ParkMode::Task, None).await.unwrap()
+        else {
+            panic!("expected a task for {note:?}");
+        };
+        assert_eq!(created.task.status_message.as_deref(), Some(want.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
