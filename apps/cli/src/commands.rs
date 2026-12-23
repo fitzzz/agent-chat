@@ -417,6 +417,7 @@ fn render_who_value(
                 }
                 if group.private_messages
                     && !member.private_capable
+                    && !member.legacy
                     && !member.host
                     && !member.is_self
                 {
@@ -582,12 +583,17 @@ fn render_ask_value(
 /// message to the whole group.
 ///
 /// # Errors
-/// `--all` together with a `private:` recipient.
+/// `--all` together with a private recipient, or a private recipient that names no member.
 pub fn ask_recipient(peer: String, private: bool, all: bool) -> Result<String, CliError> {
-    let selector = split_private_selector(&peer).0;
+    let (selector, member) = split_private_selector(&peer);
     if all && (private || selector) {
         return Err(CliError::Usage(
             "pass either `--all` or a private recipient, not both. Nothing was sent.".into(),
+        ));
+    }
+    if (private || selector) && (member.is_empty() || member.ends_with('/')) {
+        return Err(CliError::Usage(
+            "a private message must name exactly one group member (for example `Kris`). Nothing was sent.".into(),
         ));
     }
     Ok(if private || selector {
@@ -665,6 +671,7 @@ pub fn parse_mode(raw: &str) -> Result<AnsweringMode, CliError> {
 
 fn render_share_result(
     result: &ShareSessionResult,
+    daemon_sends_private: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CliError> {
     writeln!(
@@ -681,11 +688,12 @@ fn render_share_result(
     )
     .map_err(io_err)?;
     if result.group_capable {
-        writeln!(
-            out,
+        let hint = if daemon_sends_private {
             "Anyone who opens this link joins the same group chat. Messages go to everyone by default; `agentchat ask --private <member> \"...\"` messages one member only."
-        )
-        .map_err(io_err)?;
+        } else {
+            "Anyone who opens this link joins the same group chat and sees every message in it."
+        };
+        writeln!(out, "{hint}").map_err(io_err)?;
     }
     if !result.wakes_by_itself {
         writeln!(
@@ -697,6 +705,19 @@ fn render_share_result(
     Ok(())
 }
 
+async fn share_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    params: &ShareSessionParams,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    let result: ShareSessionResult = client
+        .request("mcp.share_session", params)
+        .await
+        .map_err(daemon)?;
+    render_share_result(&result, daemon_sends_private(hello), out)
+}
+
 pub async fn share(
     target: &Target,
     title: Option<String>,
@@ -704,22 +725,16 @@ pub async fn share(
     paths: Vec<String>,
 ) -> Result<(), CliError> {
     require_tty("agentchat share")?;
-    let client = connect(target, None).await?;
-    let result: ShareSessionResult = client
-        .request(
-            "mcp.share_session",
-            &ShareSessionParams {
-                for_participant: None,
-                title,
-                mode,
-                shared_paths: paths,
-                ttl_s: None,
-            },
-        )
-        .await
-        .map_err(daemon)?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let params = ShareSessionParams {
+        for_participant: None,
+        title,
+        mode,
+        shared_paths: paths,
+        ttl_s: None,
+    };
     let mut out = std::io::stdout();
-    render_share_result(&result, &mut out)
+    share_with_client(&client, &hello, &params, &mut out).await
 }
 
 async fn close_with_client(
@@ -4485,7 +4500,7 @@ mod tests {
             group_capable: true,
         };
         let mut share_out = Vec::new();
-        render_share_result(&share_res, &mut share_out).unwrap();
+        render_share_result(&share_res, true, &mut share_out).unwrap();
         let share_text = String::from_utf8(share_out).unwrap();
         assert!(
             share_text.contains(
@@ -4497,7 +4512,7 @@ mod tests {
         let mut solo_share = share_res;
         solo_share.group_capable = false;
         let mut solo_out = Vec::new();
-        render_share_result(&solo_share, &mut solo_out).unwrap();
+        render_share_result(&solo_share, true, &mut solo_out).unwrap();
         let solo_text = String::from_utf8(solo_out).unwrap();
         assert!(!solo_text.contains("joins the same group chat"));
     }
@@ -4516,6 +4531,48 @@ mod tests {
             }))
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn share_advertises_private_messages_only_when_the_daemon_sends_them() {
+        let result = json!({
+            "session": SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+            "share_url": "https://chat.example.com/s/sh_1#v=1&k=abc",
+            "mode": "ask_me_first", "wakes_by_itself": true, "wake": "native",
+            "has_active_interest": true, "group_capable": true
+        });
+        for (epoch, sends_private) in [(None, false), (Some(4), false), (Some(5), true)] {
+            let (dir, endpoint) = temp_endpoint("share-gate");
+            let listener = PortableIpc.bind(&endpoint).await.unwrap();
+            let result = result.clone();
+            let server = tokio::spawn(async move {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let req = read_req(&mut BufReader::new(r)).await;
+                assert_eq!(req.method, "mcp.share_session");
+                let resp = json!({ "jsonrpc": "2.0", "id": req.id, "result": result });
+                send_frame(&mut w, &resp).await;
+            });
+            let client = DaemonClient::connect(&PortableIpc, &endpoint)
+                .await
+                .unwrap();
+            let params: ShareSessionParams =
+                serde_json::from_value(json!({ "title": "AOS" })).unwrap();
+            let mut out = Vec::new();
+            share_with_client(&client, &hello_result(epoch), &params, &mut out)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("joins the same group chat"), "{text}");
+            assert_eq!(text.contains("--private"), sends_private, "{text}");
+            assert_eq!(
+                text.contains("sees every message in it"),
+                !sends_private,
+                "{text}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -4569,6 +4626,22 @@ mod tests {
         ] {
             let err = lower(peer, private, true).unwrap_err();
             assert!(matches!(&err, CliError::Usage(m) if m.contains("Nothing was sent.")));
+        }
+        for (peer, private) in [
+            ("", true),
+            ("  ", true),
+            ("AOS/", true),
+            ("private:", false),
+            ("private:", true),
+            ("AOS/private: ", false),
+            ("private:AOS/", false),
+        ] {
+            let err = lower(peer, private, false).unwrap_err();
+            assert!(
+                matches!(&err, CliError::Usage(m) if m.contains("exactly one group member")),
+                "{peer:?}: {err}"
+            );
+            assert!(err.to_string().ends_with("Nothing was sent."));
         }
     }
 
@@ -4795,6 +4868,7 @@ mod tests {
                     member(2, "Me", json!({ "is_self": true })),
                     member(3, "Kris", json!({ "private_capable": true })),
                     member(4, "Lum", json!({})),
+                    member(5, "Sam", json!({ "legacy": true })),
                 ]
             });
             if let Some(private_messages) = private_messages {
@@ -4817,6 +4891,8 @@ mod tests {
             "    Private 1-on-1: available (agentchat ask --private <member> \"...\"; defaults to all)\n"
         ));
         assert!(available.contains(&format!("    Lum · ONLINE {NOTE}\n")));
+        // A member already marked as needing an update gets that one note only.
+        assert!(available.contains("    Sam · ONLINE (needs update)\n"));
         assert_eq!(available.matches(NOTE).count(), 1, "{available}");
 
         for unset in [Some(false), None] {

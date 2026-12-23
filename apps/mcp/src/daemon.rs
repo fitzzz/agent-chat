@@ -103,9 +103,20 @@ pub fn is_idempotent_method(method: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonError {
     Unavailable(String),
-    DisconnectedUncertain { method: String, detail: String },
-    Rejected { code: i32, message: String },
+    DisconnectedUncertain {
+        method: String,
+        detail: String,
+    },
+    Rejected {
+        code: i32,
+        message: String,
+    },
     Unsupported(String),
+    /// The connected daemon's `shim_epoch` is below what the call requires. Nothing was written.
+    TooOld {
+        required: u32,
+        actual: u32,
+    },
     Protocol(String),
 }
 
@@ -119,6 +130,10 @@ impl std::fmt::Display for DaemonError {
             ),
             Self::Rejected { code, message } => write!(f, "agentchatd refused ({code}): {message}"),
             Self::Unsupported(m) => write!(f, "agentchatd does not support this method: {m}"),
+            Self::TooOld { required, actual } => write!(
+                f,
+                "agentchatd is too old for this request (epoch {actual}, needs {required}); nothing was sent"
+            ),
             Self::Protocol(m) => write!(f, "unexpected reply from agentchatd: {m}"),
         }
     }
@@ -808,7 +823,7 @@ impl DaemonClient {
     /// Calls `method` without a per-request Codex thread hint.
     #[cfg(test)]
     pub async fn call<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, DaemonError> {
-        self.call_with_hint(method, params, None).await
+        self.call_with_hint(method, params, None, None).await
     }
 
     /// Calls `method`, atomically selecting or re-handshaking the connection for `codex_session_id`
@@ -822,14 +837,19 @@ impl DaemonClient {
     /// `mcp.guidance`) are auto-retried once after a connection drop; mutating methods surface
     /// [`DaemonError::DisconnectedUncertain`] instead of risking duplicate side effects.
     ///
+    /// `min_daemon_epoch` is checked on the very connection that would carry the request, before every
+    /// write including retries, so a daemon downgraded since an earlier check never receives it.
+    ///
     /// # Errors
-    /// The daemon is unreachable, the connection is unbound for a session-scoped method, the call
+    /// The daemon is older than `min_daemon_epoch` ([`DaemonError::TooOld`], nothing written),
+    /// is unreachable, the connection is unbound for a session-scoped method, the call
     /// disconnects/times out mid-flight, the daemon refuses the call, or replies with garbage.
     pub async fn call_with_hint<P: Serialize>(
         &self,
         method: &str,
         params: &P,
         codex_session_id: Option<&str>,
+        min_daemon_epoch: Option<u32>,
     ) -> Result<Value, DaemonError> {
         let params =
             serde_json::to_value(params).map_err(|e| DaemonError::Protocol(e.to_string()))?;
@@ -856,6 +876,13 @@ impl DaemonClient {
                 }
                 None => self.open(codex_session_id).await?,
             };
+            if let Some(required) = min_daemon_epoch {
+                let actual = conn.daemon_build().map_or(0, |b| b.shim_epoch);
+                if actual < required {
+                    self.checkin(codex_session_id, conn);
+                    return Err(DaemonError::TooOld { required, actual });
+                }
+            }
             if requires_bound_endpoint(method) && conn.bound_endpoint().is_none() {
                 // Never cache an unbound connection for session-scoped calls; drop it and retry
                 // a fresh handshake once after a short delay before failing closed.
@@ -929,7 +956,9 @@ impl DaemonClient {
                     drop(conn);
                     return Err(DaemonError::Protocol(m));
                 }
-                Err(err @ DaemonError::DisconnectedUncertain { .. }) => {
+                Err(
+                    err @ (DaemonError::DisconnectedUncertain { .. } | DaemonError::TooOld { .. }),
+                ) => {
                     drop(conn);
                     return Err(err);
                 }
@@ -1204,13 +1233,13 @@ mod tests {
         let a = "01a26122-aaaa-7000-8000-000000000001";
         let b = "01a26122-bbbb-7000-8000-000000000002";
         client
-            .call_with_hint("daemon.status", &json!({"tag": "A1"}), Some(a))
+            .call_with_hint("daemon.status", &json!({"tag": "A1"}), Some(a), None)
             .await
             .unwrap();
 
         let c_a2 = Arc::clone(&client);
         let t_a2 = tokio::spawn(async move {
-            c_a2.call_with_hint("daemon.status", &json!({"tag": "A2"}), Some(a))
+            c_a2.call_with_hint("daemon.status", &json!({"tag": "A2"}), Some(a), None)
                 .await
                 .unwrap();
         });
@@ -1219,13 +1248,13 @@ mod tests {
         let c_none = Arc::clone(&client);
         let t_none = tokio::spawn(async move {
             c_none
-                .call_with_hint("daemon.status", &json!({"tag": "NONE"}), None)
+                .call_with_hint("daemon.status", &json!({"tag": "NONE"}), None, None)
                 .await
                 .unwrap();
         });
         let c_b = Arc::clone(&client);
         let t_b = tokio::spawn(async move {
-            c_b.call_with_hint("daemon.status", &json!({"tag": "B1"}), Some(b))
+            c_b.call_with_hint("daemon.status", &json!({"tag": "B1"}), Some(b), None)
                 .await
                 .unwrap();
         });
@@ -1474,7 +1503,7 @@ mod tests {
 
         let client = DaemonClient::new(target);
         let res = client
-            .call_with_hint("mcp.inbox", &json!({}), None)
+            .call_with_hint("mcp.inbox", &json!({}), None, None)
             .await
             .unwrap();
         assert_eq!(res["items"], json!([]));
@@ -1531,11 +1560,11 @@ mod tests {
         // Alternating between two Codex hints must reuse pooled connections (<= 2 hellos).
         for _ in 0..3 {
             client
-                .call_with_hint("mcp.status", &json!({}), Some("th-a"))
+                .call_with_hint("mcp.status", &json!({}), Some("th-a"), None)
                 .await
                 .unwrap();
             client
-                .call_with_hint("mcp.status", &json!({}), Some("th-b"))
+                .call_with_hint("mcp.status", &json!({}), Some("th-b"), None)
                 .await
                 .unwrap();
         }
@@ -1546,14 +1575,14 @@ mod tests {
         let c_ask = Arc::clone(&client);
         let ask_task = tokio::spawn(async move {
             c_ask
-                .call_with_hint("mcp.ask", &json!({ "wait_s": 5 }), Some("th-a"))
+                .call_with_hint("mcp.ask", &json!({ "wait_s": 5 }), Some("th-a"), None)
                 .await
                 .unwrap()
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         let started = tokio::time::Instant::now();
         let st = client
-            .call_with_hint("mcp.status", &json!({}), Some("th-a"))
+            .call_with_hint("mcp.status", &json!({}), Some("th-a"), None)
             .await
             .unwrap();
         assert_eq!(st["ok"], true);

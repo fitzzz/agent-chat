@@ -228,9 +228,34 @@ const PRIVATE_ASK_OLD_DAEMON_HINT: &str = "Private group messages require an upd
 const PRIVATE_ASK_UNKNOWN_ARG_HINT: &str = "`ask` has no such privacy argument. To message one group member privately, set `visibility` to `private` and name that member in `peer`; omit `visibility` to message everyone. Nothing was sent.";
 const ASK_VISIBILITY_INVALID_HINT: &str = "`visibility` must be `all` (default: everyone in the group sees the message) or `private` (only the one member in `peer` sees it). Nothing was sent.";
 const ASK_VISIBILITY_CONFLICT_HINT: &str = "`peer` starts with `private:` but `visibility` is `all`. Drop the `private:` prefix to message everyone, or set `visibility` to `private`. Nothing was sent.";
+/// Daemon guidance that explains a private ask still waiting for its reply.
+const PRIVATE_WAIT_GUIDANCE: [&str; 4] = [
+    guidance::GROUP_PRIVATE_SENT_GUIDANCE,
+    guidance::GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE,
+    guidance::GROUP_PRIVATE_RECIPIENT_AWAY_GUIDANCE,
+    guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE,
+];
 const PRIVATE_ASK_MISSING_MEMBER_HINT: &str = "A private group message must name exactly one member in `peer` (for example `Kris`). Nothing was sent.";
 
-/// Normalized argument names models guess for privacy. None is a real `ask` argument.
+/// Every `ask` argument this shim reads, including retired `intent`. Their values are never
+/// inspected for privacy words, so message text can say anything.
+const KNOWN_ASK_ARGS: &[&str] = &[
+    "intent",
+    "peer",
+    "refs",
+    "text",
+    "thread",
+    "turn_budget",
+    "visibility",
+    "wait_s",
+];
+
+/// Values that make an unknown `ask` argument a privacy request (for example a misspelled
+/// `visibilty: "private"`).
+const PRIVACY_ARG_VALUES: &[&str] = &["confidential", "dm", "private", "secret"];
+
+/// Argument names models guess for privacy, compared through [`squash_arg_name`] so every casing
+/// and separator matches. None is a real `ask` argument.
 const GUESSED_PRIVACY_ARGS: &[&str] = &[
     "audience",
     "direct",
@@ -246,6 +271,15 @@ const GUESSED_PRIVACY_ARGS: &[&str] = &[
     "visible_to",
     "whisper",
 ];
+
+/// Lowercases an argument name and drops separators: `isPrivate`, `is-private`, and `is_private`
+/// all become `isprivate`.
+fn squash_arg_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 
 fn is_group_ask_target(peer: &str) -> bool {
     let trimmed = peer.trim();
@@ -965,14 +999,23 @@ enum AskArgsError {
 /// Reads and removes the shim-only `visibility` argument, refusing anything that looks like a
 /// privacy request the shim does not understand (ICR ROOM-PRIVATE-001).
 fn take_visibility(map: &mut JsonObject) -> Result<Option<RoomVisibility>, AskArgsError> {
-    for key in map.keys() {
-        let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
-        if GUESSED_PRIVACY_ARGS.contains(&normalized.as_str()) {
-            return Err(AskArgsError::Refused(PRIVATE_ASK_UNKNOWN_ARG_HINT));
+    for (key, value) in map.iter() {
+        if KNOWN_ASK_ARGS.contains(&key.as_str()) {
+            continue;
         }
+        let name = squash_arg_name(key);
         // `Visibility` or `VISIBILITY` would be dropped by exact-name lookup.
-        if normalized == "visibility" && key != "visibility" {
+        if name == "visibility" {
             return Err(AskArgsError::Refused(ASK_VISIBILITY_INVALID_HINT));
+        }
+        let asks_for_privacy = GUESSED_PRIVACY_ARGS
+            .iter()
+            .any(|guess| squash_arg_name(guess) == name)
+            || value.as_str().is_some_and(|v| {
+                PRIVACY_ARG_VALUES.contains(&v.trim().to_ascii_lowercase().as_str())
+            });
+        if asks_for_privacy {
+            return Err(AskArgsError::Refused(PRIVATE_ASK_UNKNOWN_ARG_HINT));
         }
     }
     match map.remove("visibility") {
@@ -1478,23 +1521,30 @@ fn format_ask_complete(
     structured(value, text)
 }
 
-fn format_ticket_status(
+/// Structured value for a ticket: the daemon's raw JSON when available, else the typed status.
+fn ticket_status_value(status: &TicketStatusResult, raw_value: Option<Value>) -> Value {
+    raw_value.unwrap_or_else(|| serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+}
+
+/// Renders a ticket's state, private note, and framed reply or failure reason as text, framing
+/// and stamping `value` for `structuredContent` on the way (shared by `status` and `listen`).
+fn render_ticket_status(
     status: &TicketStatusResult,
-    raw_value: Option<Value>,
+    value: &mut Value,
+    preamble_own: Option<&str>,
+    preamble_peer: Option<&str>,
     bundle: Option<&GuidanceBundle>,
-) -> CallToolResult {
+) -> String {
     let state = enum_name(&status.state);
     let reply_source = status.reply_source;
     let reply_from = status.reply_from.as_deref().unwrap_or("connected session");
-    let mut value =
-        raw_value.unwrap_or_else(|| serde_json::to_value(status).unwrap_or_else(|_| json!({})));
     let framed_reply =
-        frame_structured_reply(&mut value, status.ticket.as_str(), reply_source, reply_from);
-    let state = match stamp_private_outcome(&mut value) {
+        frame_structured_reply(value, status.ticket.as_str(), reply_source, reply_from);
+    let state = match stamp_private_outcome(value) {
         Some(note) => format!("{state} ({note})"),
         None => state,
     };
-    let mut text = match &status.reply_text {
+    match &status.reply_text {
         Some(reply) => {
             let framed = framed_reply.unwrap_or_else(|| {
                 format_reply_frame(
@@ -1502,7 +1552,7 @@ fn format_ticket_status(
                     reply_source,
                     reply_from,
                     reply,
-                    Some(&value),
+                    Some(value),
                 )
             });
             format!(
@@ -1510,9 +1560,9 @@ fn format_ticket_status(
                 status.ticket,
                 resolve_reply_preamble(
                     reply_source,
-                    Some(&value),
-                    status.preamble_own.as_deref(),
-                    status.preamble_peer.as_deref(),
+                    Some(value),
+                    status.preamble_own.as_deref().or(preamble_own),
+                    status.preamble_peer.as_deref().or(preamble_peer),
                     bundle,
                 ),
             )
@@ -1521,7 +1571,34 @@ fn format_ticket_status(
             Some(reason) => format!("Ticket {} is {state}: {}", status.ticket, enum_name(reason)),
             None => format!("Ticket {} is {state}.", status.ticket),
         },
+    }
+}
+
+/// Stamps the resolved preambles onto `structuredContent`, replacing the daemon's batch-level ones,
+/// so structured-JSON-only clients see the same preambles as `content[0].text`.
+fn stamp_batch_preambles(value: &mut Value, (own, peer): (Option<String>, Option<String>)) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
     };
+    for (key, preamble) in [("preamble_own", own), ("preamble_peer", peer)] {
+        match preamble {
+            Some(p) => {
+                obj.insert(key.into(), Value::String(p));
+            }
+            None => {
+                obj.remove(key);
+            }
+        }
+    }
+}
+
+fn format_ticket_status(
+    status: &TicketStatusResult,
+    raw_value: Option<Value>,
+    bundle: Option<&GuidanceBundle>,
+) -> CallToolResult {
+    let mut value = ticket_status_value(status, raw_value);
+    let mut text = render_ticket_status(status, &mut value, None, None, bundle);
     append_dual_channel_guidance(&mut value, &mut text, status.guidance.as_deref());
     structured(value, text)
 }
@@ -1542,50 +1619,26 @@ fn format_listen_ready(
     preamble_peer: Option<&str>,
     bundle: Option<&GuidanceBundle>,
 ) -> CallToolResult {
-    let mut text = if let Some(status) = ticket
-        && items.is_empty()
-        && notices.is_empty()
-    {
-        let state = enum_name(&status.state);
-        let reply_source = status.reply_source;
-        let reply_from = status.reply_from.as_deref().unwrap_or("connected session");
-        match &status.reply_text {
-            Some(reply) => {
-                let status_val = raw_ticket
-                    .cloned()
-                    .or_else(|| serde_json::to_value(status).ok());
-                format!(
-                    "Ticket {} is {state}.\n{}\n\n{}",
-                    status.ticket,
-                    resolve_reply_preamble(
-                        reply_source,
-                        status_val.as_ref(),
-                        status.preamble_own.as_deref().or(preamble_own),
-                        status.preamble_peer.as_deref().or(preamble_peer),
-                        bundle,
-                    ),
-                    format_reply_frame(
-                        status.ticket.as_str(),
-                        reply_source,
-                        reply_from,
-                        reply,
-                        status_val.as_ref(),
-                    )
-                )
-            }
-            None => format!("Ticket {} is {state}.", status.ticket),
-        }
-    } else {
-        render_framed_items_with_preambles(
-            notices,
-            items,
-            room_metas,
-            "No messages.",
-            preamble_own,
-            preamble_peer,
-            bundle,
-        )
-    };
+    // Built once so the text, the private marker, and the preambles all read the same ticket data.
+    let rendered_ticket = ticket.map(|status| {
+        let mut value = ticket_status_value(status, raw_ticket.cloned());
+        let text = render_ticket_status(status, &mut value, preamble_own, preamble_peer, bundle);
+        (text, value)
+    });
+    let (ticket_text, ticket_value) = rendered_ticket.unzip();
+    let mut text = ticket_text
+        .filter(|_| items.is_empty() && notices.is_empty())
+        .unwrap_or_else(|| {
+            render_framed_items_with_preambles(
+                notices,
+                items,
+                room_metas,
+                "No messages.",
+                preamble_own,
+                preamble_peer,
+                bundle,
+            )
+        });
 
     let reply_optional_tickets: HashSet<&TaskId> = items
         .iter()
@@ -1643,43 +1696,44 @@ fn format_listen_ready(
         "notices": notices,
         "has_active_interest": has_active_interest,
     });
-    if let Some(status) = ticket {
-        let mut status_val = raw_ticket
-            .cloned()
-            .unwrap_or_else(|| serde_json::to_value(status).unwrap_or_else(|_| json!({})));
-        let reply_from = status.reply_from.as_deref().unwrap_or("connected session");
-        let _ = frame_structured_reply(
-            &mut status_val,
-            status.ticket.as_str(),
-            status.reply_source,
-            reply_from,
-        );
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("ticket".into(), status_val);
-        }
-    }
     frame_structured_items(&mut value, items, room_metas);
-    // Stamp resolved preambles onto `structuredContent` using the exact same group-aware
-    // bucket classification as `content[0].text` so structured-JSON-only clients get parity.
-    let (resolved_own, resolved_peer) = resolve_batch_preambles(
-        items,
-        room_metas,
-        ticket,
-        raw_ticket,
-        preamble_own,
-        preamble_peer,
-        bundle,
+    stamp_batch_preambles(
+        &mut value,
+        resolve_batch_preambles(
+            items,
+            room_metas,
+            ticket,
+            ticket_value.as_ref(),
+            preamble_own,
+            preamble_peer,
+            bundle,
+        ),
     );
-    if let Some(obj) = value.as_object_mut() {
-        if let Some(p) = resolved_own {
-            obj.insert("preamble_own".into(), Value::String(p));
-        }
-        if let Some(p) = resolved_peer {
-            obj.insert("preamble_peer".into(), Value::String(p));
-        }
+    if let Some(ticket_value) = ticket_value
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("ticket".into(), ticket_value);
     }
+    let guidance = guidance
+        .filter(|g| !g.trim().is_empty())
+        .or_else(|| ticket.and_then(|status| status.guidance.as_deref()));
     append_dual_channel_guidance(&mut value, &mut text, guidance);
     structured(value, text)
+}
+
+/// Status message for a parked `ask` task. A private ask also says why it may be slow, but only
+/// with known static guidance: harnesses show this line unframed.
+fn ask_task_status_message(result: &AskResult) -> String {
+    let base = format!("Waiting for reply on ticket {}", result.ticket);
+    let note = result
+        .guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| result.private && PRIVATE_WAIT_GUIDANCE.contains(g));
+    match note {
+        Some(note) => format!("{base}. {note}"),
+        None => base,
+    }
 }
 
 fn format_ask_parked_non_ready(
@@ -2203,11 +2257,23 @@ impl AgentChatMcp {
         params: &P,
         codex_hint: Option<&str>,
     ) -> Result<Value, String> {
+        self.forward_min_epoch(method, params, codex_hint, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Like `forward`, but refuses to write the request to a daemon older than `min_epoch`.
+    async fn forward_min_epoch<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+        codex_hint: Option<&str>,
+        min_epoch: Option<u32>,
+    ) -> Result<Value, DaemonError> {
         let res = self
             .daemon
-            .call_with_hint(method, params, codex_hint)
-            .await
-            .map_err(|e| e.to_string())?;
+            .call_with_hint(method, params, codex_hint, min_epoch)
+            .await?;
         let _ = self.sync_guidance_if_needed(codex_hint).await;
         Ok(res)
     }
@@ -2317,9 +2383,20 @@ impl AgentChatMcp {
         } else {
             p.wait_s = p.wait_s.map(|w| w.min(MAX_ASK_WAIT_S));
         }
-        let value = match self.forward("mcp.ask", &p, codex_hint.as_deref()).await {
+        // The check above ran on a pooled connection that a daemon restart may since have replaced,
+        // so a private ask is checked again on the connection that carries it.
+        let min_epoch = is_private.then_some(ROOM_PRIVATE_SHIM_EPOCH);
+        let value = match self
+            .forward_min_epoch("mcp.ask", &p, codex_hint.as_deref(), min_epoch)
+            .await
+        {
             Ok(v) => v,
-            Err(e) => return Ok(CallToolResponse::Complete(tool_error(e))),
+            Err(DaemonError::TooOld { .. }) => {
+                return Ok(CallToolResponse::Complete(tool_error(
+                    PRIVATE_ASK_OLD_DAEMON_HINT,
+                )));
+            }
+            Err(e) => return Ok(CallToolResponse::Complete(tool_error(e.to_string()))),
         };
         self.activity_notify.notify_one();
         let bundle = self.cached_guidance().await;
@@ -2361,7 +2438,7 @@ impl AgentChatMcp {
                 TaskOptions::new()
                     .with_ttl_ms(u64::from(limits.listen_max_s).saturating_mul(1_000))
                     .with_poll_interval_ms(2_000)
-                    .with_status_message(format!("Waiting for reply on ticket {ticket}")),
+                    .with_status_message(ask_task_status_message(&result)),
                 move |ctx| {
                     Box::pin(async move {
                         let cancel = CancellationToken::new();
@@ -2527,6 +2604,18 @@ impl AgentChatMcp {
             .enumerate()
             .any(|(idx, item)| item_is_open_request_with_meta(item, room_metas.get(idx)));
         frame_structured_items(&mut value, &result.items, &room_metas);
+        stamp_batch_preambles(
+            &mut value,
+            resolve_batch_preambles(
+                &result.items,
+                &room_metas,
+                None,
+                None,
+                result.preamble_own.as_deref(),
+                result.preamble_peer.as_deref(),
+                Some(&bundle),
+            ),
+        );
         append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
         if park != ParkMode::Inline
             && result.wake == WakePath::NextTurn
@@ -3160,7 +3249,7 @@ async fn sync_guidance_inner(
     }
     let outcome = match tokio::time::timeout(
         GUIDANCE_SYNC_TIMEOUT,
-        daemon.call_with_hint("mcp.guidance", &json!({}), codex_hint),
+        daemon.call_with_hint("mcp.guidance", &json!({}), codex_hint, None),
     )
     .await
     {

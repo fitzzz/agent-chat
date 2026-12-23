@@ -403,7 +403,7 @@ async fn cli_ask_private_reaches_one_member_or_nobody() {
 }
 
 #[test]
-fn cli_ask_refuses_all_with_a_private_recipient_before_connecting() {
+fn cli_ask_refuses_contradictory_or_empty_private_recipients_before_connecting() {
     let (dir, endpoint) = temp_endpoint("ask-conflict");
     for args in [
         ["ask", "--all", "--private", "Kris", "hi"].as_slice(),
@@ -413,6 +413,19 @@ fn cli_ask_refuses_all_with_a_private_recipient_before_connecting() {
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("--all"), "{stderr}");
+        assert!(!stderr.contains("agentchatd"), "{stderr}");
+    }
+    for args in [
+        ["ask", "--private", "", "hi"].as_slice(),
+        &["ask", "--private", "AOS/", "hi"],
+        &["ask", "private:", "hi"],
+        &["ask", "AOS/private:", "hi"],
+    ] {
+        let output = run_cli(&endpoint, args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("exactly one group member"), "{stderr}");
+        assert!(stderr.contains("Nothing was sent."), "{stderr}");
         assert!(!stderr.contains("agentchatd"), "{stderr}");
     }
     let _ = std::fs::remove_dir_all(&dir);
