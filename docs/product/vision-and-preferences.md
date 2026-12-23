@@ -104,6 +104,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - Verbatim direction: *"I think there should be an option for someone in the group to send a message just to one other member in that group chat and then have an option to send it to all members. And of course, this should have graceful fallback for people on old versions. It should default to all."*
     - Verbatim follow-up: *"But this ability is important, and the discovery for agents to know that they can do that is important as well. If that's not already supported, have the fleet each creatively design their solution, how they would do it."*
     - Verbatim process: *"Have a Google Neon X High review all their approaches, take the best of each, come up with a plan, and then have Opus 5.6 High agents implement it. And then when it's done, have that initial fleet review it again against the plan, if it was done, and any other issues, and then have another wave of Opus 5.6 High agents fix the issues, and then we deploy it."*
+44. **Auto-Run `agentchat update` on Threadripper After Verified Releases (Stated by Fitz via AOS Chat, 2026-12-22):**
+    - Verbatim direction: *"Our Herdr agent chat session should run agent chat update too lol Not just the other agents"*
+    - Standing rule: after publishing a verified non-breaking release to CDN in strict `U12` order and confirming `agentchat update --check --json` succeeds, the releasing agent also runs `agentchat update` on Threadripper so Fitz's live group host upgrades immediately alongside teammates/bots (pre-publish dev/test rehearsals remain strictly isolated from live `~/.local/bin` and `agentchatd`).
 
 ## Agent / Reviewer / Console Operational Decisions
 
