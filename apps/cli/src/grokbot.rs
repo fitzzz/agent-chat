@@ -63,6 +63,52 @@ pub fn is_hinted(paths: &PortablePaths) -> bool {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("grokbot"))
 }
 
+/// Offline local managed-container check used by `agentchat doctor` when the daemon is not
+/// running. Requires a local Grokbot hint (`host-profile.json` or env) AND enforces the same
+/// systemd desktop veto as `platform-linux::runtime::detect_runtime_profile` (Rule A6 clean).
+#[must_use]
+pub fn is_managed_offline(paths: &PortablePaths) -> bool {
+    let runtime_root = paths.runtime_dir();
+    is_managed_offline_with_root(
+        paths,
+        std::path::Path::new("/"),
+        runtime_root.parent(),
+        std::env::consts::OS == "linux",
+    )
+}
+
+fn is_managed_offline_with_root(
+    paths: &PortablePaths,
+    root: &std::path::Path,
+    runtime_parent: Option<&std::path::Path>,
+    is_linux: bool,
+) -> bool {
+    if !is_linux {
+        return false;
+    }
+    if std::env::var(Brand::CURRENT.env_var("RUNTIME_PROFILE"))
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("standard"))
+    {
+        return false;
+    }
+    if !is_hinted(paths) {
+        return false;
+    }
+    if root.join("run/systemd/system").exists() {
+        return false;
+    }
+    if runtime_parent.is_some_and(|d| d.join("systemd/private").exists()) {
+        return false;
+    }
+    match std::fs::read_to_string(root.join("proc/1/comm")) {
+        Ok(comm) => {
+            let trimmed = comm.trim();
+            !trimmed.is_empty() && trimmed != "systemd"
+        }
+        Err(_) => false,
+    }
+}
+
 /// Whether a `daemon.doctor` report comes from a managed container.
 #[must_use]
 pub fn is_managed_report(report: &Value) -> bool {
@@ -622,6 +668,74 @@ mod tests {
         )
         .unwrap();
         assert!(is_hinted(&paths));
+    }
+
+    #[test]
+    fn offline_managed_check_honors_pin_and_systemd_desktop_veto() {
+        let (_dir, paths) = paths();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("proc/1")).unwrap();
+        std::fs::write(root.path().join("proc/1/comm"), "tini\n").unwrap();
+
+        // Without host-profile.json pin, offline check stays false.
+        assert!(!is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            None,
+            true
+        ));
+
+        // With host-profile.json pin in a non-systemd container, offline check is true.
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.host_profile_path(),
+            r#"{"version": 1, "runtime_profile": "grokbot"}"#,
+        )
+        .unwrap();
+        assert!(is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            None,
+            true
+        ));
+        // Non-Linux always false.
+        assert!(!is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            None,
+            false
+        ));
+
+        // Systemd desktop veto: /run/systemd/system overrides copied host-profile.json.
+        std::fs::create_dir_all(root.path().join("run/systemd/system")).unwrap();
+        assert!(!is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            None,
+            true
+        ));
+        std::fs::remove_dir_all(root.path().join("run")).unwrap();
+
+        // Systemd desktop veto: PID 1 == systemd overrides copied host-profile.json.
+        std::fs::write(root.path().join("proc/1/comm"), "systemd\n").unwrap();
+        assert!(!is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            None,
+            true
+        ));
+        std::fs::write(root.path().join("proc/1/comm"), "tini\n").unwrap();
+
+        // Systemd user manager veto: <runtime_parent>/systemd/private.
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(runtime.path().join("systemd")).unwrap();
+        std::fs::write(runtime.path().join("systemd/private"), "").unwrap();
+        assert!(!is_managed_offline_with_root(
+            &paths,
+            root.path(),
+            Some(runtime.path()),
+            true,
+        ));
     }
 
     #[test]

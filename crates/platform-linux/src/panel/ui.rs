@@ -2,7 +2,7 @@
 //! `PanelCommand`s, and turns clicks into `PanelEvent`s. Lives in a thread-local on the dedicated
 //! `agentchat-gtk` thread; nothing here is `Send`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,7 @@ pub struct PanelUi {
     action_errors: RefCell<BTreeMap<HoldId, String>>,
     setting_errors: RefCell<BTreeMap<String, String>>,
     panel_error: RefCell<Option<String>>,
+    render_nonce: Cell<u64>,
     pub(crate) popover: TrayPopover,
     pub(crate) decision: DecisionWindow,
 }
@@ -99,6 +100,7 @@ pub fn install(emitter: Emitter, product: &str, layer_shell: bool) -> Rc<PanelUi
         action_errors: RefCell::new(BTreeMap::new()),
         setting_errors: RefCell::new(BTreeMap::new()),
         panel_error: RefCell::new(None),
+        render_nonce: Cell::new(0),
         popover: TrayPopover::new(product, layer_shell),
         decision: DecisionWindow::new(product, layer_shell),
     });
@@ -152,9 +154,21 @@ impl PanelUi {
                 .iter()
                 .map(|r| r.request_id.as_str())
                 .collect();
-            self.setting_errors
-                .borrow_mut()
-                .retain(|id, _| live_settings.contains(id.as_str()));
+            let mut vanished_setting_error = None;
+            self.setting_errors.borrow_mut().retain(|id, msg| {
+                if live_settings.contains(id.as_str()) {
+                    true
+                } else {
+                    vanished_setting_error = Some(msg.clone());
+                    false
+                }
+            });
+            if let Some(msg) = vanished_setting_error {
+                let mut panel_error = self.panel_error.borrow_mut();
+                if panel_error.is_none() {
+                    *panel_error = Some(msg);
+                }
+            }
         }
         *self.view.borrow_mut() = Some(view);
         self.popover.render(self);
@@ -163,24 +177,48 @@ impl PanelUi {
 
     fn dispatch_failed(self: &Rc<Self>, setting_request_id: Option<String>, message: String) {
         self.popover.clear_connect_note();
-        if let Some(id) = setting_request_id {
+        self.bump_render_nonce();
+        let setting_present = setting_request_id.as_deref().is_some_and(|id| {
+            self.view
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| v.setting_requests.iter().any(|r| r.request_id == id))
+        });
+        if let Some(id) = setting_request_id
+            && setting_present
+        {
             *self.panel_error.borrow_mut() = None;
             self.setting_errors.borrow_mut().insert(id, message);
         } else {
             *self.panel_error.borrow_mut() = Some(message);
         }
-        self.popover.render(self);
+        if !self.popover.is_visible() {
+            self.popover.show(self);
+        } else {
+            self.popover.render(self);
+        }
     }
 
     fn action_failed(self: &Rc<Self>, hold: &HoldId, message: String) {
         self.completed.borrow_mut().remove(hold);
-        self.action_errors
-            .borrow_mut()
-            .insert(hold.clone(), message);
+        self.bump_render_nonce();
+        let hold_present = self.latest_card(hold).is_some();
+        if hold_present {
+            self.action_errors
+                .borrow_mut()
+                .insert(hold.clone(), message);
+        } else {
+            *self.panel_error.borrow_mut() = Some(message);
+        }
         let surface = self.pending_reply.borrow_mut().remove(hold);
         if let Some(surface) = surface {
             match surface {
-                Surface::Popover => self.popover.begin_reply(self, hold),
+                Surface::Popover => {
+                    self.popover.begin_reply(self, hold);
+                    if !self.popover.is_visible() {
+                        self.popover.show(self);
+                    }
+                }
                 Surface::Floating => {
                     if let Some(card) = self.latest_card(hold)
                         && !self.decision.shown().contains(hold)
@@ -191,7 +229,13 @@ impl PanelUi {
                 }
             }
         } else {
-            self.popover.render(self);
+            let shown_in_decision =
+                hold_present && self.decision.is_visible() && self.decision.shown().contains(hold);
+            if !self.popover.is_visible() && !shown_in_decision {
+                self.popover.show(self);
+            } else {
+                self.popover.render(self);
+            }
             self.decision.refresh(self);
         }
     }
@@ -245,6 +289,16 @@ impl PanelUi {
     #[must_use]
     pub fn panel_error(&self) -> Option<String> {
         self.panel_error.borrow().clone()
+    }
+
+    #[must_use]
+    pub fn render_nonce(&self) -> u64 {
+        self.render_nonce.get()
+    }
+
+    fn bump_render_nonce(&self) {
+        self.render_nonce
+            .set(self.render_nonce.get().wrapping_add(1));
     }
 
     pub fn clear_setting_error(self: &Rc<Self>, request_id: &str) {

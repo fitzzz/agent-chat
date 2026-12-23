@@ -870,10 +870,11 @@ EOF
       fi
     fi
   fi
-  if [ ! -f /usr/share/polkit-1/actions/dev.agentchat.policy ]; then
+  if [ ! -f /usr/share/polkit-1/actions/dev.agentchat.policy ] || ! grep -q 'dev.agentchat.approve-action' /usr/share/polkit-1/actions/dev.agentchat.policy 2>/dev/null; then
+    POLKIT_CMD="p=\"\$($(sh_quote "${BIN_DIR}/${DAEMON}") print-polkit-policy)\" && [ -n \"\$p\" ] && printf '%s\\n' \"\$p\" | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy"
     printf '  %s·%s %s%-10s%s %s\n' "$M" "$R" "$M" "Polkit" "$R" "Optional OS confirmation policy is not installed yet."
     printf '    %-10s %s\n' "" "To confirm standing permission changes in the tray, run:"
-    printf '    %-10s %s print-polkit-policy | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy\n' "" "$(sh_quote "${BIN_DIR}/${DAEMON}")"
+    printf '    %-10s %s\n' "" "$POLKIT_CMD"
   fi
 fi
 

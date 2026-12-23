@@ -1421,7 +1421,7 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
 
     let panel_events = h.panel.events.lock().unwrap().clone().unwrap();
 
-    // 1. Missing polkit policy (-32001 unavailable) surfaces exact path + install hint on the setting card.
+    // 1. Missing/invalid polkit policy (-32001) surfaces exact path + safe two-step install hint.
     panel_events
         .send(PanelEvent::Intent(ViewIntent::InvokeToken {
             token: accept_token.clone(),
@@ -1434,7 +1434,7 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
         .reply_err(
             req.id,
             -32001,
-            "user presence verification is unavailable on this device",
+            "user presence verification is unavailable: polkit policy file is missing or invalid",
         )
         .await;
     eventually("missing polkit policy error routed to setting card", || {
@@ -1446,13 +1446,14 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
                     message,
                 } if id == &req_id
                     && message.contains("/usr/share/polkit-1/actions/dev.agentchat.policy")
-                    && message.contains("agentchatd print-polkit-policy")
+                    && message.contains("print-polkit-policy")
+                    && message.contains("[ -n \"$p\" ]")
             )
         })
     })
     .await;
 
-    // 2. Cancelled/denied/failed polkit check (-32001 not verified) surfaces plain-English guidance.
+    // 2. Cancelled/not-verified polkit check (-32001) surfaces plain-English guidance.
     panel_events
         .send(PanelEvent::Intent(ViewIntent::InvokeToken {
             token: accept_token,
@@ -1472,7 +1473,7 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
                     setting_request_id: Some(id),
                     message,
                 } if id == &req_id
-                    && message.contains("cancelled, denied, or failed")
+                    && message.contains("OS confirmation did not succeed")
                     && message.contains("agentchat doctor")
             )
         })
@@ -1491,7 +1492,7 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
     let req = daemon.next_request().await;
     assert_eq!(req.method, "view.dispatch");
     daemon
-        .reply_err(req.id, -32001, "user presence was not verified")
+        .reply_err(req.id, -32001, "user presence verification cancelled")
         .await;
     eventually("panel-wide DispatchFailed emitted", || {
         h.panel.has(|c| {
@@ -1500,7 +1501,104 @@ async fn setting_confirmation_and_policy_failures_surface_visible_panel_feedback
                 PanelCommand::DispatchFailed {
                     setting_request_id: None,
                     message,
-                } if message.contains("cancelled, denied, or failed")
+                } if message.contains("Confirmation was cancelled")
+            )
+        })
+    })
+    .await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_view_dispatch_does_not_block_snapshots_or_tray_and_handles_timeout() {
+    let h = panel_harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let cfg = ShellConfig {
+        dispatch_timeout: Some(Duration::from_millis(300)),
+        ..config()
+    };
+    let shell = tokio::spawn(run_shell(h.platform.clone(), cfg, shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let setting_snap = fixture("tray-setting-request");
+    let view = tray_view(&setting_snap);
+    let accept_token = view.setting_requests[0].accept_token.clone();
+    daemon
+        .handshake_with(1, json!({ "snapshots": [&setting_snap] }))
+        .await;
+    eventually("initial snapshot", || {
+        h.panel.has(|c| matches!(c, PanelCommand::UpdateTray(_)))
+    })
+    .await;
+
+    let panel_events = h.panel.events.lock().unwrap().clone().unwrap();
+    let tray_events = h.tray.events.lock().unwrap().clone().unwrap();
+
+    // Start a slow presence-gated view.dispatch and hold off replying.
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::InvokeToken {
+            token: accept_token.clone(),
+        }))
+        .await
+        .unwrap();
+    let slow_req = daemon.next_request().await;
+    assert_eq!(slow_req.method, "view.dispatch");
+
+    // While slow_req is still in flight (simulating an open polkit prompt), snapshots and tray
+    // clicks MUST continue to be processed immediately without waiting on slow_req.
+    daemon.push(&fixture("tray-paused")).await;
+    eventually("paused snapshot applied during in-flight dispatch", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::Paused)
+    })
+    .await;
+    tray_events.send(TrayEvent::Activated).await.unwrap();
+    eventually("tray toggle delivered during in-flight dispatch", || {
+        h.panel.has(|c| *c == PanelCommand::TogglePopover)
+    })
+    .await;
+
+    // Now finish the slow dispatch cleanly: no DispatchFailed should be emitted.
+    daemon.reply(slow_req.id, json!({ "accepted": true })).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !h.panel
+            .has(|c| matches!(c, PanelCommand::DispatchFailed { .. })),
+        "delayed success must not emit DispatchFailed"
+    );
+
+    // Trigger a dispatch that genuinely exceeds dispatch_timeout and verify clear non-misleading
+    // timeout wording instead of "Action did not go through. Try again.".
+    let session_id = view.sessions[0].shared.as_ref().unwrap().session.clone();
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::SetSessionActionPolicy {
+            session: session_id,
+            policy: Some(agentchat_protocol::ActionPolicy::AllowOwnComputers),
+        }))
+        .await
+        .unwrap();
+    let stalled_req = daemon.next_request().await;
+    assert_eq!(stalled_req.method, "view.dispatch");
+    eventually("timeout error routed with clear prompt message", || {
+        h.panel.has(|c| {
+            matches!(
+                c,
+                PanelCommand::DispatchFailed {
+                    setting_request_id: None,
+                    message,
+                } if message.contains("still waiting for a system prompt")
+                    && !message.contains("Action did not go through")
             )
         })
     })

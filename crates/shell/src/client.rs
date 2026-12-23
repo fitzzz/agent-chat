@@ -26,6 +26,10 @@ pub const IPC_MAX_FRAME_BYTES: usize = 1 << 20;
 /// Default deadline for a single JSON-RPC request/response round-trip.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Deadline for interactive `view.dispatch` calls that may await an OS presence dialog (such as
+/// Linux `pkcheck`, which has a 120 s command timeout).
+pub const INTERACTIVE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(135);
+
 /// Maximum buffered daemon notifications before the oldest unread notification is dropped.
 pub const MAX_BUFFERED_NOTIFICATIONS: usize = 64;
 
@@ -162,13 +166,102 @@ struct WriteRequest {
     done: oneshot::Sender<Result<(), String>>,
 }
 
-/// A connected, handshaken daemon session.
-pub struct DaemonClient {
+/// Cloneable RPC sender bound to a [`DaemonClient`] connection so callers can dispatch slow
+/// interactive requests concurrently without holding `&DaemonClient` across the event loop.
+#[derive(Clone)]
+pub struct DaemonRequester {
     writer_tx: mpsc::Sender<WriteRequest>,
     pending: Pending,
-    next_id: AtomicU64,
-    notifications: Arc<NotificationQueue>,
+    next_id: Arc<AtomicU64>,
     request_timeout: Duration,
+}
+
+impl std::fmt::Debug for DaemonRequester {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonRequester")
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonRequester {
+    /// One JSON-RPC call bounded by `request_timeout`.
+    ///
+    /// # Errors
+    /// Transport failure, timeout, connection loss, a JSON-RPC error, or an unexpected result shape.
+    pub async fn request<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ShellError> {
+        self.request_with_timeout(method, params, self.request_timeout)
+            .await
+    }
+
+    /// One JSON-RPC call bounded by an explicit `timeout`.
+    ///
+    /// # Errors
+    /// Transport failure, timeout, connection loss, a JSON-RPC error, or an unexpected result shape.
+    pub async fn request_with_timeout<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<R, ShellError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.to_string(),
+            params: serde_json::to_value(params).map_err(|e| ShellError::Ipc(e.to_string()))?,
+        };
+        let mut line =
+            serde_json::to_string(&request).map_err(|e| ShellError::Ipc(e.to_string()))?;
+        line.push('\n');
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let response = tokio::time::timeout_at(deadline, async {
+            let (write_tx, write_rx) = oneshot::channel();
+            self.writer_tx
+                .send(WriteRequest {
+                    frame: line,
+                    deadline,
+                    done: write_tx,
+                })
+                .await
+                .map_err(|_| ShellError::Ipc(format!("daemon writer closed during {method}")))?;
+            write_rx
+                .await
+                .map_err(|_| ShellError::Ipc(format!("daemon writer stopped during {method}")))?
+                .map_err(|e| ShellError::Ipc(format!("send {method}: {e}")))?;
+            rx.await.map_err(|_| {
+                ShellError::Ipc(format!("daemon closed the connection during {method}"))
+            })
+        })
+        .await
+        .map_err(|_| ShellError::Ipc(format!("daemon request {method} timed out")))??;
+        if let Some(err) = response.error {
+            return Err(ShellError::Rejected {
+                code: err.code,
+                message: err.message,
+            });
+        }
+        serde_json::from_value(response.result.unwrap_or(Value::Null))
+            .map_err(|e| ShellError::Ipc(format!("{method} result: {e}")))
+    }
+}
+
+/// A connected, handshaken daemon session.
+pub struct DaemonClient {
+    requester: DaemonRequester,
+    notifications: Arc<NotificationQueue>,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -176,7 +269,7 @@ pub struct DaemonClient {
 impl std::fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonClient")
-            .field("request_timeout", &self.request_timeout)
+            .field("request_timeout", &self.requester.request_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -242,20 +335,28 @@ impl DaemonClient {
         ));
         let writer = tokio::spawn(write_loop(write, writer_rx));
         Ok(Self {
-            writer_tx,
-            pending,
-            next_id: AtomicU64::new(1),
+            requester: DaemonRequester {
+                writer_tx,
+                pending,
+                next_id: Arc::new(AtomicU64::new(1)),
+                request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            },
             notifications,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             reader,
             writer,
         })
     }
 
+    /// Returns a cloneable handle for issuing concurrent RPC requests on this connection.
+    #[must_use]
+    pub fn requester(&self) -> DaemonRequester {
+        self.requester.clone()
+    }
+
     /// Overrides the per-request deadline (defaults to [`DEFAULT_REQUEST_TIMEOUT`]).
     #[must_use]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = timeout;
+        self.requester.request_timeout = timeout;
         self
     }
 
@@ -301,53 +402,22 @@ impl DaemonClient {
         method: &str,
         params: &P,
     ) -> Result<R, ShellError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id,
-            method: method.to_string(),
-            params: serde_json::to_value(params).map_err(|e| ShellError::Ipc(e.to_string()))?,
-        };
-        let mut line =
-            serde_json::to_string(&request).map_err(|e| ShellError::Ipc(e.to_string()))?;
-        line.push('\n');
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, tx);
-        }
-        let _guard = PendingGuard {
-            pending: Arc::clone(&self.pending),
-            id,
-        };
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let response = tokio::time::timeout_at(deadline, async {
-            let (write_tx, write_rx) = oneshot::channel();
-            self.writer_tx
-                .send(WriteRequest {
-                    frame: line,
-                    deadline,
-                    done: write_tx,
-                })
-                .await
-                .map_err(|_| ShellError::Ipc(format!("daemon writer closed during {method}")))?;
-            write_rx
-                .await
-                .map_err(|_| ShellError::Ipc(format!("daemon writer stopped during {method}")))?
-                .map_err(|e| ShellError::Ipc(format!("send {method}: {e}")))?;
-            rx.await.map_err(|_| {
-                ShellError::Ipc(format!("daemon closed the connection during {method}"))
-            })
-        })
-        .await
-        .map_err(|_| ShellError::Ipc(format!("daemon request {method} timed out")))??;
-        if let Some(err) = response.error {
-            return Err(ShellError::Rejected {
-                code: err.code,
-                message: err.message,
-            });
-        }
-        serde_json::from_value(response.result.unwrap_or(Value::Null))
-            .map_err(|e| ShellError::Ipc(format!("{method} result: {e}")))
+        self.requester.request(method, params).await
+    }
+
+    /// One JSON-RPC call bounded by an explicit `timeout`.
+    ///
+    /// # Errors
+    /// Transport failure, timeout, connection loss, a JSON-RPC error, or an unexpected result shape.
+    pub async fn request_with_timeout<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<R, ShellError> {
+        self.requester
+            .request_with_timeout(method, params, timeout)
+            .await
     }
 
     /// Next server notification; `None` once the connection is gone.
@@ -650,7 +720,7 @@ mod tests {
             matches!(&err, ShellError::Ipc(m) if m.contains("timed out")),
             "unexpected error: {err:?}"
         );
-        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(client.requester.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -719,11 +789,13 @@ mod tests {
         ));
         let writer = tokio::spawn(write_loop(write, writer_rx));
         let client = DaemonClient {
-            writer_tx,
-            pending,
-            next_id: AtomicU64::new(1),
+            requester: DaemonRequester {
+                writer_tx,
+                pending,
+                next_id: Arc::new(AtomicU64::new(1)),
+                request_timeout: Duration::from_millis(40),
+            },
             notifications,
-            request_timeout: Duration::from_millis(40),
             reader,
             writer,
         };

@@ -290,7 +290,7 @@ async fn connect_with(
         .map_err(ConnectAttemptError::into_cli)
 }
 
-fn resolve_daemon_bin() -> std::path::PathBuf {
+pub(crate) fn resolve_daemon_bin() -> std::path::PathBuf {
     let bin_name = format!(
         "{}{}",
         Brand::CURRENT.bin_daemon,

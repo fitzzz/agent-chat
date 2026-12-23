@@ -6,7 +6,7 @@
   <vendor>Agent Chat</vendor>
   <action id="dev.agentchat.approve-action">
     <description>Approve a teammate's agent request</description>
-    <message>Confirm it is you approving this request from a teammate's agent</message>
+    <message>Confirm it is you making this Agent Chat change</message>
     <icon_name>agentchat-needs-you-symbolic</icon_name>
     <defaults>
       <allow_any>no</allow_any>

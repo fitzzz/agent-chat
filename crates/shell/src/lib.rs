@@ -40,7 +40,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alerts::AlertTracker;
 use crate::bridge::{BridgeFeed, BridgeInfo, screen_name, screen_of, start_bridge};
-use crate::client::{DaemonClient, decode_subscribe_snapshots, read_cookie};
+use crate::client::{
+    DaemonClient, DaemonRequester, INTERACTIVE_DISPATCH_TIMEOUT, decode_subscribe_snapshots,
+    read_cookie,
+};
 use crate::panel::{DecisionRouter, offline_view};
 use crate::projection::{MenuTarget, placeholder, project_with_gen};
 
@@ -64,6 +67,8 @@ pub struct ShellConfig {
     pub cookie: Option<String>,
     /// Reconnect delay override.
     pub reconnect_delay: Option<Duration>,
+    /// `view.dispatch` timeout override (defaults to [`client::INTERACTIVE_DISPATCH_TIMEOUT`], 135 s).
+    pub dispatch_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for ShellConfig {
@@ -85,6 +90,14 @@ pub enum ShellError {
     Platform(String),
     #[error("view bridge error: {0}")]
     Bridge(String),
+}
+
+impl ShellError {
+    /// `true` when this error reflects an elapsed RPC request deadline.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Ipc(msg) if msg.contains("timed out"))
+    }
 }
 
 /// Screens the shell subscribes to (routine activity toasts are retired, so the tray alone
@@ -117,6 +130,63 @@ enum Event {
     Notification(NotificationEvent),
     Panel(PanelEvent),
     Bridge(ViewIntent),
+    DispatchDone(DispatchCompletion),
+}
+
+enum DispatchKind {
+    Panel {
+        hold: Option<agentchat_protocol::HoldId>,
+        setting_request_id: Option<String>,
+    },
+    Action,
+    OpenWeb {
+        fallback: Option<SurfaceRequest>,
+    },
+}
+
+struct DispatchCompletion {
+    kind: DispatchKind,
+    result: Result<serde_json::Value, String>,
+}
+
+/// Active connection dispatch handle for running `view.dispatch` RPCs asynchronously off the
+/// `Shell::session` event loop so interactive OS prompts (e.g. polkit `pkcheck`) never freeze the
+/// tray or snapshot updates.
+struct AsyncDispatch {
+    requester: DaemonRequester,
+    tx: mpsc::Sender<DispatchCompletion>,
+    in_flight: tokio::task::JoinSet<()>,
+    timeout: Duration,
+}
+
+impl AsyncDispatch {
+    fn new(
+        requester: DaemonRequester,
+        tx: mpsc::Sender<DispatchCompletion>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            requester,
+            tx,
+            in_flight: tokio::task::JoinSet::new(),
+            timeout,
+        }
+    }
+
+    fn reap(&mut self) {
+        while self.in_flight.try_join_next().is_some() {}
+    }
+
+    fn spawn(&mut self, intent: ViewIntent, is_linux: bool, kind: DispatchKind) {
+        self.reap();
+        let requester = self.requester.clone();
+        let tx = self.tx.clone();
+        let timeout = self.timeout;
+        self.in_flight.spawn(async move {
+            let result = dispatch_result(&requester, intent, is_linux, timeout).await;
+            let _ = tx.send(DispatchCompletion { kind, result }).await;
+        });
+    }
 }
 
 struct Shell {
@@ -136,6 +206,7 @@ struct Shell {
     note_rx: mpsc::Receiver<NotificationEvent>,
     panel_rx: mpsc::Receiver<PanelEvent>,
     intent_rx: mpsc::Receiver<ViewIntent>,
+    dispatch_timeout: Duration,
 }
 
 impl Shell {
@@ -267,11 +338,15 @@ impl Shell {
     }
 
     /// Shows a held request: the floating decision card, or the web portal without a panel.
-    async fn review(&self, card: agentchat_viewmodel::ApprovalCard, client: Option<&DaemonClient>) {
+    async fn review(
+        &self,
+        card: agentchat_viewmodel::ApprovalCard,
+        dispatcher: Option<&mut AsyncDispatch>,
+    ) {
         if self.panel() && self.panel_send(PanelCommand::ShowDecision(card)).await {
             return;
         }
-        self.open_web_or("/", client, None).await;
+        self.open_web_or("/", dispatcher, None).await;
     }
 
     async fn open(&self, request: SurfaceRequest) {
@@ -300,35 +375,37 @@ impl Shell {
     async fn open_web_or(
         &self,
         path: &str,
-        client: Option<&DaemonClient>,
+        dispatcher: Option<&mut AsyncDispatch>,
         fallback: Option<SurfaceRequest>,
     ) {
-        if let Some(resp) = dispatch(
-            client,
-            ViewIntent::OpenWeb {
-                path: path.to_string(),
-            },
-            self.is_linux(),
-        )
-        .await
-            && let Some(url) = openable_web_url(&resp)
-        {
-            self.open(SurfaceRequest::Web { url }).await;
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.spawn(
+                ViewIntent::OpenWeb {
+                    path: path.to_string(),
+                },
+                self.is_linux(),
+                DispatchKind::OpenWeb { fallback },
+            );
             return;
         }
+        tracing::info!("daemon offline; view intent dropped");
         if let Some(req) = fallback {
             self.open(req).await;
         }
     }
 
-    async fn open_screen_surface(&self, state: ScreenState, client: Option<&DaemonClient>) {
+    async fn open_screen_surface(
+        &self,
+        state: ScreenState,
+        dispatcher: Option<&mut AsyncDispatch>,
+    ) {
         match state {
             ScreenState::Sessions(_) => {
                 let fallback = (!self.panel()).then_some(SurfaceRequest::Sessions);
-                self.open_web_or("/sessions", client, fallback).await;
+                self.open_web_or("/sessions", dispatcher, fallback).await;
             }
             ScreenState::Activity(_) => {
-                self.open_web_or("/activity", client, None).await;
+                self.open_web_or("/activity", dispatcher, None).await;
             }
             ScreenState::Setup(_) => {
                 if self.panel() && self.panel_send(PanelCommand::ShowPopover).await {
@@ -341,7 +418,7 @@ impl Shell {
                 if self.panel() && self.panel_send(PanelCommand::ShowPopover).await {
                     return;
                 }
-                self.open_web_or("/", client, None).await;
+                self.open_web_or("/", dispatcher, None).await;
             }
             ScreenState::Tray(_) => {
                 let _ = self.panel_send(PanelCommand::ShowPopover).await;
@@ -349,36 +426,96 @@ impl Shell {
         }
     }
 
+    async fn finish_dispatch(
+        &self,
+        completion: DispatchCompletion,
+        dispatcher: Option<&mut AsyncDispatch>,
+    ) {
+        match completion.kind {
+            DispatchKind::Panel {
+                hold,
+                setting_request_id,
+            } => match completion.result {
+                Ok(resp) => {
+                    if let Some(url) = openable_web_url(&resp) {
+                        self.open(SurfaceRequest::Web { url }).await;
+                    } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
+                        self.open_screen_surface(snapshot.state, dispatcher).await;
+                    }
+                }
+                Err(message) => {
+                    if let Some(hold) = hold {
+                        if !self
+                            .panel_send(PanelCommand::ActionFailed {
+                                hold,
+                                message: message.clone(),
+                            })
+                            .await
+                        {
+                            self.show_error_notification(&message).await;
+                        }
+                    } else if !self
+                        .panel_send(PanelCommand::DispatchFailed {
+                            setting_request_id,
+                            message: message.clone(),
+                        })
+                        .await
+                    {
+                        self.show_error_notification(&message).await;
+                    }
+                }
+            },
+            DispatchKind::Action => match completion.result {
+                Ok(resp) => {
+                    if let Some(url) = openable_web_url(&resp) {
+                        self.open(SurfaceRequest::Web { url }).await;
+                    } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
+                        self.open_screen_surface(snapshot.state, dispatcher).await;
+                    }
+                }
+                Err(message) => {
+                    self.show_error_notification(&message).await;
+                }
+            },
+            DispatchKind::OpenWeb { fallback } => {
+                if let Ok(resp) = completion.result
+                    && let Some(url) = openable_web_url(&resp)
+                {
+                    self.open(SurfaceRequest::Web { url }).await;
+                    return;
+                }
+                if let Some(req) = fallback {
+                    self.open(req).await;
+                }
+            }
+        }
+    }
+
     /// Returns `true` when the user asked to quit.
-    async fn act(&self, target: MenuTarget, client: Option<&DaemonClient>) -> bool {
+    async fn act(&self, target: MenuTarget, dispatcher: Option<&mut AsyncDispatch>) -> bool {
         match target {
             MenuTarget::Quit => return true,
-            MenuTarget::Review(card) => self.review(*card, client).await,
+            MenuTarget::Review(card) => self.review(*card, dispatcher).await,
             MenuTarget::OpenPanel => {
                 let _ = self.panel_send(PanelCommand::ShowPopover).await;
             }
             MenuTarget::Dispatch(intent) => {
-                match dispatch_result(client, intent, self.is_linux()).await {
-                    Ok(resp) => {
-                        if let Some(url) = openable_web_url(&resp) {
-                            self.open(SurfaceRequest::Web { url }).await;
-                        } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
-                            self.open_screen_surface(snapshot.state, client).await;
-                        }
-                    }
-                    Err(message) => {
-                        self.show_error_notification(&message).await;
-                    }
+                if let Some(dispatcher) = dispatcher {
+                    dispatcher.spawn(intent, self.is_linux(), DispatchKind::Action);
+                } else {
+                    tracing::info!("daemon offline; view intent dropped");
+                    self.show_error_notification("Offline. Try again when connected.")
+                        .await;
                 }
             }
         }
         false
     }
 
-    async fn on_tray(&mut self, event: TrayEvent, client: Option<&DaemonClient>) -> bool {
+    async fn on_tray(&mut self, event: TrayEvent, dispatcher: Option<&mut AsyncDispatch>) -> bool {
         match event {
             TrayEvent::MenuAction { id } => match self.targets.get(&id).cloned() {
-                Some(target) => self.act(target, client).await,
+                Some(target) => self.act(target, dispatcher).await,
                 None => {
                     tracing::debug!(%id, "stale tray menu id ignored");
                     false
@@ -388,7 +525,7 @@ impl Shell {
                 // Left click toggles the native popover. Without a panel, open the web portal
                 // (never a terminal session dump or confirmation-code prompt).
                 if !self.panel() || !self.panel_send(PanelCommand::TogglePopover).await {
-                    self.open_web_or("/", client, None).await;
+                    self.open_web_or("/", dispatcher, None).await;
                 }
                 false
             }
@@ -408,12 +545,12 @@ impl Shell {
     async fn on_notification(
         &mut self,
         event: NotificationEvent,
-        client: Option<&DaemonClient>,
+        dispatcher: Option<&mut AsyncDispatch>,
     ) -> bool {
         match event {
             NotificationEvent::ActionInvoked { key, action_id } => {
                 match self.alerts.target(&key, &action_id) {
-                    Some(target) => self.act(target, client).await,
+                    Some(target) => self.act(target, dispatcher).await,
                     None => false,
                 }
             }
@@ -456,45 +593,42 @@ impl Shell {
         }
     }
 
-    async fn on_panel(&mut self, event: PanelEvent, client: Option<&DaemonClient>) -> bool {
+    async fn on_panel(
+        &mut self,
+        event: PanelEvent,
+        dispatcher: Option<&mut AsyncDispatch>,
+    ) -> bool {
         match event {
             PanelEvent::Intent(intent) => {
                 let hold = self.intent_hold_id(&intent);
                 let setting_request_id = self.intent_setting_request_id(&intent);
-                match dispatch_result(client, intent, self.is_linux()).await {
-                    Ok(resp) => {
-                        if let Some(url) = openable_web_url(&resp) {
-                            self.open(SurfaceRequest::Web { url }).await;
-                        } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
-                            self.open_screen_surface(snapshot.state, client).await;
-                        }
-                    }
-                    Err(message) => {
-                        if let Some(hold) = hold {
-                            if !self
-                                .panel_send(PanelCommand::ActionFailed {
-                                    hold,
-                                    message: message.clone(),
-                                })
-                                .await
-                            {
-                                self.show_error_notification(&message).await;
-                            }
-                        } else if !self
-                            .panel_send(PanelCommand::DispatchFailed {
+                if let Some(dispatcher) = dispatcher {
+                    dispatcher.spawn(
+                        intent,
+                        self.is_linux(),
+                        DispatchKind::Panel {
+                            hold,
+                            setting_request_id,
+                        },
+                    );
+                } else {
+                    tracing::info!("daemon offline; view intent dropped");
+                    self.finish_dispatch(
+                        DispatchCompletion {
+                            kind: DispatchKind::Panel {
+                                hold,
                                 setting_request_id,
-                                message: message.clone(),
-                            })
-                            .await
-                        {
-                            self.show_error_notification(&message).await;
-                        }
-                    }
+                            },
+                            result: Err("Offline. Try again when connected.".to_string()),
+                        },
+                        None,
+                    )
+                    .await;
                 }
                 false
             }
             PanelEvent::OpenWeb(path) => {
-                self.open_web_or(&path, client, None).await;
+                self.open_web_or(&path, dispatcher, None).await;
                 false
             }
             // The host already placed the text on the system clipboard.
@@ -507,6 +641,7 @@ impl Shell {
     async fn next_event(
         &mut self,
         client: Option<&mut DaemonClient>,
+        dispatch_rx: Option<&mut mpsc::Receiver<DispatchCompletion>>,
         shutdown: &CancellationToken,
     ) -> Event {
         let daemon = async {
@@ -523,9 +658,19 @@ impl Shell {
                 None => std::future::pending().await,
             }
         };
+        let dispatch_done = async {
+            match dispatch_rx {
+                Some(rx) => match rx.recv().await {
+                    Some(done) => Event::DispatchDone(done),
+                    None => std::future::pending().await,
+                },
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = shutdown.cancelled() => Event::Shutdown,
             event = daemon => event,
+            event = dispatch_done => event,
             Some(e) = self.tray_rx.recv() => Event::Tray(e),
             Some(e) = self.note_rx.recv() => Event::Notification(e),
             Some(e) = self.panel_rx.recv() => Event::Panel(e),
@@ -534,8 +679,13 @@ impl Shell {
     }
 
     async fn session(&mut self, mut client: DaemonClient, shutdown: &CancellationToken) -> Exit {
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(64);
+        let mut dispatcher =
+            AsyncDispatch::new(client.requester(), dispatch_tx, self.dispatch_timeout);
         loop {
-            let event = self.next_event(Some(&mut client), shutdown).await;
+            let event = self
+                .next_event(Some(&mut client), Some(&mut dispatch_rx), shutdown)
+                .await;
             let quit = match event {
                 Event::Shutdown => return Exit::Quit,
                 Event::DaemonGone => return Exit::Disconnected,
@@ -544,11 +694,18 @@ impl Shell {
                     false
                 }
                 Event::Snapshot(None) => false,
-                Event::Tray(e) => self.on_tray(e, Some(&client)).await,
-                Event::Notification(e) => self.on_notification(e, Some(&client)).await,
-                Event::Panel(e) => self.on_panel(e, Some(&client)).await,
+                Event::Tray(e) => self.on_tray(e, Some(&mut dispatcher)).await,
+                Event::Notification(e) => self.on_notification(e, Some(&mut dispatcher)).await,
+                Event::Panel(e) => self.on_panel(e, Some(&mut dispatcher)).await,
                 Event::Bridge(intent) => {
-                    self.act(MenuTarget::Dispatch(intent), Some(&client)).await
+                    self.act(MenuTarget::Dispatch(intent), Some(&mut dispatcher))
+                        .await
+                }
+                Event::DispatchDone(completion) => {
+                    dispatcher.reap();
+                    self.finish_dispatch(completion, Some(&mut dispatcher))
+                        .await;
+                    false
                 }
             };
             if quit {
@@ -564,7 +721,7 @@ impl Shell {
         loop {
             let event = tokio::select! {
                 () = &mut deadline => return false,
-                e = self.next_event(None, shutdown) => e,
+                e = self.next_event(None, None, shutdown) => e,
             };
             let quit = match event {
                 Event::Shutdown => true,
@@ -575,7 +732,7 @@ impl Shell {
                     tracing::info!("daemon offline; view intent dropped");
                     false
                 }
-                Event::Snapshot(_) | Event::DaemonGone => false,
+                Event::Snapshot(_) | Event::DaemonGone | Event::DispatchDone(_) => false,
             };
             if quit {
                 return true;
@@ -585,16 +742,17 @@ impl Shell {
 }
 
 async fn dispatch_result(
-    client: Option<&DaemonClient>,
+    requester: &DaemonRequester,
     intent: ViewIntent,
     is_linux: bool,
+    timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    let Some(client) = client else {
-        tracing::info!("daemon offline; view intent dropped");
-        return Err("Offline. Try again when connected.".to_string());
-    };
-    match client
-        .request::<_, serde_json::Value>("view.dispatch", &ViewDispatchParams { intent })
+    match requester
+        .request_with_timeout::<_, serde_json::Value>(
+            "view.dispatch",
+            &ViewDispatchParams { intent },
+            timeout,
+        )
         .await
     {
         Ok(val) => Ok(val),
@@ -604,19 +762,18 @@ async fn dispatch_result(
                 &message, is_linux,
             ))
         }
+        Err(e) if e.is_timeout() => {
+            tracing::warn!(error = %e, "view.dispatch timed out");
+            Err(
+                "Confirmation is still waiting for a system prompt. Check for an authentication dialog or try again."
+                    .to_string(),
+            )
+        }
         Err(e) => {
             tracing::warn!(error = %e, "view.dispatch failed");
             Err("Action did not go through. Try again.".to_string())
         }
     }
-}
-
-async fn dispatch(
-    client: Option<&DaemonClient>,
-    intent: ViewIntent,
-    is_linux: bool,
-) -> Option<serde_json::Value> {
-    dispatch_result(client, intent, is_linux).await.ok()
 }
 
 fn openable_web_url(resp: &serde_json::Value) -> Option<String> {
@@ -715,6 +872,7 @@ pub async fn run_shell(
 
     let explicit_endpoint = cfg.endpoint.clone().filter(|e| !e.trim().is_empty());
     let delay = cfg.reconnect_delay.unwrap_or(RECONNECT_DELAY);
+    let dispatch_timeout = cfg.dispatch_timeout.unwrap_or(INTERACTIVE_DISPATCH_TIMEOUT);
     let screens = subscribed_screens(cfg.enable_loopback_bridge);
     let mut shell = Shell {
         brand,
@@ -733,6 +891,7 @@ pub async fn run_shell(
         note_rx,
         panel_rx,
         intent_rx,
+        dispatch_timeout,
     };
 
     loop {

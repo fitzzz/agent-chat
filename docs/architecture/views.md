@@ -72,12 +72,18 @@ With a panel (`ShellPlatform.panel.available()` after a successful `start`):
 - A left click (`TrayEvent::Activated`) sends `TogglePopover`. The right-click menu is the crisp
   fallback from `projection::minimal`: headline, `Open panel` (`ShowPopover`), `Pause sharing` /
   `Resume sharing` (`SetPaused`), `Open Web Portal` (`OpenWeb { path: "/" }`), `Quit tray`.
-- `PanelEvent::Intent` dispatches over `view.dispatch` (returned `http(s)` URLs open in the browser);
-  rejected dispatches surface presenter-owned plain-English feedback instead of failing silently
+- `PanelEvent::Intent` (and menu/notification/bridge dispatches) run `view.dispatch` asynchronously off
+  the `Shell::session` select loop with a 135 s interactive timeout (`INTERACTIVE_DISPATCH_TIMEOUT`,
+  above Linux `pkcheck`'s 120 s `COMMAND_TIMEOUT`) so OS presence prompts never freeze snapshots, tray
+  clicks, or quit (returned `http(s)` URLs open in the browser). Rejected or timed-out dispatches
+  surface presenter-owned plain-English feedback instead of failing silently
   (`PanelCommand::ActionFailed` restores approval cards/drafts, `PanelCommand::DispatchFailed` shows
-  inline selectable feedback on Law L8 setting confirmation cards or a dismissible popover banner
-  for other actions, including the exact Linux polkit policy install hint when
-  `/usr/share/polkit-1/actions/dev.agentchat.policy` is missing; right-click menu/notification
+  inline selectable feedback on Law L8 setting confirmation cards or promotes to a dismissible popover
+  banner when a setting card vanishes or for other actions, re-shows the popover if focus-loss hid it
+  during an OS auth prompt, bumps a monotonic `render_nonce` so consecutive identical rejections still
+  restore radio-dial state from the authoritative model, and distinguishes missing `pkcheck`, missing
+  or invalid polkit policy XML with the safe two-step brand-derived install command, missing polkit
+  authentication agent, cancellation, denial, and prompt timeouts; right-click menu/notification
   failures show a desktop notification). `OpenWeb(path)` resolves the portal URL through the daemon
   and opens it, `QuitRequested` quits, `CopyText` and `PopoverClosed` are informational (the host
   already used the system clipboard).

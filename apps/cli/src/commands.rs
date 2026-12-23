@@ -2321,7 +2321,7 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
     let mut sandbox_val: Option<Value> = None;
     let mut answerers_val: Vec<Value> = Vec::new();
     let mut session_lines: Vec<String> = Vec::new();
-    let mut managed_container = false;
+    let mut managed_container = grokbot::is_managed_offline(&target.paths);
     struct DeferredDoctorFinding {
         ok: bool,
         severity: CheckSeverity,
@@ -2582,8 +2582,8 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                                 None,
                             );
                         }
-                        if grokbot::is_managed_report(&report) {
-                            managed_container = true;
+                        managed_container = grokbot::is_managed_report(&report);
+                        if managed_container {
                             for (ok, code, line) in grokbot::doctor_lines(&target.paths) {
                                 check(ok, "daemon", code, line, None);
                             }
@@ -2683,11 +2683,15 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
         }
     }
 
+    let polkit_policy_path =
+        std::path::PathBuf::from(agentchat_presenter::copy::linux_polkit_policy_path());
+    let daemon_cmd = shell_quote_path(&crate::ipc::resolve_daemon_bin());
     if let Some(finding) = linux_polkit_doctor_finding(
         std::env::consts::OS == "linux",
         managed_container,
         has_program_on_path("pkcheck", std::env::var_os("PATH")),
-        std::path::Path::new(agentchat_presenter::copy::LINUX_POLKIT_POLICY_PATH),
+        &polkit_policy_path,
+        &daemon_cmd,
     ) {
         push_finding(
             finding.ok,
@@ -2741,28 +2745,68 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
     }
 }
 
-/// Checks whether `program` exists as a file in any directory on `path_var`.
+/// Maximum bytes read from a polkit policy file while checking for the expected action ID.
+const MAX_POLKIT_POLICY_BYTES: u64 = 64 * 1024;
+
+/// POSIX-quotes a path for copy-pasteable shell repair commands when needed.
+fn shell_quote_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let safe = !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+' | b'-' | b'~'
+                )
+        });
+    if safe {
+        raw.into_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+/// Checks whether `program` exists as an executable on `path_var` (Rule A6 clean via `which`).
 fn has_program_on_path(program: &str, path_var: Option<std::ffi::OsString>) -> bool {
-    path_var
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+    which::which_in(program, path_var, ".").is_ok()
+}
+
+/// Returns `true` when `policy_path` is readable and declares `action_id`.
+fn polkit_policy_contains_action(policy_path: &Path, action_id: &str) -> bool {
+    let Ok(file) = std::fs::File::open(policy_path) else {
+        return false;
+    };
+    let mut content = String::new();
+    if file
+        .take(MAX_POLKIT_POLICY_BYTES)
+        .read_to_string(&mut content)
+        .is_err()
+    {
+        return false;
+    }
+    content.contains(action_id)
 }
 
 /// Evaluates Linux polkit presence readiness for `agentchat doctor`.
 ///
 /// Returns `None` on non-Linux systems and managed Grokbot containers (neither uses polkit).
-/// Missing policy or `pkcheck` reports a non-fatal warning (`ok: true`, `CheckSeverity::Warn`)
-/// with the exact one-line install command so unprivileged installs remain healthy while telling
-/// users why tray standing-permission confirmations need polkit.
+/// Missing `pkcheck`, missing policy, or an empty/invalid policy file reports a non-fatal warning
+/// (`ok: true`, `CheckSeverity::Warn`) with a safe two-step install/repair command so unprivileged
+/// installs remain healthy while telling users why tray standing-permission confirmations need
+/// polkit.
 fn linux_polkit_doctor_finding(
     is_linux: bool,
     managed_container: bool,
     has_pkcheck: bool,
     policy_path: &std::path::Path,
+    daemon_cmd: &str,
 ) -> Option<DoctorFinding> {
     if !is_linux || managed_container {
         return None;
     }
     let path_str = policy_path.display().to_string();
+    let action_id = agentchat_presenter::copy::linux_polkit_action_id();
+    let install_cmd = agentchat_presenter::copy::linux_polkit_install_command(daemon_cmd);
     if !has_pkcheck {
         return Some(DoctorFinding {
             ok: true,
@@ -2772,10 +2816,7 @@ fn linux_polkit_doctor_finding(
             code: "polkit_missing".to_string(),
             message: "polkit (pkcheck) not found on PATH; standing permission confirmations in the tray require polkit".to_string(),
             path: Some(path_str),
-            fix_command: Some(format!(
-                "Install polkit, then run: {}",
-                agentchat_presenter::copy::LINUX_POLKIT_INSTALL_HINT
-            )),
+            fix_command: Some(format!("Install polkit, then run: {install_cmd}")),
         });
     }
     if !policy_path.is_file() {
@@ -2789,7 +2830,21 @@ fn linux_polkit_doctor_finding(
                 "polkit approval policy missing ({path_str}); standing permission confirmations in the tray require it"
             ),
             path: Some(path_str),
-            fix_command: Some(agentchat_presenter::copy::LINUX_POLKIT_INSTALL_HINT.to_string()),
+            fix_command: Some(install_cmd),
+        });
+    }
+    if !polkit_policy_contains_action(policy_path, &action_id) {
+        return Some(DoctorFinding {
+            ok: true,
+            severity: CheckSeverity::Warn,
+            category: "system".to_string(),
+            harness: None,
+            code: "polkit_policy_invalid".to_string(),
+            message: format!(
+                "polkit approval policy at {path_str} is empty or missing action {action_id}; standing permission confirmations in the tray will fail"
+            ),
+            path: Some(path_str),
+            fix_command: Some(install_cmd),
         });
     }
     Some(DoctorFinding {
@@ -3018,16 +3073,19 @@ mod tests {
     }
 
     #[test]
-    fn doctor_polkit_check_reports_missing_policy_and_skips_non_linux_or_grokbot() {
+    fn doctor_polkit_check_validates_xml_executable_and_skips_non_linux_or_grokbot() {
         let dir = tempfile::tempdir().unwrap();
         let policy = dir.path().join("dev.agentchat.policy");
+        let daemon_cmd = "/home/user/.local/bin/agentchatd";
+        let expected_install = agentchat_presenter::copy::linux_polkit_install_command(daemon_cmd);
 
-        // Skipped on macOS/Windows and in managed Grokbot containers.
-        assert!(linux_polkit_doctor_finding(false, false, true, &policy).is_none());
-        assert!(linux_polkit_doctor_finding(true, true, true, &policy).is_none());
+        // Skipped on macOS/Windows and in managed Grokbot containers (including stopped daemon).
+        assert!(linux_polkit_doctor_finding(false, false, true, &policy, daemon_cmd).is_none());
+        assert!(linux_polkit_doctor_finding(true, true, true, &policy, daemon_cmd).is_none());
 
-        // Missing pkcheck -> non-fatal warning with install hint.
-        let no_pkcheck = linux_polkit_doctor_finding(true, false, false, &policy).unwrap();
+        // Missing pkcheck -> non-fatal warning with safe two-step install hint.
+        let no_pkcheck =
+            linux_polkit_doctor_finding(true, false, false, &policy, daemon_cmd).unwrap();
         assert!(no_pkcheck.ok);
         assert_eq!(no_pkcheck.severity, CheckSeverity::Warn);
         assert_eq!(no_pkcheck.code, "polkit_missing");
@@ -3036,26 +3094,72 @@ mod tests {
                 .fix_command
                 .as_deref()
                 .unwrap()
-                .contains("agentchatd print-polkit-policy")
+                .contains(&expected_install)
         );
 
-        // pkcheck present, policy missing -> non-fatal warning with exact one-liner.
-        let missing = linux_polkit_doctor_finding(true, false, true, &policy).unwrap();
+        // pkcheck present, policy missing -> non-fatal warning with exact safe two-step command.
+        let missing = linux_polkit_doctor_finding(true, false, true, &policy, daemon_cmd).unwrap();
         assert!(missing.ok);
         assert_eq!(missing.severity, CheckSeverity::Warn);
         assert_eq!(missing.code, "polkit_policy_missing");
         assert_eq!(
             missing.fix_command.as_deref(),
-            Some(agentchat_presenter::copy::LINUX_POLKIT_INSTALL_HINT)
+            Some(expected_install.as_str())
         );
 
-        // Both present -> Ok.
-        std::fs::write(&policy, "<policyconfig/>").unwrap();
-        let ok = linux_polkit_doctor_finding(true, false, true, &policy).unwrap();
+        // Empty or stub XML without action ID -> polkit_policy_invalid warning.
+        for bad_xml in ["", "<policyconfig/>"] {
+            std::fs::write(&policy, bad_xml).unwrap();
+            let invalid =
+                linux_polkit_doctor_finding(true, false, true, &policy, daemon_cmd).unwrap();
+            assert!(invalid.ok);
+            assert_eq!(invalid.severity, CheckSeverity::Warn);
+            assert_eq!(invalid.code, "polkit_policy_invalid");
+            assert_eq!(
+                invalid.fix_command.as_deref(),
+                Some(expected_install.as_str())
+            );
+        }
+
+        // Valid XML containing the expected action ID -> Ok.
+        std::fs::write(
+            &policy,
+            format!(
+                "<policyconfig><action id=\"{}\"/></policyconfig>",
+                agentchat_presenter::copy::linux_polkit_action_id()
+            ),
+        )
+        .unwrap();
+        let ok = linux_polkit_doctor_finding(true, false, true, &policy, daemon_cmd).unwrap();
         assert!(ok.ok);
         assert_eq!(ok.severity, CheckSeverity::Ok);
         assert_eq!(ok.code, "polkit_policy");
         assert!(ok.fix_command.is_none());
+
+        // `has_program_on_path` requires an actual executable, not just any regular file.
+        let bin_dir = tempfile::tempdir().unwrap();
+        let path_var = Some(bin_dir.path().as_os_str().to_owned());
+        let pkcheck_file = bin_dir.path().join("pkcheck");
+        std::fs::write(&pkcheck_file, "#!/bin/sh\n").unwrap();
+        assert!(
+            !has_program_on_path("pkcheck", path_var.clone()),
+            "non-executable file on PATH must not count as pkcheck"
+        );
+        let exe_perms = std::fs::metadata(std::env::current_exe().unwrap())
+            .unwrap()
+            .permissions();
+        std::fs::set_permissions(&pkcheck_file, exe_perms).unwrap();
+        assert!(has_program_on_path("pkcheck", path_var));
+
+        // Shell-quoting preserves plain paths and quotes paths with spaces.
+        assert_eq!(
+            shell_quote_path(Path::new("/home/user/.local/bin/agentchatd")),
+            "/home/user/.local/bin/agentchatd"
+        );
+        assert_eq!(
+            shell_quote_path(Path::new("/home/my user/bin/agentchatd")),
+            "'/home/my user/bin/agentchatd'"
+        );
     }
 
     #[test]

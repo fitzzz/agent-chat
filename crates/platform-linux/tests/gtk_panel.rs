@@ -564,6 +564,79 @@ fn broadway_panel_surfaces() {
         !texts(&surface(false)).iter().any(|t| t == panel_err),
         "panel error banner should disappear on Dismiss"
     );
+
+    // 4a. DispatchFailed arriving while the popover is hidden (e.g. after polkit steals focus)
+    // must re-show the popover with the error visible.
+    ui::dispatch(PanelCommand::HidePopover);
+    pump(20);
+    assert!(!ui_handle.popover_visible());
+    let hidden_err = "Confirmation was cancelled. Click again if you want to allow this change.";
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: None,
+        message: hidden_err.into(),
+    });
+    pump(20);
+    assert!(
+        ui_handle.popover_visible(),
+        "DispatchFailed while hidden must re-show the popover"
+    );
+    assert!(
+        texts(&surface(false)).iter().any(|t| t == hidden_err),
+        "re-shown popover must display the error: {:?}",
+        texts(&surface(false))
+    );
+    button(&surface(false), "Dismiss").emit_clicked();
+    pump(20);
+
+    // 4b. DispatchFailed for an absent setting request ID promotes immediately to the dismissible
+    // panel-error banner; a setting error whose card vanishes in a later snapshot also promotes.
+    let vanished_before_err = "Confirmation was denied by the system authentication prompt.";
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: Some("req-already-gone".into()),
+        message: vanished_before_err.into(),
+    });
+    pump(20);
+    assert!(
+        texts(&surface(false))
+            .iter()
+            .any(|t| t == vanished_before_err),
+        "absent setting request error must appear in panel-error banner: {:?}",
+        texts(&surface(false))
+    );
+    button(&surface(false), "Dismiss").emit_clicked();
+    pump(20);
+
+    let vanished_after_err =
+        "OS confirmation could not open because no desktop polkit authentication agent is running.";
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: Some("req-1".into()),
+        message: vanished_after_err.into(),
+    });
+    pump(20);
+    assert!(
+        texts(&surface(false))
+            .iter()
+            .any(|t| t == vanished_after_err),
+        "present setting request error should render inline first"
+    );
+    let mut no_settings = view(vec![action_card(now_ms() + 25_000)]);
+    no_settings.setting_requests.clear();
+    ui::dispatch(PanelCommand::UpdateTray(no_settings));
+    pump(20);
+    assert!(
+        texts(&surface(false))
+            .iter()
+            .any(|t| t == vanished_after_err),
+        "setting error must promote to panel-error banner when card vanishes: {:?}",
+        texts(&surface(false))
+    );
+    button(&surface(false), "Dismiss").emit_clicked();
+    pump(20);
+    // Restore the view with req-1 for subsequent checks.
+    ui::dispatch(PanelCommand::UpdateTray(view(vec![action_card(
+        now_ms() + 25_000,
+    )])));
+    pump(20);
     let popover = surface(false);
     find::<gtk4::Switch>(&popover, |_| true).set_active(false);
     assert_eq!(
@@ -618,6 +691,60 @@ fn broadway_panel_surfaces() {
             policy: Some(ActionPolicy::AllowEveryoneHere)
         })
     );
+    // 4c. Two consecutive identical DispatchFailed rejections on a policy dial without dismissing
+    // the banner must still re-render via render_nonce and restore the authoritative radio option.
+    let repeated_err = "Confirmation was cancelled. Click again if you want to allow this change.";
+    let before_nonce = ui_handle.render_nonce();
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: None,
+        message: repeated_err.into(),
+    });
+    pump(20);
+    assert_eq!(ui_handle.render_nonce(), before_nonce + 1);
+    let popover = surface(false);
+    assert!(
+        find::<gtk4::CheckButton>(&popover, |c| {
+            c.label().as_deref() == Some("Use account default (Ask me first)")
+        })
+        .is_active(),
+        "first rejection must restore authoritative radio selection"
+    );
+    // Click the rejected option a second time WITHOUT dismissing the banner.
+    find::<gtk4::CheckButton>(&popover, |c| {
+        c.label().as_deref() == Some("Everyone connected here")
+    })
+    .set_active(true);
+    assert_eq!(
+        next_event(&mut rx),
+        PanelEvent::Intent(ViewIntent::SetSessionActionPolicy {
+            session: session(1),
+            policy: Some(ActionPolicy::AllowEveryoneHere)
+        })
+    );
+    ui::dispatch(PanelCommand::DispatchFailed {
+        setting_request_id: None,
+        message: repeated_err.into(),
+    });
+    pump(20);
+    assert_eq!(ui_handle.render_nonce(), before_nonce + 2);
+    let popover = surface(false);
+    assert!(
+        find::<gtk4::CheckButton>(&popover, |c| {
+            c.label().as_deref() == Some("Use account default (Ask me first)")
+        })
+        .is_active(),
+        "second identical rejection without dismissing banner must still restore radio selection"
+    );
+    assert!(
+        !find::<gtk4::CheckButton>(&popover, |c| {
+            c.label().as_deref() == Some("Everyone connected here")
+        })
+        .is_active(),
+        "rejected option must not stay selected after second rejection"
+    );
+    button(&popover, "Dismiss").emit_clicked();
+    pump(20);
+    let popover = surface(false);
     button(&popover, "Stop sharing").emit_clicked();
     assert_eq!(
         next_event(&mut rx),

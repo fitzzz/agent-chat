@@ -78,11 +78,35 @@ pub const ACTION_POLICIES: [ActionPolicy; 3] = [
     ActionPolicy::AllowEveryoneHere,
 ];
 
-/// Linux polkit policy path required for OS presence confirmation.
-pub const LINUX_POLKIT_POLICY_PATH: &str = "/usr/share/polkit-1/actions/dev.agentchat.policy";
+/// Standard Linux polkit policy path derived from `Brand::CURRENT.reverse_dns`.
+#[must_use]
+pub fn linux_polkit_policy_path() -> String {
+    format!(
+        "/usr/share/polkit-1/actions/{}.policy",
+        agentchat_brand::Brand::CURRENT.reverse_dns
+    )
+}
 
-/// One-line Linux command to install the polkit policy from the installed daemon binary.
-pub const LINUX_POLKIT_INSTALL_HINT: &str = "agentchatd print-polkit-policy | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy";
+/// Expected Linux polkit action ID derived from `Brand::CURRENT.reverse_dns`.
+#[must_use]
+pub fn linux_polkit_action_id() -> String {
+    format!(
+        "{}.approve-action",
+        agentchat_brand::Brand::CURRENT.reverse_dns
+    )
+}
+
+/// Safe POSIX-shell two-step Linux command to install the polkit policy using `daemon_cmd`.
+///
+/// Only invokes `sudo tee` when `print-polkit-policy` succeeds and prints non-empty XML, so a
+/// missing or failing daemon never creates an empty policy file.
+#[must_use]
+pub fn linux_polkit_install_command(daemon_cmd: &str) -> String {
+    let policy_path = linux_polkit_policy_path();
+    format!(
+        "p=\"$({daemon_cmd} print-polkit-policy)\" && [ -n \"$p\" ] && printf '%s\\n' \"$p\" | sudo tee {policy_path} >/dev/null && sudo chmod 0644 {policy_path}"
+    )
+}
 
 /// Plain-English feedback shown in desktop views when `view.dispatch` is rejected by the daemon.
 ///
@@ -90,29 +114,60 @@ pub const LINUX_POLKIT_INSTALL_HINT: &str = "agentchatd print-polkit-policy | su
 /// failures or exposing raw JSON-RPC errors.
 #[must_use]
 pub fn dispatch_error_message(raw_message: &str, is_linux: bool) -> String {
+    let brand = agentchat_brand::Brand::CURRENT;
+    let cli = brand.bin_cli;
+    let default_daemon = format!("~/.local/bin/{}", brand.bin_daemon);
     let cleaned = strip_controls(raw_message, false);
     let trimmed = cleaned.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("user presence verification is unavailable")
+    if lower.contains("polkit pkcheck is not installed") {
+        return format!(
+            "OS confirmation is unavailable because polkit (pkcheck) is not installed on this computer. Install polkit, or run `{cli} doctor`."
+        );
+    }
+    if lower.contains("polkit policy file is missing or invalid")
         || lower.contains("polkit approval action is not installed")
     {
+        let policy_path = linux_polkit_policy_path();
+        let install_cmd = linux_polkit_install_command(&default_daemon);
+        return format!(
+            "OS confirmation is unavailable because {policy_path} is missing or invalid. Run: {install_cmd}"
+        );
+    }
+    if lower.contains("no polkit authentication agent is available") {
+        return format!(
+            "OS confirmation could not open because no desktop polkit authentication agent is running (for example, hyprpolkitagent or polkit-gnome). Start an agent, or run `{cli} doctor`."
+        );
+    }
+    if lower.contains("user presence verification is unavailable") {
         if is_linux {
+            let policy_path = linux_polkit_policy_path();
             return format!(
-                "OS confirmation is unavailable because {LINUX_POLKIT_POLICY_PATH} is not installed. Run: {LINUX_POLKIT_INSTALL_HINT}"
+                "OS confirmation is unavailable on this computer. Check that polkit (pkcheck) and {policy_path} are installed, or run `{cli} doctor`."
             );
         }
-        return "OS confirmation is unavailable on this computer. Apply this change from a terminal with `agentchat`.".to_string();
+        return format!(
+            "OS confirmation is unavailable on this computer. Apply this change from a terminal with `{cli}`."
+        );
     }
-    if lower.contains("user presence was not verified")
-        || lower.contains("user presence verification cancelled")
-        || lower.contains("polkit denied")
-        || lower.contains("pkcheck")
-    {
+    if lower.contains("cancelled") {
+        return "Confirmation was cancelled. Click again if you want to allow this change."
+            .to_string();
+    }
+    if lower.contains("polkit denied") || lower.contains("denied") {
+        return "Confirmation was denied by the system authentication prompt.".to_string();
+    }
+    if lower.contains("user presence was not verified") || lower.contains("pkcheck") {
         if is_linux {
-            return "OS confirmation was cancelled, denied, or failed. Try again, or run `agentchat doctor` to check polkit setup.".to_string();
+            return format!(
+                "OS confirmation did not succeed. Try again, or run `{cli} doctor` to check polkit setup."
+            );
         }
         return "OS confirmation was cancelled or denied. Try again to apply this change."
             .to_string();
+    }
+    if lower.contains("timed out") {
+        return "Confirmation is still waiting for a system prompt. Check for an authentication dialog or try again.".to_string();
     }
     if lower.contains("stale or forged action token") {
         return "This item just updated. Click again to confirm.".to_string();
@@ -887,13 +942,42 @@ mod tests {
 
     #[test]
     fn dispatch_error_message_explains_polkit_and_never_uses_em_dashes() {
-        let missing_linux = dispatch_error_message(
+        let policy_path = linux_polkit_policy_path();
+
+        let no_pkcheck = dispatch_error_message(
+            "user presence verification is unavailable: polkit pkcheck is not installed",
+            true,
+        );
+        assert!(no_pkcheck.contains("pkcheck"));
+        assert!(no_pkcheck.contains("agentchat doctor"));
+        assert!(!no_pkcheck.contains("sudo tee"));
+        assert!(!no_pkcheck.contains('\u{2014}'));
+
+        let missing_policy = dispatch_error_message(
+            "user presence verification is unavailable: polkit policy file is missing or invalid",
+            true,
+        );
+        assert!(missing_policy.contains(&policy_path));
+        assert!(missing_policy.contains("print-polkit-policy"));
+        assert!(missing_policy.contains("[ -n \"$p\" ]"));
+        assert!(!missing_policy.contains('\u{2014}'));
+
+        let no_agent = dispatch_error_message(
+            "platform capability unsupported: no polkit authentication agent is available",
+            true,
+        );
+        assert!(no_agent.contains("hyprpolkitagent"));
+        assert!(no_agent.contains("agentchat doctor"));
+        assert!(!no_agent.contains('\u{2014}'));
+
+        let generic_unavail_linux = dispatch_error_message(
             "user presence verification is unavailable on this device",
             true,
         );
-        assert!(missing_linux.contains(LINUX_POLKIT_POLICY_PATH));
-        assert!(missing_linux.contains("agentchatd print-polkit-policy"));
-        assert!(!missing_linux.contains('\u{2014}'));
+        assert!(generic_unavail_linux.contains("pkcheck"));
+        assert!(generic_unavail_linux.contains(&policy_path));
+        assert!(generic_unavail_linux.contains("agentchat doctor"));
+        assert!(!generic_unavail_linux.contains('\u{2014}'));
 
         let missing_other = dispatch_error_message(
             "user presence verification is unavailable on this device",
@@ -902,9 +986,24 @@ mod tests {
         assert!(missing_other.contains("OS confirmation is unavailable"));
         assert!(!missing_other.contains("polkit"));
 
+        let cancelled = dispatch_error_message("user presence verification cancelled", true);
+        assert_eq!(
+            cancelled,
+            "Confirmation was cancelled. Click again if you want to allow this change."
+        );
+
+        let denied = dispatch_error_message("polkit denied the approval", true);
+        assert_eq!(
+            denied,
+            "Confirmation was denied by the system authentication prompt."
+        );
+
         let failed_linux = dispatch_error_message("user presence was not verified", true);
-        assert!(failed_linux.contains("cancelled, denied, or failed"));
+        assert!(failed_linux.contains("OS confirmation did not succeed"));
         assert!(failed_linux.contains("agentchat doctor"));
+
+        let timed_out = dispatch_error_message("daemon request view.dispatch timed out", true);
+        assert!(timed_out.contains("still waiting for a system prompt"));
 
         let stale = dispatch_error_message("stale or forged action token", true);
         assert!(stale.contains("Click again"));

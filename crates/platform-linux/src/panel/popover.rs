@@ -36,6 +36,7 @@ struct RenderKey {
     errors: BTreeMap<HoldId, String>,
     setting_errors: BTreeMap<String, String>,
     panel_error: Option<String>,
+    render_nonce: u64,
     copied: Option<String>,
 }
 
@@ -305,6 +306,7 @@ impl TrayPopover {
             errors,
             setting_errors,
             panel_error: ui.panel_error(),
+            render_nonce: ui.render_nonce(),
             copied: self.copied.borrow().clone(),
         };
         if self.last.borrow().as_ref() == Some(&key) {
