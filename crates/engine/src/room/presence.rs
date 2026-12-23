@@ -21,7 +21,7 @@ use agentchat_policy::{PeerOrigin, SafeLabel};
 use agentchat_ports::EndpointId;
 use agentchat_protocol::{
     BodyKind, CAP_ROOM_PRESENCE_V1, Control, EnvelopeBody, EnvelopeHeader, GrantId, ShareId,
-    SharedSessionId, Timestamp,
+    SharedSessionId, TaskId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +142,7 @@ impl Engine {
         self.persist_parked_memberships().await;
         for grant in &resumed {
             self.send_room_presence(grant, true).await;
+            self.reannounce_room_caps_for_grant(grant).await;
             self.maybe_request_room_history(grant, 0, true).await;
         }
         tracing::info!(
@@ -182,6 +183,7 @@ impl Engine {
             Ok(Some(g)) => Some(g.session),
             _ => None,
         };
+        let mut inbox_moved = false;
         if old_endpoint != *new_endpoint {
             if let Some(sid) = &paired_session
                 && let Ok(Some(mut paired)) = self.inner.store.get_shared_session(sid).await
@@ -211,6 +213,40 @@ impl Engine {
                     && (same_room || (paired_session.is_some() && entry.session == paired_session))
                 {
                     entry.endpoint = Some(new_endpoint.clone());
+                    inbox_moved = true;
+                }
+            }
+            // So do the tickets behind them: only a ticket's own endpoint may `reply`, and answers
+            // to questions asked before the restart must reach the new session. Other shares on
+            // the old endpoint are matched by grant and stay where they are.
+            for t in st.tickets.values_mut() {
+                if t.grant == grant
+                    && t.endpoint.as_ref() == Some(&old_endpoint)
+                    && (t.is_open() || t.can_resume_inbound())
+                {
+                    t.endpoint = Some(new_endpoint.clone());
+                }
+            }
+            let settled: BTreeSet<TaskId> = st
+                .tickets
+                .iter()
+                .filter(|(_, t)| !(t.is_open() || t.can_resume_inbound()))
+                .map(|(task, _)| task.clone())
+                .collect();
+            for (task, t) in &mut st.inbound_tickets {
+                if t.grant == grant
+                    && t.endpoint.as_ref() == Some(&old_endpoint)
+                    && !settled.contains(task)
+                {
+                    t.endpoint = Some(new_endpoint.clone());
+                }
+            }
+            for (task, t) in &mut st.outbound_tickets {
+                if t.grant == grant
+                    && t.endpoint.as_ref() == Some(&old_endpoint)
+                    && !settled.contains(task)
+                {
+                    t.endpoint = Some(new_endpoint.clone());
                 }
             }
             // Requests held for hook proof while the session was down follow it too.
@@ -223,6 +259,8 @@ impl Engine {
         }
         self.persist_rooms().await;
         self.persist_inbox().await;
+        self.persist_inbound_tickets().await;
+        self.persist_outbound_tickets().await;
         let _ = self.persist_pending_hook_proof().await;
         if self.guard_status(new_endpoint).admits_live() {
             self.replay_pending_hook_proof_for_endpoint(new_endpoint)
@@ -233,7 +271,12 @@ impl Engine {
             st.parked_memberships.remove(&grant);
         }
         self.persist_parked_memberships().await;
+        if inbox_moved && self.guard_status(new_endpoint).admits_live() {
+            self.ring_next_live(new_endpoint).await;
+        }
         self.send_room_presence(&grant, true).await;
+        // Skipped while parked. After the presence update, so the host announces the return once.
+        self.reannounce_room_caps_for_grant(&grant).await;
         self.maybe_request_room_history(&grant, 0, true).await;
         self.refresh_sessions_view().await;
 

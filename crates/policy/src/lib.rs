@@ -1260,6 +1260,28 @@ fn deliver(
     InboundVerdict::Deliver(Cleared::mint(delivery, receipt))
 }
 
+/// `true` iff `body` may be delivered under a grant for `grant_session`.
+///
+/// A guest addresses a private group message to the nil session
+/// ([`RoomTag::unroutable_private_session`]), so that a host rolled back to a release without
+/// `room_private_v1` refuses it at G4, before its owner or group can see it. Only a request whose
+/// private tag names this grant's own room may use that address (ICR ROOM-PRIVATE-001).
+#[must_use]
+pub fn grant_covers_target(grant_session: &SharedSessionId, body: &EnvelopeBody) -> bool {
+    match &body.target {
+        None => true,
+        Some(target) if target == grant_session => true,
+        Some(target) if *target == RoomTag::unroutable_private_session() => match &body.kind {
+            BodyKind::Request(req) => req
+                .room
+                .as_ref()
+                .is_some_and(|rt| rt.private.is_some() && rt.session == *grant_session),
+            _ => false,
+        },
+        Some(_) => false,
+    }
+}
+
 /// G4 for requests: the local grant must be active and cover sender, intent, and target.
 fn authorize_request(
     header: &EnvelopeHeader,
@@ -1289,7 +1311,7 @@ fn authorize_request(
     if intent == Intent::Inform && !grant.intents.contains(&Intent::Ask) {
         return Err("g4:intent_not_granted");
     }
-    if body.target.as_ref().is_some_and(|t| t != &grant.session) {
+    if !grant_covers_target(&grant.session, body) {
         return Err("g4:target_mismatch");
     }
     Ok(())
@@ -1727,6 +1749,11 @@ fn evaluate_request(
         clean_req.intent = effective_intent;
     }
     let resolved_target = ctx.grant.map(|g| g.session.clone());
+    // ICR ROOM-PRIVATE-001: G4 accepted the nil address of a private group message. Everything
+    // after this point sees the session it is really for; the signed `body` stays as it was.
+    if clean_body.target == Some(RoomTag::unroutable_private_session()) {
+        clean_body.target = resolved_target.clone();
+    }
 
     if paused {
         return hold(

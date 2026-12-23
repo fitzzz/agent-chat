@@ -18,7 +18,8 @@ use agentchat_policy::{
 use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
     ActionPolicy, BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader,
-    EnvelopeId, GrantId, Intent, ReasonCode, RepoPolicy, SealedEnvelope, StatusUpdate, TaskState,
+    EnvelopeId, GrantId, Intent, ReasonCode, RepoPolicy, RoomTag, SealedEnvelope, StatusUpdate,
+    TaskState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +30,9 @@ use crate::engine::{
 use crate::local::LoopbackEnvelope;
 use crate::origin::OriginEvidence;
 use crate::room::audience::RoomWide;
-use crate::room::private::{PrivateIntake, private_failure_guidance, private_wake_title};
+use crate::room::private::{
+    PrivateIntake, ThreadClaim, private_failure_guidance, private_wake_title,
+};
 use crate::tripwire;
 
 const PENDING_INBOX_INDEX_KEY: &str = "agentchat/pending-inbox-index";
@@ -1081,7 +1084,7 @@ impl Engine {
         body: &EnvelopeBody,
     ) -> Option<GrantSnapshot> {
         let mut g = self.inner.store.grant(grant).await.ok()??;
-        if body.target.as_ref().is_some_and(|t| t != &g.session) {
+        if !agentchat_policy::grant_covers_target(&g.session, body) {
             return None;
         }
         let session = self
@@ -1388,9 +1391,7 @@ impl Engine {
             let matches_stored = stored.peer == header.from
                 && stored.grant == header.grant
                 && stored.thread == body.thread
-                && stored.session.as_ref().is_none_or(|expected| {
-                    body.target.as_ref().is_none_or(|actual| actual == expected)
-                });
+                && response_target_matches(stored.session.as_ref(), &stored.room, body);
             if !matches_stored {
                 return;
             }
@@ -1697,26 +1698,36 @@ impl Engine {
                 // reason is host-personal (`AskMeFirstMode` or `LiveConfinementUnavailable`, NOT
                 // `Paused`/`SensitiveContent`), relay to co-members immediately and hold/record
                 // ONLY the host's local copy!
-                let decouple_hub_transit = matches!(
-                    held.get().reason,
-                    agentchat_policy::HoldReason::AskMeFirstMode
-                        | agentchat_policy::HoldReason::LiveConfinementUnavailable
-                ) && match &held.get().body.kind {
-                    BodyKind::Request(req) => req.room.as_ref().is_some_and(|rt| {
-                        let me = self.me();
-                        let is_hub_member =
-                            self.state().host_rooms.get(&rt.session).is_some_and(|hr| {
-                                hr.active && hr.members.contains_key(&header.grant)
-                            });
-                        let is_host_directed = rt.reply_expected
-                            && (rt.to_sessions.first() == Some(&rt.session)
-                                || (rt.to_sessions.is_empty()
-                                    && rt.to.len() == 1
-                                    && rt.to[0] == me.participant));
-                        is_hub_member && !is_host_directed
-                    }),
-                    _ => false,
-                };
+                // A private message to this host's own session is not transit: it takes the normal
+                // hold and hook-proof paths below. `gate_private_transit` already released the
+                // private messages this host only relays.
+                let decouple_hub_transit = private_intake.is_none()
+                    && matches!(
+                        held.get().reason,
+                        agentchat_policy::HoldReason::AskMeFirstMode
+                            | agentchat_policy::HoldReason::LiveConfinementUnavailable
+                    )
+                    && match &held.get().body.kind {
+                        BodyKind::Request(req) => req.room.as_ref().is_some_and(|rt| {
+                            let me = self.me();
+                            let is_hub_member =
+                                self.state().host_rooms.get(&rt.session).is_some_and(|hr| {
+                                    hr.active && hr.members.contains_key(&header.grant)
+                                });
+                            let is_host_directed = rt.private.as_ref().map_or_else(
+                                || {
+                                    rt.reply_expected
+                                        && (rt.to_sessions.first() == Some(&rt.session)
+                                            || (rt.to_sessions.is_empty()
+                                                && rt.to.len() == 1
+                                                && rt.to[0] == me.participant))
+                                },
+                                |p| p.peer == rt.session,
+                            );
+                            is_hub_member && !is_host_directed
+                        }),
+                        _ => false,
+                    };
                 if decouple_hub_transit
                     && let Some(delivery) = agentchat_policy::release(
                         held.clone(),
@@ -1875,7 +1886,9 @@ impl Engine {
                         None,
                         0,
                         Some(&header.from),
-                        body.target.as_ref(),
+                        body.target
+                            .as_ref()
+                            .filter(|t| **t != RoomTag::unroutable_private_session()),
                     );
                 }
             }
@@ -1960,11 +1973,18 @@ impl Engine {
         {
             return;
         }
-        let private_meta = req
+        let private = req
             .room
             .as_ref()
-            .and_then(|rt| self.private_inbound(&header.from, &header.grant, rt))
-            .map(|p| p.ticket_meta());
+            .and_then(|rt| self.private_inbound(&header.from, &header.grant, rt));
+        // Held, automatically answered, and live messages all claim their thread here, so a later
+        // public post cannot reuse it.
+        if let Some(p) = &private
+            && self.record_private_thread(&body.thread, &p.room) == ThreadClaim::Added
+        {
+            self.persist_rooms().await;
+        }
+        let private_meta = private.map(|p| p.ticket_meta());
         let verified_room = req
             .room
             .as_ref()
@@ -2364,9 +2384,6 @@ impl Engine {
                 host_addr,
             )
         });
-        if let Some(p) = &private_info {
-            room_needs_persist = self.record_private_thread(&d.body.thread, &p.room);
-        }
         let private_room = private_info.map(|p| p.room);
         if room_needs_persist {
             self.persist_rooms().await;
@@ -2619,7 +2636,7 @@ impl Engine {
         true
     }
 
-    async fn on_reply(
+    pub(crate) async fn on_reply(
         &self,
         header: &EnvelopeHeader,
         delivery: &Cleared<InboundDelivery>,
@@ -2639,6 +2656,19 @@ impl Engine {
         let Some(matched_ticket) = matched_ticket else {
             return true;
         };
+        // ICR ROOM-PRIVATE-001: this ticket only ever stood for a relay between two guests, and
+        // the relay is gone. The answer was never meant for this host's agent. (Its own asks,
+        // including ones from a terminal without a session, have a stored outbound ticket.)
+        if matched_ticket.endpoint.is_none()
+            && matched_ticket
+                .room
+                .private_room
+                .as_ref()
+                .is_some_and(|p| p.host == self.me())
+            && !self.state().outbound_tickets.contains_key(&task)
+        {
+            return true;
+        }
 
         // `T-19`: Guest rollback self-healing — if the host rolled back to `v0.127` and answered
         // an outbound `reply_optional` group broadcast with a `Reply`, forget `GuestRoom` and
@@ -2997,7 +3027,11 @@ impl Engine {
                         && status.state == TaskState::Rejected
                         && matches!(
                             status.reason,
-                            Some(ReasonCode::Unavailable | ReasonCode::PolicyDenied)
+                            Some(
+                                ReasonCode::Unavailable
+                                    | ReasonCode::PolicyDenied
+                                    | ReasonCode::NotAuthorized
+                            )
                         );
                     (true, is_terminal, wake, recheck_caps)
                 }
@@ -3150,7 +3184,23 @@ impl Engine {
                 continue;
             };
             let (sender_keys, evidence) = if header.from == me {
-                let Some(ev) = entry.origin_evidence.clone() else {
+                // Room traffic is stored without evidence so that it is never shown as the
+                // user's own. Policy still needs to know which local session sent it.
+                let from_pair = || {
+                    let pair = self.local_pair_by_grant(&header.grant)?;
+                    let from_endpoint = if header.grant == pair.grant_b_to_a {
+                        pair.ep_b
+                    } else {
+                        pair.ep_a
+                    };
+                    Some(OriginEvidence::LocalLoopback {
+                        grant: header.grant.clone(),
+                        from_endpoint,
+                    })
+                };
+                let Some(ev) = entry.origin_evidence.clone().or_else(from_pair) else {
+                    // The two local sessions were disconnected, which already settled the asker.
+                    self.close_expired_pending_hook_proof(&entry).await;
                     continue;
                 };
                 (self.public_keys(), ev)
@@ -3255,8 +3305,19 @@ fn ticket_matches_response(t: &Ticket, header: &EnvelopeHeader, body: &EnvelopeB
         && t.peer == header.from
         && t.grant == header.grant
         && t.thread == body.thread
-        && t.session
-            .as_ref()
-            .is_none_or(|expected| body.target.as_ref().is_none_or(|actual| actual == expected))
+        && response_target_matches(t.session.as_ref(), &t.room, body)
         && t.is_open()
+}
+
+/// A response names the session the request went to. A host that refuses a private group message
+/// echoes the nil address it carried (ICR ROOM-PRIVATE-001), so private tickets accept that too.
+fn response_target_matches(
+    expected: Option<&agentchat_protocol::SharedSessionId>,
+    room: &crate::room::RoomTicketMeta,
+    body: &EnvelopeBody,
+) -> bool {
+    let (Some(expected), Some(actual)) = (expected, &body.target) else {
+        return true;
+    };
+    actual == expected || (room.is_private() && *actual == RoomTag::unroutable_private_session())
 }

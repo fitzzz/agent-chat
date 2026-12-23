@@ -628,6 +628,29 @@ impl Engine {
             }
         };
         let is_hub_transit_hold = is_hub_room_hold && !is_host_local_room_hold;
+        // Approving a transit hold normally only relays it. One addressed to this host's own
+        // session starts a live turn here, so it must wait its turn like any other approval.
+        let targets_host_session = is_hub_transit_hold && {
+            let h = entry.held.get();
+            match &h.body.kind {
+                BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| match &rt.private {
+                    // Compared with the room found through the grant: a restored hold masks
+                    // `rt.session`.
+                    Some(p) => self
+                        .private_inbound(&h.from, &h.grant, rt)
+                        .is_some_and(|info| p.peer == info.room.session),
+                    None => {
+                        rt.reply_expected
+                            && (rt.to_sessions.first() == Some(&rt.session)
+                                || (rt.to_sessions.is_empty()
+                                    && rt.to.len() == 1
+                                    && rt.to[0] == self.me().participant))
+                    }
+                }),
+                _ => false,
+            }
+        };
+        let starts_live_turn = !is_hub_transit_hold || targets_host_session;
         // `T-40` (`NEON-020`): Reject `AllowActionForSession` on group holds BEFORE calling
         // `validate_session_action_policy` or `UserPresence::verify`.
         if decision == OwnerDecision::AllowActionForSession
@@ -646,7 +669,7 @@ impl Engine {
             // Serialize overlapping live approvals (both tainted leases and active/reserved
             // automatic confined turns, ES-34) per endpoint BEFORE verifying presence or taking
             // the hold so the hold stays intact if another live turn is still active.
-            if !is_hub_transit_hold
+            if starts_live_turn
                 && let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
                 && self.endpoint_has_active_live_turn(&record.endpoint)
@@ -716,7 +739,7 @@ impl Engine {
             // a single `self.state()` lock BEFORE calling `store.hold_take(hold)` so two
             // concurrent live approvals for different holds on the same endpoint can NEVER both
             // delete their holds from SQLite.
-            if !is_hub_transit_hold
+            if starts_live_turn
                 && let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
             {
@@ -1119,6 +1142,7 @@ impl Engine {
             BodyKind::Request(r) => agentchat_policy::canonical_request_intent(r.intent),
             _ => Intent::Ask,
         };
+        let private_title = private_info.as_ref().map(|p| private_wake_title(&p.title));
         let private_room = private_info.map(|p| p.room);
         let is_room = room_session_opt.is_some() || private_room.is_some();
         let stored_ticket = {
@@ -1264,7 +1288,8 @@ impl Engine {
             Some(&d.from),
             Some(&session_id),
         );
-        let safe_title = sanitize_label(&record.title, MAX_LABEL_CHARS, "a shared session");
+        let safe_title = private_title
+            .unwrap_or_else(|| sanitize_label(&record.title, MAX_LABEL_CHARS, "a shared session"));
         let Some(bell) = build_doorbell(&delivery, &from_display, &safe_title) else {
             return Err(EngineError::Internal("doorbell refused".to_string()));
         };

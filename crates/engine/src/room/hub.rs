@@ -1631,6 +1631,7 @@ impl Engine {
                 host: self.me(),
                 session: spec.room.session.clone(),
                 peer_session: peer.clone(),
+                self_session: Some(spec.room.session.clone()),
             });
         let is_private = private_room.is_some();
         let (room_session, room_host) = if is_private {
@@ -2105,19 +2106,28 @@ impl Engine {
                 | TaskState::DeliveryUncertain
         );
 
-        // `AC134-08`: Persist `pending_terminal` strictly BEFORE committing `task_set` terminal
-        // so a crash between `task_set` and relay persistence never drops the bridge permanently!
+        // The outcome is already decided and on its way to the asker.
+        if bridge.pending_terminal.is_some() {
+            return Some(true);
+        }
         if is_terminal && !bridge.legacy_broadcast {
-            {
-                let mut st = self.state();
-                if let Some(b) = st.relay_mut(hub_task) {
-                    b.pending_terminal = Some((status.state, status.reason));
-                }
-            }
-            self.persist_relays_of(&bridge).await;
+            let closed = self
+                .state()
+                .mark_relay_terminal(hub_task, status.state, status.reason);
+            let settled = match closed {
+                Some(bridge) => self.settle_closed_relay(&bridge).await,
+                None => true,
+            };
+            self.bump();
+            return Some(settled);
         }
 
-        self.set_ticket_state(hub_task, status.state, status.reason);
+        if is_terminal {
+            self.state()
+                .close_relay(hub_task, status.state, status.reason);
+        } else {
+            self.set_ticket_state(hub_task, status.state, status.reason);
+        }
         // Open private relays never get a store row (see `hub_relay_private_to_member`).
         if is_terminal || !bridge.private {
             let _ = self
@@ -2128,25 +2138,9 @@ impl Engine {
         }
 
         if is_terminal {
-            if bridge.legacy_broadcast {
-                self.state().room_relays.remove(hub_task);
-                self.persist_room_relays().await;
-                if bridge.asker_device == self.me() {
-                    self.remove_local_task_bridge(&bridge.asker_task).await;
-                }
-            } else {
-                let settled = self
-                    .forward_bridge_terminal_status(&bridge, status.state, status.reason)
-                    .await;
-                if !settled {
-                    self.bump();
-                    return Some(false);
-                }
-                self.state().remove_relay(hub_task);
-                self.persist_relays_of(&bridge).await;
-                if status.state != TaskState::Completed {
-                    self.settle_bridge_failure(&bridge).await;
-                }
+            self.persist_relays_of(&bridge).await;
+            if bridge.asker_device == self.me() {
+                self.remove_local_task_bridge(&bridge.asker_task).await;
             }
         } else if !bridge.legacy_broadcast {
             let _ = self
@@ -2219,55 +2213,62 @@ impl Engine {
         state: TaskState,
         reason: ReasonCode,
     ) {
-        let bridge = {
+        let (legacy, bridge) = {
             let mut st = self.state();
-            let Some(b) = st.relay_mut(hub_task) else {
-                return;
+            let legacy = st.relay(hub_task).is_some_and(|b| b.legacy_broadcast);
+            let bridge = if legacy {
+                st.close_relay(hub_task, state, Some(reason))
+            } else {
+                st.mark_relay_terminal(hub_task, state, Some(reason))
             };
-            b.pending_terminal = Some((state, Some(reason)));
-            b.clone()
+            (legacy, bridge)
         };
-        self.persist_relays_of(&bridge).await;
-        self.set_ticket_state(hub_task, state, Some(reason));
-        let _ = self
-            .inner
-            .store
-            .task_set(hub_task, state, Some(reason), None)
-            .await;
-        if bridge.legacy_broadcast {
-            self.state().room_relays.remove(hub_task);
-            self.persist_room_relays().await;
+        let Some(bridge) = bridge else {
+            return;
+        };
+        if legacy {
+            self.finish_closed_relays(&[bridge], state, reason).await;
         } else {
-            let settled = self
-                .forward_bridge_terminal_status(&bridge, state, Some(reason))
-                .await;
-            if settled {
-                self.state().remove_relay(hub_task);
-                self.persist_relays_of(&bridge).await;
-                self.settle_bridge_failure(&bridge).await;
-            }
+            self.settle_closed_relay(&bridge).await;
         }
     }
 
-    pub(crate) async fn fail_room_relays_for_grant(&self, grant: &GrantId, reason: ReasonCode) {
-        let bridges: Vec<RoomRelayBridge> = {
-            let mut st = self.state();
-            let keys: Vec<TaskId> = st
-                .relays()
-                .filter(|(_, b)| {
-                    b.target_grant == *grant
-                        || b.asker_grant == *grant
-                        || b.target_send_grant.as_ref() == Some(grant)
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| st.remove_relay(&k))
-                .collect()
+    /// Reports the outcome of a relay closed by `State::mark_relay_terminal` to its asker, and
+    /// removes the bridge once that report is durably queued. Returns `false` when it is not;
+    /// `resume_pending_room_relays` then retries, also after a restart.
+    pub(crate) async fn settle_closed_relay(&self, bridge: &RoomRelayBridge) -> bool {
+        let Some((state, reason)) = bridge.pending_terminal else {
+            return true;
         };
-        if bridges.is_empty() {
-            return;
+        // `AC134-08`: Persist `pending_terminal` strictly BEFORE committing `task_set` terminal
+        // so a crash between `task_set` and relay persistence never drops the bridge permanently!
+        self.persist_relays_of(bridge).await;
+        let _ = self
+            .inner
+            .store
+            .task_set(&bridge.hub_task, state, reason, None)
+            .await;
+        if !self
+            .forward_bridge_terminal_status(bridge, state, reason)
+            .await
+        {
+            return false;
         }
+        self.state().close_relay(&bridge.hub_task, state, reason);
+        self.persist_relays_of(bridge).await;
+        if state != TaskState::Completed {
+            self.settle_bridge_failure(bridge).await;
+        }
+        true
+    }
+
+    /// Persists relays already removed by `State::close_relay` whose asker needs no report.
+    async fn finish_closed_relays(
+        &self,
+        bridges: &[RoomRelayBridge],
+        state: TaskState,
+        reason: ReasonCode,
+    ) {
         for b in [true, false]
             .into_iter()
             .filter_map(|private| bridges.iter().find(|b| b.private == private))
@@ -2275,19 +2276,52 @@ impl Engine {
             self.persist_relays_of(b).await;
         }
         for b in bridges {
-            self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
             let _ = self
                 .inner
                 .store
-                .task_set(&b.hub_task, TaskState::Rejected, Some(reason), None)
+                .task_set(&b.hub_task, state, Some(reason), None)
                 .await;
-            if !b.legacy_broadcast
-                && (b.target_grant == *grant || b.target_send_grant.as_ref() == Some(grant))
-            {
-                self.forward_bridge_terminal_status(&b, TaskState::Rejected, Some(reason))
-                    .await;
-                self.settle_bridge_failure(&b).await;
+        }
+        if !bridges.is_empty() {
+            self.bump();
+        }
+    }
+
+    /// A member left. Relays it asked for are dropped; the askers of relays it had to answer are
+    /// told. Every matching hub ticket closes in the same step, so a reply that already passed
+    /// policy finds neither a bridge nor an open ticket of the host's own.
+    pub(crate) async fn fail_room_relays_for_grant(&self, grant: &GrantId, reason: ReasonCode) {
+        let (dropped, target_left) = {
+            let mut st = self.state();
+            let matching: Vec<(TaskId, bool)> = st
+                .relays()
+                .filter_map(|(k, b)| {
+                    let asker_left = b.asker_grant == *grant;
+                    let target_left =
+                        b.target_grant == *grant || b.target_send_grant.as_ref() == Some(grant);
+                    (asker_left || target_left)
+                        .then(|| (k.clone(), !asker_left && !b.legacy_broadcast))
+                })
+                .collect();
+            let mut dropped = Vec::new();
+            let mut target_left = Vec::new();
+            for (task, tell_asker) in matching {
+                if tell_asker {
+                    target_left.extend(st.mark_relay_terminal(
+                        &task,
+                        TaskState::Rejected,
+                        Some(reason),
+                    ));
+                } else {
+                    dropped.extend(st.close_relay(&task, TaskState::Rejected, Some(reason)));
+                }
             }
+            (dropped, target_left)
+        };
+        self.finish_closed_relays(&dropped, TaskState::Rejected, reason)
+            .await;
+        for bridge in &target_left {
+            self.settle_closed_relay(bridge).await;
         }
     }
 
@@ -2304,26 +2338,11 @@ impl Engine {
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
-                .filter_map(|k| st.remove_relay(&k))
+                .filter_map(|k| st.close_relay(&k, TaskState::Rejected, Some(reason)))
                 .collect()
         };
-        if bridges.is_empty() {
-            return;
-        }
-        for b in [true, false]
-            .into_iter()
-            .filter_map(|private| bridges.iter().find(|b| b.private == private))
-        {
-            self.persist_relays_of(b).await;
-        }
-        for b in bridges {
-            self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
-            let _ = self
-                .inner
-                .store
-                .task_set(&b.hub_task, TaskState::Rejected, Some(reason), None)
-                .await;
-        }
+        self.finish_closed_relays(&bridges, TaskState::Rejected, reason)
+            .await;
     }
 
     /// Releases bystanders' quiet ride-alongs with a brief static notice when a host-directed
@@ -2459,16 +2478,22 @@ impl Engine {
             return None;
         };
 
+        // The relay already ended (the member left, or it expired) and its asker is being told.
+        // Never let the late answer fall through to the host's own inbox.
+        if bridge.pending_terminal.is_some() {
+            return Some(true);
+        }
+
         let Some(room_snapshot) = self.state().host_rooms.get(&bridge.room_session).cloned() else {
-            self.state().remove_relay(task);
+            self.state()
+                .close_relay(task, TaskState::Rejected, Some(ReasonCode::Unavailable));
             self.persist_relays_of(&bridge).await;
             return Some(true);
         };
 
         if bridge.legacy_broadcast {
-            self.state().remove_relay(task);
+            self.state().close_relay(task, TaskState::Completed, None);
             self.persist_relays_of(&bridge).await;
-            self.set_ticket_state(task, TaskState::Completed, None);
             let _ = self
                 .inner
                 .store
@@ -2517,9 +2542,8 @@ impl Engine {
         {
             Ok(SendOutcome::Sent { envelope, .. }) => {
                 // Remove bridge and complete `hub_task` ONLY AFTER `send_body` succeeds (`T-07`).
-                self.state().remove_relay(task);
+                self.state().close_relay(task, TaskState::Completed, None);
                 self.persist_relays_of(&bridge).await;
-                self.set_ticket_state(task, TaskState::Completed, None);
                 let _ = self
                     .inner
                     .store
@@ -2530,41 +2554,17 @@ impl Engine {
                 }
                 envelope
             }
-            Ok(SendOutcome::Held { .. }) => {
-                self.state().remove_relay(task);
-                self.persist_relays_of(&bridge).await;
-                self.set_ticket_state(task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
-                let _ = self
-                    .inner
-                    .store
-                    .task_set(
-                        task,
-                        TaskState::Rejected,
-                        Some(ReasonCode::HeldForOwner),
-                        None,
-                    )
-                    .await;
-                self.forward_bridge_terminal_status(
-                    &bridge,
-                    TaskState::Rejected,
-                    Some(ReasonCode::HeldForOwner),
-                )
-                .await;
-                self.settle_bridge_failure(&bridge).await;
-                return Some(true);
-            }
-            Ok(SendOutcome::Blocked(code)) => {
-                self.state().remove_relay(task);
-                self.persist_relays_of(&bridge).await;
-                self.set_ticket_state(task, TaskState::Rejected, Some(code));
-                let _ = self
-                    .inner
-                    .store
-                    .task_set(task, TaskState::Rejected, Some(code), None)
-                    .await;
-                self.forward_bridge_terminal_status(&bridge, TaskState::Rejected, Some(code))
-                    .await;
-                self.settle_bridge_failure(&bridge).await;
+            Ok(outcome @ (SendOutcome::Held { .. } | SendOutcome::Blocked(_))) => {
+                let code = match outcome {
+                    SendOutcome::Blocked(code) => code,
+                    _ => ReasonCode::HeldForOwner,
+                };
+                let closed =
+                    self.state()
+                        .mark_relay_terminal(task, TaskState::Rejected, Some(code));
+                if let Some(bridge) = closed {
+                    self.settle_closed_relay(&bridge).await;
+                }
                 return Some(true);
             }
             Err(_) => {

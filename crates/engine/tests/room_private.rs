@@ -38,8 +38,8 @@ use agentchat_ports::{
 use agentchat_protocol::{
     AnsweringMode, BodyKind, CAP_ROOM_HISTORY_V1, CAP_TTL_7D_V1, CipherSuite, Control,
     EnvelopeBody, EnvelopeHeader, EnvelopeId, GrantId, Intent, PROTOCOL_VERSION, ParticipantId,
-    ReasonCode, Request, RoomPrivate, RoomTag, SharedSessionId, StatusUpdate, TaskId, TaskState,
-    ThreadId, Timestamp,
+    ReasonCode, RepoPolicy, Request, RoomPrivate, RoomTag, SharedSessionId, StatusUpdate, TaskId,
+    TaskState, ThreadId, Timestamp,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -737,6 +737,124 @@ async fn announce_guest_caps(g: &Group, guest: &Node, caps: Vec<String>) {
     .await;
 }
 
+/// Capability announcements `from` sent `to`.
+fn connects(from: &Node, to: &Node) -> usize {
+    wire(from, to)
+        .iter()
+        .filter(|b| matches!(b.kind, BodyKind::Control(Control::SessionConnect { .. })))
+        .count()
+}
+
+/// Everything unread at `node`, for any of its sessions, without marking it read.
+fn unread(node: &Node) -> Vec<InboxItem> {
+    let mut tty = Caller::human(ClientKind::Cli);
+    tty.tty = true;
+    node.engine.inbox(&tty, &InboxParams::default()).items
+}
+
+async fn ask_with_budget(node: &Node, caller: &Caller, peer: &str, budget: u16) -> AskResult {
+    let mut params = ask(peer, &format!("{} to {peer}", node.name), 0);
+    params.turn_budget = Some(budget);
+    node.engine.ask(caller, params).await.unwrap()
+}
+
+async fn decide(
+    node: &Node,
+    decision: OwnerDecision,
+) -> Result<agentchat_engine::holds::DecideOutcome, agentchat_engine::EngineError> {
+    let (hold, _, _) = node.engine.pending_holds().pop().unwrap();
+    node.engine
+        .decide(
+            &Caller::human(ClientKind::Shell),
+            &hold,
+            decision,
+            None,
+            None,
+        )
+        .await
+}
+
+async fn held(node: &Node) {
+    until(3_000, "hold", async || {
+        node.engine.pending_holds().len() == 1
+    })
+    .await;
+}
+
+/// A group whose host computer also runs a second session (`fitz-worker`) that joined it, plus one
+/// remote guest.
+struct Family {
+    world: World,
+    h: Node,
+    a: Node,
+    sibling: Caller,
+}
+
+impl Family {
+    async fn new() -> Self {
+        let world = World::new();
+        let h = member_node(&world, "fitz", "Fitz", live_cfg()).await;
+        let a = member_node(&world, "ann", "Ann", live_cfg()).await;
+        let ep2 = h.endpoints.add_endpoint("ep-fitz-2", "fitz-worker");
+        hook_ep(&h, &ep2, "SessionStart", json!({})).await;
+        let sibling = shim_ep(ep2);
+        let url = h
+            .engine
+            .share_session(
+                &shim(&h),
+                ShareSessionParams {
+                    for_participant: None,
+                    title: Some(TITLE.into()),
+                    mode: Some(AnsweringMode::LiveReadOnly),
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+            )
+            .await
+            .unwrap()
+            .share_url;
+        a.engine.connect_share(&shim(&a), &url).await.unwrap();
+        let joined = h.engine.connect_share(&sibling, &url).await.unwrap();
+        assert_eq!(joined.group_private_messages, Some(true));
+        assert!(joined.members.iter().all(|m| m.private_capable));
+        until(3_000, "roster", async || {
+            group_chat(&a).await.is_some_and(|g| g.members.len() == 3)
+        })
+        .await;
+        quiesce(&[&h, &a]).await;
+        for (node, caller) in [(&h, shim(&h)), (&h, sibling.clone()), (&a, shim(&a))] {
+            while !take_inbox(node, &caller).await.items.is_empty() {}
+        }
+        Self {
+            world,
+            h,
+            a,
+            sibling,
+        }
+    }
+
+    /// Both sessions on the host computer run a hook again.
+    async fn prove_hooks(&self) {
+        prove_hook(&self.h).await;
+        let ep = self.sibling.endpoint.clone().unwrap();
+        hook_ep(&self.h, &ep, "SessionStart", json!({})).await;
+    }
+}
+
+async fn reply_as(node: &Node, caller: &Caller, ticket: &TaskId, text: &str) -> ReplyResult {
+    node.engine
+        .reply(
+            caller,
+            ReplyParams {
+                ticket: ticket.clone(),
+                text: text.into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap()
+}
+
 // =================================================================================================
 // Zero-leak canaries
 // =================================================================================================
@@ -1160,7 +1278,11 @@ async fn old_host_is_refused_locally_until_it_upgrades() {
     })
     .await;
     quiesce(&g.nodes()).await;
-    let before = g.a.link.sent.lock().unwrap().len();
+    let connects = |g: &Group| connects(&g.a, &g.h);
+    let connects_before = connects(&g);
+    let asked = requests(&g.wire(&g.a, &g.h)).len();
+    // The real host would answer the re-check with its current capabilities at once.
+    g.world.net.set_offline(&g.h.addr, true);
     for peer in ["private:Kris", "private:Fitz"] {
         let refused = send(&g.a, peer, "must not leave").await;
         assert_eq!(refused.state, TaskState::Rejected);
@@ -1172,28 +1294,18 @@ async fn old_host_is_refused_locally_until_it_upgrades() {
         );
     }
     assert_eq!(
-        g.a.link.sent.lock().unwrap().len(),
-        before,
-        "nothing may be sealed for a host that cannot keep it private"
+        requests(&g.wire(&g.a, &g.h)).len(),
+        asked,
+        "no message may be sealed for a host that cannot keep it private"
     );
+    g.assert_only_reached("must not leave", &[]);
+    assert_eq!(connects(&g), connects_before + 1, "one re-check, not two");
 
-    // The host upgrades after the guest: its next roster announcement re-enables private messages
-    // without a new invite, and the guest re-announces its own capabilities in return.
-    let connects = |g: &Group| {
-        g.wire(&g.a, &g.h)
-            .iter()
-            .filter(|b| {
-                matches!(&b.kind, BodyKind::Control(Control::SessionConnect { caps, .. })
-                    if caps.iter().any(|c| c == CAP_ROOM_PRIVATE_V1))
-            })
-            .count()
-    };
-    let connects_before = connects(&g);
-    let mut caps = v142_caps();
-    caps.push(CAP_ROOM_PRIVATE_V1.to_string());
-    announce_host_caps(&g, &g.a, caps).await;
-    until(3_000, "upgraded host caps", async || {
-        group_chat(&g.a).await.unwrap().private_messages && connects(&g) > connects_before
+    // Once the host answers, private messages work again without a new invite. The answer carries
+    // a capability this guest did not know of, but the host has just heard from it.
+    g.world.net.set_offline(&g.h.addr, false);
+    until(3_000, "current host caps", async || {
+        group_chat(&g.a).await.unwrap().private_messages
     })
     .await;
     quiesce(&g.nodes()).await;
@@ -1621,6 +1733,42 @@ async fn returning_member_catches_up_on_private_messages_and_replay_never_shows_
     assert!(replays.iter().all(|e| e.seq == 1), "{replays:?}");
     assert_eq!(g.c.engine.doctor().await.group_seq_gaps, 0);
 
+    // A full replay from the start really contains the public post, and nothing private.
+    let room = g.host_session().await;
+    let request = Control::RoomHistoryRequest {
+        grant: g.grant_of(&g.c).await,
+        session: room.clone(),
+        after_seq: 0,
+        limit: 0,
+        epoch: 0,
+    };
+    let replay = async || {
+        g.wire(&g.h, &g.c)
+            .into_iter()
+            .filter_map(|b| match b.kind {
+                BodyKind::Control(Control::RoomHistoryReplay { entries, .. }) => Some(entries),
+                _ => None,
+            })
+            .rfind(|entries| entries.iter().any(|e| e.text == "public while away"))
+    };
+    inject(
+        &g.world,
+        &g.c,
+        &g.h,
+        &g.grant_of(&g.c).await,
+        body(&room, BodyKind::Control(request)),
+    )
+    .await;
+    until(3_000, "a replay with the public post", async || {
+        replay().await.is_some()
+    })
+    .await;
+    let entries = replay().await.unwrap();
+    assert!(
+        entries.iter().all(|e| !e.text.contains("private")),
+        "{entries:?}"
+    );
+
     // B returns in a brand-new session; its queued private messages move with the membership.
     let fresh = EndpointId("ep_kris_restarted_terminal".into());
     hook_ep(&g.b, &fresh, "SessionStart", json!({})).await;
@@ -2008,53 +2156,9 @@ async fn private_threads_are_per_pair_and_identical_texts_are_not_loops() {
 
 #[tokio::test]
 async fn same_computer_sibling_gets_private_messages_by_exact_session() {
-    let world = World::new();
-    let h = member_node(&world, "fitz", "Fitz", live_cfg()).await;
-    let a = member_node(&world, "ann", "Ann", live_cfg()).await;
-    let ep2 = h.endpoints.add_endpoint("ep-fitz-2", "fitz-worker");
-    hook_ep(&h, &ep2, "SessionStart", json!({})).await;
-    let sibling = shim_ep(ep2);
-    let url = h
-        .engine
-        .share_session(
-            &shim(&h),
-            ShareSessionParams {
-                for_participant: None,
-                title: Some(TITLE.into()),
-                mode: Some(AnsweringMode::LiveReadOnly),
-                shared_paths: vec![],
-                ttl_s: None,
-            },
-        )
-        .await
-        .unwrap()
-        .share_url;
-    a.engine.connect_share(&shim(&a), &url).await.unwrap();
-    let joined = h.engine.connect_share(&sibling, &url).await.unwrap();
-    assert_eq!(joined.group_private_messages, Some(true));
-    assert!(joined.members.iter().all(|m| m.private_capable));
-    until(3_000, "roster", async || {
-        group_chat(&a).await.is_some_and(|g| g.members.len() == 3)
-    })
-    .await;
-    quiesce(&[&h, &a]).await;
-    for (node, caller) in [(&h, shim(&h)), (&h, sibling.clone()), (&a, shim(&a))] {
-        while !take_inbox(node, &caller).await.items.is_empty() {}
-    }
+    let Family { h, a, sibling, .. } = Family::new().await;
     let h_inbox = async || take_inbox(&h, &shim(&h)).await.items;
-    let reply = async |node: &Node, caller: &Caller, ticket: &TaskId, text: &str| {
-        node.engine
-            .reply(
-                caller,
-                ReplyParams {
-                    ticket: ticket.clone(),
-                    text: text.into(),
-                    refs: vec![],
-                },
-            )
-            .await
-            .unwrap()
-    };
+    let reply = reply_as;
 
     // Remote guest -> sibling: the host's own session, on the same computer, sees nothing.
     let sent = send(&a, "private:fitz/fitz-worker", "for the worker").await;
@@ -2159,4 +2263,672 @@ async fn two_party_group_link_is_already_private_once_the_host_proves_support() 
             .contains(guidance::GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE),
         "{err}"
     );
+}
+
+// =================================================================================================
+// Owner approval, hook proof, and busy hosts
+// =================================================================================================
+
+/// The owner's approval applies to a private message exactly as to a 1:1 one: one approval card,
+/// no wake, nothing in the agent's inbox, and no automatic answer.
+async fn assert_held_for_owner(session_mode: AnsweringMode, disable_auto_answer: bool) {
+    let mut cfg = live_cfg();
+    if disable_auto_answer {
+        cfg.repo_opener = Some(Arc::new(|_session| {
+            Ok(RepoAccess {
+                reader: Arc::new(SrcOnlyRepo),
+                policy: Some(RepoPolicy {
+                    disable_auto_answer: true,
+                    ..RepoPolicy::default()
+                }),
+            })
+        }));
+    }
+    let g = Group::with_host_cfg(cfg).await;
+    // Written directly: `set_mode` refuses automatic modes under `disable_auto_answer`.
+    let sid = g.host_session().await;
+    let mut session = g.h.store.get_shared_session(&sid).await.unwrap().unwrap();
+    session.mode = session_mode;
+    g.h.store.put_shared_session(&session).await.unwrap();
+    if !disable_auto_answer {
+        let mut grant =
+            g.h.store
+                .grant(&g.grant_of(&g.a).await)
+                .await
+                .unwrap()
+                .unwrap();
+        grant.mode = AnsweringMode::AskMeFirst;
+        g.h.store.put_grant(&grant).await.unwrap();
+    }
+    let (h0, b0, c0) = (g.seen(&g.h), g.seen(&g.b), g.seen(&g.c));
+    let sent = send(&g.a, "private:Fitz", "What does src/lib.rs export?").await;
+    held(&g.h).await;
+    quiesce(&g.nodes()).await;
+    let h1 = g.seen(&g.h);
+    let label = format!("{session_mode:?} disable_auto_answer={disable_auto_answer}");
+    assert_eq!(h1.holds, 1, "{label}");
+    assert_eq!((h1.rings, h1.inbox), (h0.rings, h0.inbox), "{label}");
+    assert_eq!(g.h.m1.calls(), 0, "{label}");
+    assert!(
+        g.a.engine
+            .ticket(&sent.ticket)
+            .unwrap()
+            .reply_text
+            .is_none()
+    );
+
+    decide(&g.h, OwnerDecision::ApproveLive).await.unwrap();
+    let (_, item) = receive(&g.h, "What does src/lib.rs export?").await;
+    assert!(item.private);
+    answer(&g.h, &item.ticket, "approved").await;
+    assert!(receive(&g.a, "approved").await.1.private);
+    assert_eq!(g.h.m1.calls(), 0, "{label}");
+    quiesce(&g.nodes()).await;
+    assert_eq!((g.seen(&g.b), g.seen(&g.c)), (b0, c0), "{label}");
+}
+
+#[tokio::test]
+async fn private_ask_waits_for_the_owner_in_every_session_mode() {
+    tokio::join!(
+        assert_held_for_owner(AnsweringMode::LiveReadOnly, false),
+        assert_held_for_owner(AnsweringMode::SharedContextOnly, false),
+        assert_held_for_owner(AnsweringMode::LiveReadOnly, true),
+        assert_held_for_owner(AnsweringMode::SharedContextOnly, true),
+    );
+}
+
+#[tokio::test]
+async fn private_ask_before_the_first_hook_is_delivered_once_after_it() {
+    for restart_while_waiting in [false, true] {
+        let mut g = Group::new().await;
+        g.world.restart(&mut g.h).await;
+        let h0 = g.seen(&g.h);
+        let sent = send(&g.a, "private:Fitz", "early question").await;
+        until(3_000, "accepted", async || {
+            g.a.engine.ticket(&sent.ticket).unwrap().state == TaskState::Working
+        })
+        .await;
+        quiesce(&g.nodes()).await;
+        let h1 = g.seen(&g.h);
+        assert_eq!(
+            (h1.rings, h1.inbox, h1.holds),
+            (h0.rings, h0.inbox, h0.holds)
+        );
+        if restart_while_waiting {
+            g.world.restart(&mut g.h).await;
+        }
+        let rings = g.h.endpoints.ring_count();
+        prove_hook(&g.h).await;
+        let (batch, item) = receive(&g.h, "early question").await;
+        assert_eq!(batch.items.len(), 1, "{:?}", batch.items);
+        assert!(item.private);
+        assert_eq!(item.source, PeerOrigin::Peer);
+        assert_eq!(g.h.endpoints.ring_count(), rings + 1);
+        answer(&g.h, &item.ticket, "late answer").await;
+        assert!(receive(&g.a, "late answer").await.1.private);
+        hook(&g.h, "Stop", json!({})).await;
+        assert!(drain(&g.h).await.is_empty(), "delivered twice");
+    }
+}
+
+#[tokio::test]
+async fn same_computer_private_ask_before_the_first_hook_is_not_lost() {
+    for restart_while_waiting in [false, true] {
+        let mut f = Family::new().await;
+        for host_asks in [true, false] {
+            f.world.restart(&mut f.h).await;
+            let (from, to, peer) = if host_asks {
+                (shim(&f.h), f.sibling.clone(), "private:fitz/fitz-worker")
+            } else {
+                (f.sibling.clone(), shim(&f.h), "private:Fitz")
+            };
+            let text = format!("early host_asks={host_asks}");
+            let sent = f.h.engine.ask(&from, ask(peer, &text, 0)).await.unwrap();
+            until(3_000, "accepted", async || {
+                f.h.engine.ticket(&sent.ticket).unwrap().state == TaskState::Working
+            })
+            .await;
+            assert!(unread(&f.h).is_empty());
+            if restart_while_waiting {
+                f.world.restart(&mut f.h).await;
+            }
+            f.prove_hooks().await;
+            let (batch, item) = receive_as(&f.h, &to, &text).await;
+            assert_eq!(batch.items.len(), 1, "{:?}", batch.items);
+            assert!(item.private);
+            // A group message is never shown as the user's own, even on the same computer.
+            assert_eq!(item.source, PeerOrigin::Peer);
+            assert!(f.h.engine.pending_holds().is_empty());
+            reply_as(&f.h, &to, &item.ticket, "got it").await;
+            let (_, reply) = receive_as(&f.h, &from, "got it").await;
+            assert_eq!(reply.source, PeerOrigin::Peer);
+            assert!(unread(&f.h).is_empty(), "delivered twice");
+            for c in [&from, &to] {
+                hook_ep(&f.h, c.endpoint.as_ref().unwrap(), "Stop", json!({})).await;
+            }
+        }
+        assert!(requests(&wire(&f.h, &f.a)).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn waiting_private_ask_is_settled_when_the_sibling_leaves_first() {
+    let mut f = Family::new().await;
+    f.world.restart(&mut f.h).await;
+    let sent =
+        f.h.engine
+            .ask(&f.sibling, ask("private:Fitz", "never mind", 0))
+            .await
+            .unwrap();
+    until(3_000, "accepted", async || {
+        f.h.engine.ticket(&sent.ticket).unwrap().state == TaskState::Working
+    })
+    .await;
+    f.h.engine
+        .close_session(
+            &f.sibling,
+            agentchat_ipc_contract::CloseParams {
+                peer: None,
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    f.prove_hooks().await;
+    assert!(!f.h.engine.ticket(&sent.ticket).unwrap().is_open());
+    assert!(
+        unread(&f.h)
+            .iter()
+            .all(|i| !i.framed_text.contains("never mind"))
+    );
+    assert!(f.h.engine.pending_holds().is_empty());
+}
+
+/// Approving a message for this host's own session while its agent answers someone else must not
+/// lose the message, whether it is private or addressed to the host in front of the group.
+#[tokio::test]
+async fn approving_a_held_message_while_the_host_is_busy_keeps_the_hold() {
+    for (peer, private) in [("private:Fitz", true), ("Fitz", false)] {
+        for restart in [false, true] {
+            let mut g = Group::new().await;
+            g.h.engine.set_paused(true);
+            send(&g.a, peer, "held question").await;
+            held(&g.h).await;
+            g.h.engine.set_paused(false);
+            quiesce(&g.nodes()).await;
+            if restart {
+                g.world.restart(&mut g.h).await;
+                prove_hook(&g.h).await;
+            }
+            send(&g.b, "private:Fitz", "running question").await;
+            let (_, running) = receive(&g.h, "running question").await;
+
+            let err = decide(&g.h, OwnerDecision::ApproveLive).await.unwrap_err();
+            assert!(
+                matches!(err, agentchat_engine::EngineError::Unavailable(_)),
+                "{peer}: {err}"
+            );
+            assert_eq!(g.h.engine.pending_holds().len(), 1, "{peer}: hold lost");
+
+            answer(&g.h, &running.ticket, "done").await;
+            hook(&g.h, "Stop", json!({})).await;
+            decide(&g.h, OwnerDecision::ApproveLive).await.unwrap();
+            assert!(g.h.engine.pending_holds().is_empty());
+            let (_, item) = receive(&g.h, "held question").await;
+            assert_eq!(item.private, private);
+            answer(&g.h, &item.ticket, "held answer").await;
+            assert_eq!(receive(&g.a, "held answer").await.1.private, private);
+        }
+    }
+}
+
+// =================================================================================================
+// Host rollback
+// =================================================================================================
+
+#[tokio::test]
+async fn real_guest_envelope_is_refused_by_older_hosts_before_any_hold() {
+    let g = Group::new().await;
+    let room = g.host_session().await;
+    for (peer, member) in [
+        ("private:Kris", g.session_of(&g.b).await),
+        ("private:Fitz", room.clone()),
+    ] {
+        send(&g.a, peer, "captured").await;
+        let sealed = g
+            .wire(&g.a, &g.h)
+            .into_iter()
+            .rfind(|b| matches!(b.kind, BodyKind::Request(_)))
+            .unwrap();
+        assert_eq!(sealed.target, Some(RoomTag::unroutable_private_session()));
+        let BodyKind::Request(Request {
+            room: Some(tag), ..
+        }) = &sealed.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(tag.to, [RoomTag::unroutable_private_participant()]);
+        assert_eq!(tag.to_sessions, [RoomTag::unroutable_private_session()]);
+        assert_eq!(tag.private.as_ref().unwrap().peer, member);
+        // v0.127..v0.142 `effective_grant`: no grant, so `NotAuthorized` without a card.
+        let v142_refuses =
+            |target: &Option<SharedSessionId>| target.as_ref().is_some_and(|t| *t != room);
+        assert!(v142_refuses(&sealed.target));
+        assert!(!v142_refuses(&Some(room.clone())));
+    }
+    // Host sends keep their real target: guests verify it.
+    send(&g.h, "private:Kris", "from the host").await;
+    let sealed = g
+        .wire(&g.h, &g.b)
+        .into_iter()
+        .rfind(|b| matches!(b.kind, BodyKind::Request(_)))
+        .unwrap();
+    assert_eq!(sealed.target, Some(g.session_of(&g.b).await));
+}
+
+#[tokio::test]
+async fn older_hosts_refusal_closes_the_private_ticket() {
+    for restart in [false, true] {
+        let mut g = Group::new().await;
+        g.world.net.set_offline(&g.h.addr, true);
+        let sent = send(&g.a, "private:Kris", "to a rolled-back host").await;
+        if restart {
+            g.world.restart(&mut g.a).await;
+            prove_hook(&g.a).await;
+        }
+        let room = g.host_session().await;
+        let mut refusal = body(
+            &RoomTag::unroutable_private_session(),
+            BodyKind::Status(StatusUpdate {
+                state: TaskState::Rejected,
+                reason: Some(ReasonCode::NotAuthorized),
+            }),
+        );
+        refusal.thread = sent.thread.clone();
+        refusal.task = sent.ticket.clone();
+        let grant = g.grant_of(&g.a).await;
+        // Someone else's thread does not match, nil target or not.
+        let mut other = refusal.clone();
+        other.thread = body(&room, refusal.kind.clone()).thread;
+        inject(&g.world, &g.h, &g.a, &grant, other).await;
+        quiesce(&[&g.a]).await;
+        assert!(g.a.engine.ticket(&sent.ticket).unwrap().is_open());
+
+        let connects_before = connects(&g.a, &g.h);
+        inject(&g.world, &g.h, &g.a, &grant, refusal).await;
+        settled(&g.a, &sent.ticket, TaskState::Rejected).await;
+        let (_, notice) = receive(&g.a, guidance::GROUP_PRIVATE_NOT_DELIVERED).await;
+        assert_eq!(notice.item_kind, Some(InboxItemKind::DaemonNotice));
+        quiesce(&[&g.a]).await;
+        assert_eq!(connects(&g.a, &g.h), connects_before + 1, "re-check");
+    }
+}
+
+#[tokio::test]
+async fn nil_target_is_refused_without_a_matching_private_tag() {
+    let g = Group::new().await;
+    let room = g.host_session().await;
+    let grant = g.grant_of(&g.a).await;
+    let b_sid = g.session_of(&g.b).await;
+    let nil = RoomTag::unroutable_private_session();
+    let before = [g.seen(&g.h), g.seen(&g.b), g.seen(&g.c)];
+    let public = RoomTag {
+        private: None,
+        to: vec![],
+        to_sessions: vec![],
+        ..guest_private_tag(&room, &b_sid)
+    };
+    for tag in [public, guest_private_tag(&b_sid, &b_sid)] {
+        let sent = body(&nil, request("nil-target", tag));
+        let task = sent.task.clone();
+        inject(&g.world, &g.a, &g.h, &grant, sent).await;
+        until(3_000, "refusal", async || {
+            statuses(&g.h, &g.a, &task)
+                == [StatusUpdate {
+                    state: TaskState::Rejected,
+                    reason: Some(ReasonCode::NotAuthorized),
+                }]
+        })
+        .await;
+    }
+    quiesce(&g.nodes()).await;
+    for (node, before) in [&g.h, &g.b, &g.c].into_iter().zip(before) {
+        let after = g.seen(node);
+        assert_eq!(
+            (after.inbox, after.rings, after.holds),
+            (before.inbox, before.rings, before.holds)
+        );
+    }
+    g.assert_only_reached("nil-target", &[&g.h]);
+}
+
+// =================================================================================================
+// Rejoining, threads, budgets, and re-checks
+// =================================================================================================
+
+#[tokio::test]
+async fn open_private_tickets_follow_a_member_to_its_new_session() {
+    let g = Group::new().await;
+    // A second group on B's old session, with its own open question.
+    let url =
+        g.a.engine
+            .share_session(
+                &shim(&g.a),
+                ShareSessionParams {
+                    for_participant: None,
+                    title: Some("Other".into()),
+                    mode: Some(AnsweringMode::LiveReadOnly),
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+            )
+            .await
+            .unwrap()
+            .share_url;
+    for guest in [&g.b, &g.c] {
+        guest
+            .engine
+            .connect_share(&shim(guest), &url)
+            .await
+            .unwrap();
+    }
+    until(3_000, "second group", async || {
+        g.b.engine
+            .find_peer_for(&shim(&g.b), "")
+            .await
+            .unwrap()
+            .group_chats
+            .iter()
+            .any(|c| c.title == "Other" && c.members.len() == 3)
+    })
+    .await;
+    g.settle().await;
+    let elsewhere = send(&g.b, "Other/private:Lum", "other group").await;
+    let earlier = send(&g.b, "AOS/private:Ann", "earlier question").await;
+    let queued = send(&g.a, "AOS/private:Kris", "queued question").await;
+    let (_, asked) = receive(&g.a, "earlier question").await;
+    until(3_000, "delivery", async || {
+        unread(&g.b)
+            .iter()
+            .any(|i| i.framed_text == "queued question")
+    })
+    .await;
+
+    hook(&g.b, "SessionEnd", json!({})).await;
+    let fresh = EndpointId("ep_kris_new_terminal".into());
+    hook_ep(&g.b, &fresh, "SessionStart", json!({})).await;
+    let back = shim_ep(fresh.clone());
+    let rings = |ep: &EndpointId| {
+        g.b.endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _)| e == ep)
+            .count()
+    };
+    g.b.engine.connect_share(&back, &g.url).await.unwrap();
+    assert_eq!(rings(&fresh), 1, "the moved question wakes the new session");
+
+    let (_, item) = receive_as(&g.b, &back, "queued question").await;
+    assert!(item.private);
+    reply_as(&g.b, &back, &item.ticket, "answer from the new session").await;
+    settled(&g.a, &queued.ticket, TaskState::Completed).await;
+
+    let old_rings = rings(&g.b.endpoint);
+    answer(&g.a, &asked.ticket, "late answer").await;
+    let (_, late) = receive_as(&g.b, &back, "late answer").await;
+    assert!(late.private);
+    assert_eq!(rings(&g.b.endpoint), old_rings);
+    assert!(
+        drain(&g.b)
+            .await
+            .iter()
+            .all(|i| i.item_kind == Some(InboxItemKind::DaemonNotice))
+    );
+    let endpoint_of = |t: &TaskId| g.b.engine.ticket(t).unwrap().endpoint;
+    assert_eq!(endpoint_of(&earlier.ticket), Some(fresh));
+    assert_eq!(
+        endpoint_of(&elsewhere.ticket),
+        Some(g.b.endpoint.clone()),
+        "another group's ticket stays on the old session"
+    );
+}
+
+#[tokio::test]
+async fn two_sessions_on_one_computer_keep_separate_threads_and_budgets() {
+    let mut f = Family::new().await;
+    let host = shim(&f.h);
+    let from_host = ask_with_budget(&f.h, &host, "private:Ann", 1).await;
+    let from_sibling = ask_with_budget(&f.h, &f.sibling, "private:Ann", 2).await;
+    assert_eq!(from_host.state, TaskState::Submitted);
+    assert_eq!(from_sibling.state, TaskState::Submitted);
+    assert_ne!(from_host.thread, from_sibling.thread);
+    assert_eq!(from_host.turns_remaining, Some(0));
+    assert_eq!(from_sibling.turns_remaining, Some(1));
+
+    // Both ends of a same-computer pair share one thread and one budget, and still do when the
+    // tickets are gone.
+    let first = ask_with_budget(&f.h, &host, "private:fitz/fitz-worker", 3).await;
+    let (_, item) = receive_as(&f.h, &f.sibling, "private:fitz/fitz-worker").await;
+    assert_eq!(item.thread, first.thread);
+    assert_eq!(item.turns_remaining, Some(2), "counted once, by the sender");
+    reply_as(&f.h, &f.sibling, &item.ticket, "ok").await;
+    let _ = receive(&f.h, "ok").await;
+    quiesce(&[&f.h, &f.a]).await;
+    f.world.restart(&mut f.h).await;
+    assert!(f.h.engine.ticket(&item.ticket).is_none(), "ticket pruned");
+    f.prove_hooks().await;
+    let back =
+        f.h.engine
+            .ask(&f.sibling, ask("private:Fitz", "and back", 0))
+            .await
+            .unwrap();
+    assert_eq!(back.thread, first.thread);
+    assert_eq!(back.turns_remaining, Some(1));
+}
+
+#[tokio::test]
+async fn held_and_automatically_answered_asks_claim_their_thread() {
+    let title = "A very long group title that fills the whole label limit ok";
+    let g = Group::with(live_cfg(), title).await;
+    let refused = async |node: &Node, thread: &ThreadId| {
+        let mut params = ask("everyone", "leak?", 0);
+        params.thread = Some(thread.clone());
+        let err = node.engine.ask(&shim(node), params).await.unwrap_err();
+        assert!(err.to_string().contains("private 1-on-1"), "{err}");
+    };
+    // Answered automatically by a guest, then by the host.
+    let b_sid = g.session_of(&g.b).await;
+    g.b.engine
+        .set_mode(
+            &Caller::human(ClientKind::Shell),
+            &b_sid,
+            AnsweringMode::SharedContextOnly,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    g.set_host_mode(AnsweringMode::SharedContextOnly).await;
+    for (peer, node) in [("private:Kris", &g.b), ("private:Fitz", &g.h)] {
+        let sent = send(&g.a, peer, "What does src/lib.rs export?").await;
+        settled(&g.a, &sent.ticket, TaskState::Completed).await;
+        refused(node, &sent.thread).await;
+    }
+    // Held for the owner.
+    g.set_host_mode(AnsweringMode::AskMeFirst).await;
+    let sent = send(&g.c, "private:Fitz", "hold me").await;
+    held(&g.h).await;
+    refused(&g.h, &sent.thread).await;
+    decide(&g.h, OwnerDecision::ApproveLive).await.unwrap();
+    let (_, bell) = g.h.endpoints.rings.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(bell.ticket, sent.ticket);
+    assert!(
+        bell.thread_label.as_str().ends_with(" (private)"),
+        "{:?}",
+        bell.thread_label
+    );
+}
+
+#[tokio::test]
+async fn private_turn_budgets_hold_in_both_directions_and_across_restarts() {
+    for restart in [false, true] {
+        let mut g = Group::new().await;
+        let caller = shim(&g.a);
+        let first = ask_with_budget(&g.a, &caller, "private:Fitz", 1).await;
+        assert_eq!(first.turns_remaining, Some(0));
+        let (_, item) = receive(&g.h, "private:Fitz").await;
+        answer(&g.h, &item.ticket, "only answer").await;
+        let _ = receive(&g.a, "only answer").await;
+        g.settle().await;
+        if restart {
+            for n in [&mut g.a, &mut g.h] {
+                g.world.restart(n).await;
+                prove_hook(n).await;
+            }
+        }
+        for (node, peer) in [(&g.a, "private:Fitz"), (&g.h, "private:Ann")] {
+            let refused = send(node, peer, "one more").await;
+            assert_eq!(refused.thread, first.thread);
+            assert_eq!(refused.reason, Some(ReasonCode::RateLimited), "{peer}");
+            assert_eq!(refused.turns_remaining, Some(0));
+            assert_eq!(
+                refused.guidance.as_deref(),
+                Some(guidance::GROUP_PRIVATE_NOT_DELIVERED)
+            );
+        }
+        g.assert_only_reached("one more", &[]);
+
+        // Two turns are exactly one each.
+        let caller = shim(&g.c);
+        ask_with_budget(&g.c, &caller, "private:Fitz", 2).await;
+        let (_, item) = receive(&g.h, "private:Fitz").await;
+        answer(&g.h, &item.ticket, "first").await;
+        let _ = receive(&g.c, "first").await;
+        g.settle().await;
+        let second = send(&g.h, "private:Lum", "second turn").await;
+        assert_eq!(second.state, TaskState::Submitted);
+        assert_eq!(second.turns_remaining, Some(0));
+        let (_, item) = receive(&g.c, "second turn").await;
+        answer(&g.c, &item.ticket, "second").await;
+        assert_eq!(
+            send(&g.c, "private:Fitz", "third").await.reason,
+            Some(ReasonCode::RateLimited)
+        );
+    }
+}
+
+#[tokio::test]
+async fn blocked_private_messages_do_not_count_towards_the_streak() {
+    let secret = "sk_live_planted_private_secret_998877665544332211";
+    let mut cfg = live_cfg();
+    cfg.local_secrets
+        .push(named_secret("STRIPE_LIVE_KEY", secret));
+    let g = Group::with_host_cfg(cfg).await;
+    let room = g.host_session().await;
+    let grant = g.grant_of(&g.a).await;
+    let b_sid = g.session_of(&g.b).await;
+    let auto = |text: &str| {
+        let tag = RoomTag {
+            auto: true,
+            ..guest_private_tag(&room, &b_sid)
+        };
+        body(&room, request(text, tag))
+    };
+    let reason = |task: &TaskId| statuses(&g.h, &g.a, task).pop().and_then(|s| s.reason);
+    for i in 0..3 {
+        let blocked = auto(&format!("{i} {secret}"));
+        let task = blocked.task.clone();
+        inject(&g.world, &g.a, &g.h, &grant, blocked).await;
+        until(3_000, "DLP block", async || {
+            reason(&task) == Some(ReasonCode::HeldForOwner)
+        })
+        .await;
+    }
+    for i in 0..12 {
+        inject(&g.world, &g.a, &g.h, &grant, auto(&format!("auto {i}"))).await;
+    }
+    let relayed = || requests(&g.wire(&g.h, &g.b)).len();
+    until(3_000, "a full streak of 12", async || relayed() == 12).await;
+    let over = auto("auto 13");
+    let task = over.task.clone();
+    inject(&g.world, &g.a, &g.h, &grant, over).await;
+    until(3_000, "rate limit", async || {
+        reason(&task) == Some(ReasonCode::RateLimited)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_rejection_while_away_never_marks_the_member_as_back() {
+    let g = Group::new().await;
+    g.world.net.set_offline(&g.h.addr, true);
+    let sent = send(&g.a, "private:Kris", "asked before leaving").await;
+    g.world.net.set_offline(&g.h.addr, false);
+    let _ = receive(&g.b, "asked before leaving").await;
+    let away = async || {
+        group_chat(&g.b)
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.handle == "ann" && m.disconnected)
+    };
+    hook(&g.a, "SessionEnd", json!({})).await;
+    until(3_000, "Ann shown as away", away).await;
+    quiesce(&g.nodes()).await;
+    let before = connects(&g.a, &g.h);
+    let mut rejection = body(
+        &g.host_session().await,
+        BodyKind::Status(StatusUpdate {
+            state: TaskState::Rejected,
+            reason: Some(ReasonCode::Unavailable),
+        }),
+    );
+    rejection.thread = sent.thread.clone();
+    rejection.task = sent.ticket.clone();
+    inject(&g.world, &g.h, &g.a, &g.grant_of(&g.a).await, rejection).await;
+    settled(&g.a, &sent.ticket, TaskState::Rejected).await;
+    quiesce(&g.nodes()).await;
+    assert_eq!(connects(&g.a, &g.h), before, "still parked");
+    assert!(away().await);
+
+    hook(&g.a, "SessionStart", json!({})).await;
+    until(3_000, "Ann shown as back", async || !away().await).await;
+    quiesce(&g.nodes()).await;
+    assert_eq!(connects(&g.a, &g.h), before + 1, "one re-check on return");
+    let back: Vec<_> = drain(&g.h)
+        .await
+        .into_iter()
+        .filter(|i| i.framed_text.contains("reconnected"))
+        .collect();
+    assert_eq!(back.len(), 1, "{back:?}");
+}
+
+/// A person at the host's terminal has no agent session; the answer must still reach their inbox.
+#[tokio::test]
+async fn hosts_own_terminal_ask_still_receives_its_private_reply() {
+    for restart in [false, true] {
+        let mut g = Group::new().await;
+        let mut tty = Caller::human(ClientKind::Cli);
+        tty.tty = true;
+        let sent =
+            g.h.engine
+                .ask(&tty, ask("private:Kris", "from my terminal", 0))
+                .await
+                .unwrap();
+        assert!(sent.private);
+        assert_eq!(g.h.engine.ticket(&sent.ticket).unwrap().endpoint, None);
+        let (_, item) = receive(&g.b, "from my terminal").await;
+        if restart {
+            g.world.restart(&mut g.h).await;
+        }
+        answer(&g.b, &item.ticket, "terminal answer").await;
+        settled(&g.h, &sent.ticket, TaskState::Completed).await;
+        assert!(
+            unread(&g.h)
+                .iter()
+                .any(|i| i.private && i.framed_text == "terminal answer")
+        );
+    }
 }

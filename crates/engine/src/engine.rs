@@ -3349,7 +3349,11 @@ impl Engine {
                             reply_optional: false,
                             room_session: entry.room_session.clone(),
                             room_host: entry.room_host.clone(),
-                            room_author_label: None,
+                            room_author_label: entry
+                                .item
+                                .room
+                                .as_ref()
+                                .map(|_| entry.item.from_display.clone()),
                             room_to_label: entry.item.to.clone(),
                             private_room: entry.private_room.clone(),
                         },

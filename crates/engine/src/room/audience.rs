@@ -75,6 +75,7 @@ mod tests {
             },
             session,
             peer_session: peer,
+            self_session: None,
         });
         assert!(RoomWide::from_public_ticket(&meta).is_none());
     }

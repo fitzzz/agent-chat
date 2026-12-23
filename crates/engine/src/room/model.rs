@@ -42,6 +42,10 @@ pub struct PrivateRoomRef {
     pub session: SharedSessionId,
     /// The other party's member session (`session` itself when the other party is the host).
     pub peer_session: SharedSessionId,
+    /// This side's own member session. Two sessions on one computer can both write to the same
+    /// member, so the other party alone does not identify the pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_session: Option<SharedSessionId>,
 }
 
 impl PrivateRoomRef {
@@ -51,6 +55,22 @@ impl PrivateRoomRef {
             host: self.host.clone(),
             session: self.session.clone(),
             peer_session: self.peer_session.clone(),
+        }
+    }
+
+    /// `true` iff both refer to the same two members of the same group, from either side. When a
+    /// side does not know its own session, only the other party can be compared.
+    #[must_use]
+    pub(crate) fn same_pair(&self, other: &Self) -> bool {
+        if self.host != other.host || self.session != other.session {
+            return false;
+        }
+        match (&self.self_session, &other.self_session) {
+            (Some(own), Some(other_own)) => {
+                (own == other_own && self.peer_session == other.peer_session)
+                    || (*own == other.peer_session && self.peer_session == *other_own)
+            }
+            _ => self.peer_session == other.peer_session,
         }
     }
 }
@@ -552,6 +572,8 @@ impl ActiveRoomView {
             host: self.host.clone(),
             session: self.session.clone(),
             peer_session,
+            // A guest's own session is not part of this view; `private.rs` fills it in.
+            self_session: self.is_host.then(|| self.session.clone()),
         }
     }
 
@@ -843,6 +865,7 @@ mod tests {
                 host: host.clone(),
                 session: session.clone(),
                 peer_session: SharedSessionId::from_timestamp_and_random(1, id(6)),
+                self_session: Some(session.clone()),
             }),
             ..RoomTicketMeta::default()
         });
@@ -869,6 +892,32 @@ mod tests {
         let rooms = serde_json::to_value(StoredRooms::default()).unwrap();
         assert!(rooms.get("private_threads").is_none());
         assert!(rooms.get("host_announced_wire_caps").is_none());
+    }
+
+    #[test]
+    fn same_pair_matches_two_members_from_either_side_only() {
+        let sid = |n: u8| SharedSessionId::from_timestamp_and_random(1, [n; 10]);
+        let pair = |own: Option<u8>, peer: u8| PrivateRoomRef {
+            host: DeviceAddr {
+                participant: ParticipantId::from_timestamp_and_random(1, [1; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [2; 10]),
+            },
+            session: sid(9),
+            peer_session: sid(peer),
+            self_session: own.map(sid),
+        };
+        assert!(pair(Some(3), 4).same_pair(&pair(Some(3), 4)));
+        assert!(pair(Some(3), 4).same_pair(&pair(Some(4), 3)));
+        assert!(!pair(Some(3), 4).same_pair(&pair(Some(5), 4)));
+        assert!(!pair(Some(3), 4).same_pair(&pair(Some(3), 5)));
+        // Without its own session a side can only compare the other party.
+        assert!(pair(None, 4).same_pair(&pair(Some(3), 4)));
+        assert!(!pair(None, 3).same_pair(&pair(Some(3), 4)));
+        let mut elsewhere = pair(Some(3), 4);
+        elsewhere.session = sid(8);
+        assert!(!pair(Some(3), 4).same_pair(&elsewhere));
+        // Turns are scoped per endpoint, so the route key does not carry the own session.
+        assert_eq!(pair(Some(3), 4).route_key(), pair(Some(5), 4).route_key());
     }
 
     #[test]

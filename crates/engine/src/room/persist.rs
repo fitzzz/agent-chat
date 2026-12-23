@@ -145,17 +145,57 @@ impl crate::engine::State {
             .or_else(|| self.room_private_relays.get(hub_task))
     }
 
-    pub(crate) fn relay_mut(&mut self, hub_task: &TaskId) -> Option<&mut RoomRelayBridge> {
+    fn relay_mut(&mut self, hub_task: &TaskId) -> Option<&mut RoomRelayBridge> {
         match self.room_relays.get_mut(hub_task) {
             Some(b) => Some(b),
             None => self.room_private_relays.get_mut(hub_task),
         }
     }
 
-    pub(crate) fn remove_relay(&mut self, hub_task: &TaskId) -> Option<RoomRelayBridge> {
-        self.room_relays
+    fn close_hub_ticket(
+        &mut self,
+        hub_task: &TaskId,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+    ) {
+        if let Some(t) = self.tickets.get_mut(hub_task) {
+            t.state = state;
+            t.reason = reason;
+        }
+    }
+
+    /// Removes a relay whose outcome needs no further report, together with its open hub ticket.
+    ///
+    /// The two always change in one step: a hub ticket left open without its bridge would let a
+    /// late private reply be filed as an answer to the host itself (ICR ROOM-PRIVATE-001).
+    pub(crate) fn close_relay(
+        &mut self,
+        hub_task: &TaskId,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+    ) -> Option<RoomRelayBridge> {
+        let removed = self
+            .room_relays
             .remove(hub_task)
-            .or_else(|| self.room_private_relays.remove(hub_task))
+            .or_else(|| self.room_private_relays.remove(hub_task))?;
+        self.close_hub_ticket(hub_task, state, reason);
+        Some(removed)
+    }
+
+    /// Records how a relay ended and closes its hub ticket in the same step, keeping the bridge
+    /// until its asker has been told. An outcome recorded earlier wins. `None` when no such relay
+    /// exists any more.
+    pub(crate) fn mark_relay_terminal(
+        &mut self,
+        hub_task: &TaskId,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+    ) -> Option<RoomRelayBridge> {
+        let bridge = self.relay_mut(hub_task)?;
+        let (state, reason) = *bridge.pending_terminal.get_or_insert((state, reason));
+        let bridge = bridge.clone();
+        self.close_hub_ticket(hub_task, state, reason);
+        Some(bridge)
     }
 }
 
@@ -297,15 +337,29 @@ impl Engine {
             self.get_encrypted_secret::<BTreeMap<TaskId, RoomRelayBridge>>(key, aad)
                 .await
         };
-        let Some(loaded) = loaded else {
-            return;
-        };
+        if let Some(loaded) = loaded
+            && self.merge_loaded_relays(private, loaded).await
+        {
+            self.persist_relays(private).await;
+        }
+    }
+
+    /// Adds stored relays that are in scope and not in memory yet, rebuilding their hub tickets.
+    /// Returns `true` when the result differs from what was stored.
+    async fn merge_loaded_relays(
+        &self,
+        private: bool,
+        loaded: BTreeMap<TaskId, RoomRelayBridge>,
+    ) -> bool {
         let now = self.now();
         let peer_caps_snap = self.state().peer_grant_caps.clone();
         let me = self.me();
         let mut pruned = false;
 
         for (hub_task, mut bridge) in loaded {
+            if self.state().relay(&hub_task).is_some() {
+                continue;
+            }
             bridge.private = private;
             if !self.room_scope_matches(
                 bridge.owner_participant.as_ref(),
@@ -353,6 +407,11 @@ impl Engine {
             // Never carry peer plaintext forward (`T-07`, `T-26`).
             bridge.question_text.clear();
             let mut st = self.state();
+            let asker_session = st
+                .host_rooms
+                .get(&bridge.room_session)
+                .and_then(|r| r.members.get(&bridge.asker_grant))
+                .map(|m| m.session.clone());
             let (target_session, send_grant) = {
                 let member = st
                     .host_rooms
@@ -403,6 +462,7 @@ impl Engine {
                                 session: bridge.room_session.clone(),
                                 peer_session: target_session
                                     .unwrap_or_else(RoomTag::unroutable_private_session),
+                                self_session: asker_session,
                             }),
                             ..RoomTicketMeta::default()
                         }
@@ -417,15 +477,35 @@ impl Engine {
                         }
                     },
                 });
+            // A relay that already ended waits only for its asker to be told.
+            if let Some((state, reason)) = bridge.pending_terminal {
+                st.close_hub_ticket(&hub_task, state, reason);
+            }
             if private {
                 st.room_private_relays.insert(hub_task, bridge);
             } else {
                 st.room_relays.insert(hub_task, bridge);
             }
         }
-        if pruned {
-            self.persist_relays(private).await;
+        pruned
+    }
+
+    /// Retries a relay store that could not be read earlier and merges what it holds. Until that
+    /// succeeds the store must not be overwritten: private relays exist nowhere else. The caller
+    /// holds `secrets_lock`.
+    async fn recover_degraded_relays_locked(&self, private: bool) -> Result<bool, EngineError> {
+        let (key, aad) = relay_secret(private);
+        if !self.state().degraded_recovery_keys.contains(key) {
+            return Ok(false);
         }
+        if let Some(stored) = self
+            .try_get_encrypted_secret::<BTreeMap<TaskId, RoomRelayBridge>>(key, aad)
+            .await?
+        {
+            let _ = self.merge_loaded_relays(private, stored).await;
+        }
+        self.state().degraded_recovery_keys.remove(key);
+        Ok(true)
     }
 
     pub(crate) async fn persist_room_relays(&self) {
@@ -464,6 +544,7 @@ impl Engine {
     async fn persist_relays_strict(&self, private: bool) -> Result<(), EngineError> {
         let (key, aad) = relay_secret(private);
         let _guard = self.inner.secrets_lock.lock().await;
+        self.recover_degraded_relays_locked(private).await?;
         let snapshot: BTreeMap<TaskId, RoomRelayBridge> = {
             let st = self.state();
             let map = if private {
@@ -520,28 +601,45 @@ impl Engine {
     /// `outbox_reserve` failure or offline expiry), deleting each bridge only after
     /// `forward_bridge_terminal_status` durably queues the status to the asker (`T-08`, `T-24`).
     pub(crate) async fn resume_pending_room_relays(&self) {
+        for private in [false, true] {
+            let recovered = {
+                let _guard = self.inner.secrets_lock.lock().await;
+                self.recover_degraded_relays_locked(private).await
+            };
+            match recovered {
+                Ok(false) => {}
+                Ok(true) => self.persist_relays(private).await,
+                Err(err) => {
+                    tracing::debug!(target: "agentchat::room", %err, private, "group relays are still unreadable");
+                }
+            }
+        }
         let pending: Vec<(TaskId, RoomRelayBridge, TaskState, Option<ReasonCode>)> = {
-            let st = self.state();
-            st.relays()
+            let mut st = self.state();
+            let pending: Vec<_> = st
+                .relays()
                 .filter_map(|(tk, b)| {
                     b.pending_terminal
                         .map(|(state, reason)| (tk.clone(), b.clone(), state, reason))
                 })
-                .collect()
+                .collect();
+            for (tk, _, state, reason) in &pending {
+                st.close_hub_ticket(tk, *state, *reason);
+            }
+            pending
         };
         if pending.is_empty() {
             return;
         }
         let mut removed = [false; 2];
         for (hub_task, bridge, state, reason) in pending {
-            self.set_ticket_state(&hub_task, state, reason);
             let _ = self
                 .inner
                 .store
                 .task_set(&hub_task, state, reason, None)
                 .await;
             if bridge.legacy_broadcast {
-                if self.state().remove_relay(&hub_task).is_some() {
+                if self.state().close_relay(&hub_task, state, reason).is_some() {
                     removed[usize::from(bridge.private)] = true;
                 }
                 continue;
@@ -550,7 +648,7 @@ impl Engine {
                 .forward_bridge_terminal_status(&bridge, state, reason)
                 .await;
             if settled {
-                if self.state().remove_relay(&hub_task).is_some() {
+                if self.state().close_relay(&hub_task, state, reason).is_some() {
                     removed[usize::from(bridge.private)] = true;
                 }
                 if state != TaskState::Completed {
@@ -587,18 +685,15 @@ impl Engine {
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in keys {
-                if let Some(b) = st.relay_mut(&k) {
-                    if b.legacy_broadcast {
-                        legacy_expired.push(k);
-                    } else {
-                        b.pending_terminal = Some((TaskState::Rejected, Some(ReasonCode::Expired)));
-                        marked_pending = true;
-                        marked_private |= b.private;
-                    }
+                if st.relay(&k).is_some_and(|b| b.legacy_broadcast) {
+                    st.close_relay(&k, TaskState::Rejected, Some(ReasonCode::Expired));
+                    legacy_expired.push(k);
+                } else if let Some(b) =
+                    st.mark_relay_terminal(&k, TaskState::Rejected, Some(ReasonCode::Expired))
+                {
+                    marked_pending = true;
+                    marked_private |= b.private;
                 }
-            }
-            for k in &legacy_expired {
-                st.room_relays.remove(k);
             }
         }
         if !legacy_expired.is_empty() || marked_pending {
@@ -608,7 +703,6 @@ impl Engine {
             self.persist_room_private_relays().await;
         }
         for tk in legacy_expired {
-            self.set_ticket_state(&tk, TaskState::Rejected, Some(ReasonCode::Expired));
             let _ = self
                 .inner
                 .store
@@ -768,6 +862,7 @@ impl Engine {
                             cc = true;
                         }
                         st.in_flight_history_requests.remove(g);
+                        st.private_caps_refresh_at.remove(g);
                         if st.announced_wire_caps.remove(g).is_some() {
                             rc = true;
                         }
@@ -884,7 +979,24 @@ impl Engine {
 
     /// Immediately re-announces `local_wire_caps()` for a single active remote guest grant (used
     /// when a host upgrades from `v0.132` -> `v0.133` after the guest already upgraded, `F-04`).
+    ///
+    /// Skipped while the membership is parked: `SessionConnect` tells the host the session is
+    /// back. Resuming it re-announces. Also skipped right after `refresh_host_private_caps`, whose
+    /// announcement the host has just received; its answer must not trigger a second one.
     pub(crate) async fn reannounce_room_caps_for_grant(&self, grant: &GrantId) {
+        let now = self.now();
+        {
+            let st = self.state();
+            if st.parked_memberships.contains_key(grant)
+                || super::private::recently_refreshed(&st, grant, now)
+            {
+                return;
+            }
+        }
+        self.announce_room_caps_now(grant).await;
+    }
+
+    pub(super) async fn announce_room_caps_now(&self, grant: &GrantId) {
         let now = self.now();
         let Ok(received) = self.inner.store.list_received_shares().await else {
             return;
@@ -1695,7 +1807,13 @@ impl Engine {
             st.endpoint_ring_locks.clear();
             st.server_mailbox_ttl_s = None;
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
-            st.degraded_recovery_keys.remove(ROOM_HISTORY_SECRET_KEY);
+            for key in [
+                ROOM_HISTORY_SECRET_KEY,
+                ROOM_RELAYS_SECRET_KEY,
+                ROOM_PRIVATE_RELAYS_SECRET_KEY,
+            ] {
+                st.degraded_recovery_keys.remove(key);
+            }
             st.room_threads.clear();
             st.room_threads_order.clear();
             st.grant_shares.clear();
@@ -2422,6 +2540,160 @@ mod tests {
                 .get(&private.hub_task)
                 .is_none_or(|b| b.pending_terminal.is_some())
         );
+    }
+
+    /// One failed read must not let the next relay overwrite the relays that are still stored:
+    /// private relays exist nowhere else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreadable_relay_store_is_never_overwritten() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let (eng, _) =
+            make_engine_with_secrets(secrets.clone(), clock, Arc::new(InMemoryStore::new()), 92);
+        let bridge = |seed: u8, private: bool| {
+            let addr = DeviceAddr {
+                participant: ParticipantId::from_timestamp_and_random(1, [seed; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [seed; 10]),
+            };
+            let author = RoomAuthor {
+                participant: addr.participant.clone(),
+                device: addr.device.clone(),
+                handle: "m".into(),
+                display_name: "M".into(),
+                session_title: String::new(),
+            };
+            RoomRelayBridge {
+                room_session: SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+                hub_task: TaskId::from_timestamp_and_random(1, [seed; 10]),
+                asker_device: addr.clone(),
+                asker_grant: GrantId::from_timestamp_and_random(1, [seed; 10]),
+                asker_task: TaskId::from_timestamp_and_random(1, [seed + 1; 10]),
+                asker_author: author.clone(),
+                target_device: addr,
+                target_grant: GrantId::from_timestamp_and_random(1, [seed + 2; 10]),
+                target_author: author,
+                thread: ThreadId::from_timestamp_and_random(1, [seed; 10]),
+                question_text: String::new(),
+                legacy_broadcast: false,
+                created_at: Timestamp(1_000_000),
+                target_send_grant: None,
+                owner_participant: Some(eng.me().participant),
+                server_url: Some("https://chat.test".into()),
+                forwarded: true,
+                pending_terminal: None,
+                private,
+            }
+        };
+        let insert = |b: &RoomRelayBridge| {
+            let mut st = eng.state();
+            let map = if b.private {
+                &mut st.room_private_relays
+            } else {
+                &mut st.room_relays
+            };
+            map.insert(b.hub_task.clone(), b.clone());
+        };
+        for private in [true, false] {
+            let (key, aad) = relay_secret(private);
+            let base = if private { 10 } else { 40 };
+            let (old, new) = (bridge(base, private), bridge(base + 10, private));
+            let mut foreign = bridge(base + 20, private);
+            foreign.owner_participant = Some(foreign.asker_device.participant.clone());
+            for b in [&old, &foreign] {
+                insert(b);
+            }
+            eng.persist_relays_strict(private).await.unwrap();
+
+            // Restart with an unreadable store.
+            let forget = || {
+                let mut st = eng.state();
+                st.room_relays.clear();
+                st.room_private_relays.clear();
+                st.tickets.clear();
+            };
+            forget();
+            let failing = |on: bool| {
+                let mut keys = secrets.fail_get_keys.lock().unwrap();
+                if on {
+                    keys.insert(key.to_string());
+                } else {
+                    keys.remove(key);
+                }
+            };
+            failing(true);
+            eng.load_relays(private).await;
+            assert!(eng.state().relay(&old.hub_task).is_none());
+            insert(&new);
+            assert!(
+                eng.persist_relays_strict(private).await.is_err(),
+                "a new relay is refused while the store is unreadable"
+            );
+            eng.resume_pending_room_relays().await;
+            assert!(eng.state().degraded_recovery_keys.contains(key));
+
+            // Readable again: the next write keeps what was stored.
+            failing(false);
+            eng.persist_relays_strict(private).await.unwrap();
+            assert!(!eng.state().degraded_recovery_keys.contains(key));
+            let hub_ticket = eng.ticket(&old.hub_task).unwrap();
+            assert!(hub_ticket.is_open());
+            assert_eq!(hub_ticket.room.is_private(), private);
+            let stored = eng
+                .get_encrypted_secret::<BTreeMap<TaskId, serde_json::Value>>(key, aad)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored.keys().collect::<Vec<_>>(),
+                [&old.hub_task, &new.hub_task],
+                "another account's relay is not adopted"
+            );
+
+            // The background tick recovers on its own too, and sign-out drops the flag.
+            forget();
+            failing(true);
+            eng.load_relays(private).await;
+            failing(false);
+            eng.resume_pending_room_relays().await;
+            assert!(eng.state().relay(&old.hub_task).is_some());
+            eng.state().degraded_recovery_keys.insert(key.to_string());
+            eng.clear_room_state_on_sign_out().await;
+            assert!(!eng.state().degraded_recovery_keys.contains(key));
+        }
+    }
+
+    /// F-15: a reply restored without its stored outbound ticket still names who sent it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restored_private_reply_keeps_its_sender_label() {
+        let (eng, ep) = make_engine_with_secrets(
+            Arc::new(FaultySecretStore::default()),
+            Arc::new(FakeClock::new(1_000_000)),
+            Arc::new(InMemoryStore::new()),
+            93,
+        );
+        eng.emit_room_daemon_notice(&ep, "AOS", "answer".into(), Vec::new(), None, None)
+            .await;
+        let task = {
+            let mut st = eng.state();
+            let e = st.inbox.last_mut().unwrap();
+            e.item.item_kind = Some(agentchat_policy::InboxItemKind::Reply);
+            e.item.from_display = "@kb (Kris)".into();
+            e.item.private = true;
+            e.peer = Some(DeviceAddr {
+                participant: ParticipantId::from_timestamp_and_random(1, [3; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [4; 10]),
+            });
+            e.peer_route_grant = Some(GrantId::from_timestamp_and_random(1, [5; 10]));
+            e.item.ticket.clone()
+        };
+        eng.persist_inbox().await;
+        {
+            let mut st = eng.state();
+            st.inbox.clear();
+            st.tickets.clear();
+        }
+        eng.load_inbox().await;
+        let ticket = eng.ticket(&task).unwrap();
+        assert_eq!(ticket.room.room_author_label.as_deref(), Some("@kb (Kris)"));
     }
 
     /// ICR ROOM-PRIVATE-001: a host that upgraded after a member re-announces its capabilities

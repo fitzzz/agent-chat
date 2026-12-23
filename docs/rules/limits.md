@@ -38,11 +38,17 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 | `room_max_members` | `8` | Maximum total participants (including the host) in a single group chat (`ICR GROUP-CHAT-001`, bounded `2..=32` so hub fan-out and wake turns stay comfortably inside G8/server quotas). |
-| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. The same limit caps consecutive `auto` private messages per pair of guests (`ICR ROOM-PRIVATE-001`), counted separately from the group streak and refused with `RateLimited` to the sender only. Legacy guest relay bridges (and bridges whose target lacks `ttl_7d_v1`) are capped at 16 per member / 512 total with a 72 h TTL (`LEGACY_MAX_TTL_S`, `T-07`, `F-17`), while `ttl_7d_v1` directed bridges use `max_ttl_s` (7 d); recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
+| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. The same limit caps consecutive `auto` private messages per pair of members (`ICR ROOM-PRIVATE-001`), counted separately from the group streak and refused with `RateLimited` to the sender only. Legacy guest relay bridges (and bridges whose target lacks `ttl_7d_v1`) are capped at 16 per member / 512 total with a 72 h TTL (`LEGACY_MAX_TTL_S`, `T-07`, `F-17`), while `ttl_7d_v1` directed bridges use `max_ttl_s` (7 d); recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
 | `room_history_max_entries` | `50` | Maximum recent room posts/replies retained per `HostRoom` ring buffer and accepted in a single `Control::RoomHistoryReplay` (`ICR ROOM-HISTORY-001`, bounded `1..=200`). Replies are additionally sliced dynamically to fit strictly under `max_body_bytes`. |
 | `catchup_coalesce_ms` | `1,500` | Reconnect/catch-up burst wake coalescing window per endpoint (`ICR ROOM-HISTORY-001`, bounded `0..=10,000` ms) so multi-message mailbox drains and history replays collapse into one combined doorbell ping instead of N back-to-back wakes. |
 | `delegated_turn_grace_s` | `900` | 15-minute working window for a live turn on a `GuardStatus::HostDelegated` endpoint (matches `BUSY_TOOL_GRACE_S`). Those hosts expose no `PreToolUse` heartbeat, so only Agent Chat tool calls renew it; bounded `wake_grace_s..=3,600`. |
 | `delegated_cooling_s` | `15` | 15-second anti-chain `Cooling` window after a host-delegated turn replies, so one turn cannot answer peer A and immediately ask peer C, while peer B's queued message is released promptly; bounded `1..=wake_grace_s`. |
+
+## Engine constants (`agentchat_engine`)
+
+| Constant | Value | Derivation |
+| --- | --- | --- |
+| `PRIVATE_CAPS_REFRESH_S` | `60` | Minimum seconds between two capability re-checks for one group after a private message was refused or rejected (`ICR ROOM-PRIVATE-001`). One minute lets a person retry soon after the host changes version, while a repeating agent costs at most one `SessionConnect` a minute. Entries older than this are pruned. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 
