@@ -57,6 +57,10 @@
         "participant": {
           "$ref": "#/$defs/ParticipantId"
         },
+        "private_capable": {
+          "description": "`true` iff this member's daemon marks private group messages as private\n(ICR ROOM-PRIVATE-001). Members without it still receive private messages privately.",
+          "type": "boolean"
+        },
         "session_title": {
           "type": [
             "string",

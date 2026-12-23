@@ -791,6 +791,10 @@
         "participant": {
           "$ref": "#/$defs/ParticipantId"
         },
+        "private_capable": {
+          "description": "`true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).",
+          "type": "boolean"
+        },
         "session": {
           "anyOf": [
             {
@@ -811,6 +815,18 @@
         "participant",
         "device",
         "display_name"
+      ],
+      "type": "object"
+    },
+    "RoomPrivate": {
+      "description": "Counterpart session binding for a private 1-member group message (ICR ROOM-PRIVATE-001).\n\n- Guest to hub: `peer` is the recipient member's session (`RoomTag.session` for the host).\n- Hub to recipient: `peer` is the sender member's session (`RoomTag.session` when the host\n  sent it).",
+      "properties": {
+        "peer": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "peer"
       ],
       "type": "object"
     },
@@ -847,6 +863,17 @@
             }
           ],
           "description": "Optional parent ticket when a member answers a reply-optional group post via `reply`."
+        },
+        "private": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoomPrivate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present ONLY on private 1-member group messages (ICR ROOM-PRIVATE-001): nobody but the\nsender and `private.peer` may ever receive the message, its reply, or its failure."
         },
         "quiet": {
           "default": false,

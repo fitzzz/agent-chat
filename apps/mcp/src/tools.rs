@@ -2337,7 +2337,7 @@ impl AgentChatMcp {
             .is_some_and(|g| g == guidance::GROUP_HOST_OFFLINE_GUIDANCE);
         if !is_open_state(result.state)
             || result.reply_text.is_some()
-            || (!value_is_private(&value) && !result.posted_to.is_empty())
+            || (!result.private && !result.posted_to.is_empty())
             || is_host_offline_guidance
         {
             return Ok(CallToolResponse::Complete(format_ask_complete(
@@ -2400,10 +2400,7 @@ impl AgentChatMcp {
                                             Some(&task_bundle),
                                         )
                                     } else {
-                                        let room_metas = RoomInboxMeta::from_items(
-                                            &items,
-                                            outcome.raw_items.as_ref(),
-                                        );
+                                        let room_metas = RoomInboxMeta::from_items(&items);
                                         format_listen_ready(
                                             &notices,
                                             &items,
@@ -2514,7 +2511,7 @@ impl AgentChatMcp {
             // Tolerant Ring-0 framing fallback after draining `mcp.inbox` succeeded (`fable-02`, `astra-19`).
             return frame_raw_fallback_value(value, &bundle);
         };
-        let room_metas = RoomInboxMeta::from_items(&result.items, value.get("items"));
+        let room_metas = RoomInboxMeta::from_items(&result.items);
         let mut text = render_framed_items_with_preambles(
             &[],
             &result.items,
@@ -2607,8 +2604,7 @@ impl AgentChatMcp {
             } else {
                 format!(" Also here: {}.", others.join(", "))
             };
-            // INTEGRATION(WP-1+2): read typed `result.group_private_messages`.
-            let private_messages = value.get("group_private_messages").and_then(Value::as_bool);
+            let private_messages = result.group_private_messages;
             let by_default = if private_messages == Some(true) {
                 " by default"
             } else {
@@ -2771,10 +2767,7 @@ impl AgentChatMcp {
                                     preamble_own,
                                     preamble_peer,
                                 } => {
-                                    let room_metas = RoomInboxMeta::from_items(
-                                        &items,
-                                        outcome.raw_items.as_ref(),
-                                    );
+                                    let room_metas = RoomInboxMeta::from_items(&items);
                                     let tool_result = format_listen_ready(
                                         &notices,
                                         &items,
@@ -2827,7 +2820,7 @@ impl AgentChatMcp {
                     preamble_own,
                     preamble_peer,
                 } => {
-                    let room_metas = RoomInboxMeta::from_items(&items, outcome.raw_items.as_ref());
+                    let room_metas = RoomInboxMeta::from_items(&items);
                     let tool_result = format_listen_ready(
                         &notices,
                         &items,
@@ -3478,6 +3471,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             InboxItem {
                 ticket: tk2.clone(),
@@ -3494,6 +3488,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             InboxItem {
                 ticket: tk3.clone(),
@@ -3510,6 +3505,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
         ];
         let rendered = render_framed_items(&[], &items, "No messages.");
@@ -3643,7 +3639,8 @@ mod tests {
                     room_title: None,
                     to: None,
                     participants: Vec::new(),
-                })
+private: false,
+})
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
                     items: vec![InboxItem {
@@ -3661,7 +3658,8 @@ mod tests {
                         to: None,
                         participants: Vec::new(),
                         reply_expected: None,
-                    }],
+private: false,
+}],
                     wake: WakePath::NextTurn,
                     has_active_interest: true,
                     guidance: None,
@@ -3735,6 +3733,7 @@ mod tests {
                         guidance: None,
                         group_title: None,
                         members: Vec::new(),
+                        group_private_messages: None,
                     })
                     .unwrap(),
                 ),
@@ -3990,6 +3989,7 @@ mod tests {
                                         room_title: None,
                                         to: None,
                                         participants: Vec::new(),
+                                        private: false,
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -4011,6 +4011,7 @@ mod tests {
                                         room_title: None,
                                         to: None,
                                         participants: Vec::new(),
+                                        private: false,
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -4032,6 +4033,7 @@ mod tests {
                                         room_title: None,
                                         to: None,
                                         participants: Vec::new(),
+                                        private: false,
                                     })
                                     .unwrap(),
                                 }
@@ -4060,7 +4062,8 @@ mod tests {
                                             room: None,
                                             to: None,
                                             participants: Vec::new(),
-                                        })),
+private: false,
+})),
                                         has_active_interest: false,
                                         guidance: None,
                                         preamble_own: None,
@@ -4328,6 +4331,7 @@ mod tests {
                                     to: None,
                                     participants: Vec::new(),
                                     reply_expected: None,
+                                    private: false,
                                 }],
                                 ticket: None,
                                 has_active_interest: true,
@@ -4517,6 +4521,7 @@ mod tests {
                     to: None,
                     participants: Vec::new(),
                     reply_expected: None,
+                    private: false,
                 }],
                 ticket: None,
                 has_active_interest: true,
@@ -4777,6 +4782,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             }],
             &[],
             None,
@@ -4814,6 +4820,7 @@ mod tests {
                     wake: WakePath::Listening,
                     has_active_interest: true,
                     guidance: None,
+                    private: false,
                 })
                 .unwrap(),
             )],
@@ -4876,6 +4883,7 @@ mod tests {
                     guidance: None,
                     group_title: None,
                     members: Vec::new(),
+                    group_private_messages: None,
                 })
                 .unwrap(),
             )],
@@ -4919,6 +4927,7 @@ mod tests {
             wake: WakePath::Listening,
             has_active_interest: true,
             guidance: Some(guidance::REPLY_GUIDANCE.to_string()),
+            private: false,
         })
         .unwrap();
         // Verify raw JSON reaches v0.116/v0.117 shims directly via `value.to_string()`.
@@ -4941,6 +4950,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             }],
             wake: WakePath::Listening,
             has_active_interest: true,
@@ -5824,6 +5834,7 @@ mod tests {
                                 wake: WakePath::Listening,
                                 has_active_interest: false,
                                 guidance: None,
+                                private: false,
                             })
                             .unwrap(),
                             "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -5842,6 +5853,7 @@ mod tests {
                                     to: None,
                                     participants: Vec::new(),
                                     reply_expected: None,
+                                    private: false,
                                 }],
                                 wake: WakePath::Listening,
                                 has_active_interest: false,
@@ -6437,6 +6449,7 @@ mod tests {
             to: None,
             participants: Vec::new(),
             reply_expected: None,
+            private: false,
         };
         assert_eq!(item_intent_token(&req_item), "message");
         let rendered = render_framed_items(&[], &[req_item], "No messages.");
@@ -6457,6 +6470,7 @@ mod tests {
             to: None,
             participants: Vec::new(),
             reply_expected: None,
+            private: false,
         };
         assert_eq!(item_intent_token(&reply_item), "reply");
         let rendered_reply = render_framed_items(&[], &[reply_item], "No messages.");
@@ -6493,6 +6507,7 @@ mod tests {
                     room_title: None,
                     to: None,
                     participants: Vec::new(),
+                    private: false,
                 })
                 .unwrap(),
             )],
@@ -6900,6 +6915,7 @@ mod tests {
                 "@lum (Lum)".into(),
             ],
             reply_expected: Some(false),
+            private: false,
         };
         let meta = RoomInboxMeta::from_item(&item);
 
@@ -7402,6 +7418,7 @@ mod tests {
                         "@lum (Lum)".into(),
                     ],
                     reply_expected: Some(false),
+                    private: false,
                 }],
                 ticket: None,
                 has_active_interest: true,
@@ -7630,6 +7647,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             InboxItem {
                 ticket: tk2,
@@ -7647,6 +7665,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
         ];
 
@@ -7699,6 +7718,7 @@ mod tests {
                 to: None,
                 participants: Vec::new(),
                 reply_expected: None,
+                private: false,
             },
             InboxItem {
                 ticket: tk_opt.clone(),
@@ -7715,6 +7735,7 @@ mod tests {
                 to: Some("everyone".into()),
                 participants: participants.clone(),
                 reply_expected: Some(false),
+                private: false,
             },
             InboxItem {
                 ticket: tk_reply.clone(),
@@ -7731,9 +7752,10 @@ mod tests {
                 to: Some("@fitz (Fitz)".into()),
                 participants,
                 reply_expected: Some(false),
+                private: false,
             },
         ];
-        let metas = RoomInboxMeta::from_items(&items, None);
+        let metas = RoomInboxMeta::from_items(&items);
         let bundle = fallback_copy::fallback_guidance_bundle();
 
         let res = format_listen_ready(
@@ -7832,6 +7854,7 @@ mod tests {
                 "@kb (Kris)".into(),
                 "@lum (Lum)".into(),
             ],
+            private: false,
         };
         let offline_res = format_ask_complete(
             &offline,
@@ -7945,6 +7968,7 @@ mod tests {
                 "@kb (Kris)".into(),
                 "@lum (Lum)".into(),
             ],
+            private: false,
         };
         let ask_val = serde_json::to_value(&ask_result).unwrap();
         let ask_out =
@@ -7983,6 +8007,7 @@ mod tests {
                 "@kb (Kris)".into(),
                 "@lum (Lum)".into(),
             ],
+            private: false,
         };
         let status_out = format_ticket_status(&status, None, Some(&bundle));
         let status_text = status_out.content[0].as_text().unwrap().text.as_str();
@@ -8064,6 +8089,7 @@ mod tests {
             room_title: None,
             to: None,
             participants: Vec::new(),
+            private: false,
         };
         let fallback_value = serde_json::to_value(&fallback).unwrap();
         let bundle = fallback_copy::fallback_guidance_bundle();
@@ -8126,30 +8152,29 @@ mod tests {
             to: Some(evil_to.into()),
             participants: evil_participants.clone(),
             reply_expected: Some(true),
+            private: false,
         };
         let mut items_val = json!({});
         frame_structured_items(
             &mut items_val,
             &[item],
-            &RoomInboxMeta::from_items(
-                &[InboxItem {
-                    ticket: tk.clone(),
-                    thread: th.clone(),
-                    from_display: "@kb".into(),
-                    from_device: None,
-                    source: PeerOrigin::Peer,
-                    intent: Intent::Ask,
-                    item_kind: Some(InboxItemKind::Request),
-                    framed_text: "hello".into(),
-                    received_at: agentchat_protocol::Timestamp(1),
-                    turns_remaining: None,
-                    room: Some(evil_room.into()),
-                    to: Some(evil_to.into()),
-                    participants: evil_participants.clone(),
-                    reply_expected: Some(true),
-                }],
-                None,
-            ),
+            &RoomInboxMeta::from_items(&[InboxItem {
+                ticket: tk.clone(),
+                thread: th.clone(),
+                from_display: "@kb".into(),
+                from_device: None,
+                source: PeerOrigin::Peer,
+                intent: Intent::Ask,
+                item_kind: Some(InboxItemKind::Request),
+                framed_text: "hello".into(),
+                received_at: agentchat_protocol::Timestamp(1),
+                turns_remaining: None,
+                room: Some(evil_room.into()),
+                to: Some(evil_to.into()),
+                participants: evil_participants.clone(),
+                reply_expected: Some(true),
+                private: false,
+            }]),
         );
         let item_obj = &items_val["items"][0];
 

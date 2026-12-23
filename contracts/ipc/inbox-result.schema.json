@@ -37,6 +37,10 @@
           },
           "type": "array"
         },
+        "private": {
+          "description": "`true` iff only the sender and this session can see this group message\n(ICR ROOM-PRIVATE-001).",
+          "type": "boolean"
+        },
         "received_at": {
           "$ref": "#/$defs/Timestamp"
         },

@@ -274,6 +274,10 @@ impl Group {
     }
 
     async fn with_host_cfg(cfg: DaemonConfig) -> Self {
+        Self::with(cfg, TITLE).await
+    }
+
+    async fn with(cfg: DaemonConfig, title: &str) -> Self {
         let world = World::new();
         let h = member_node(&world, "fitz", "Fitz", cfg).await;
         let a = member_node(&world, "ann", "Ann", live_cfg()).await;
@@ -285,7 +289,7 @@ impl Group {
                 &shim(&h),
                 ShareSessionParams {
                     for_participant: None,
-                    title: Some(TITLE.into()),
+                    title: Some(title.into()),
                     mode: Some(AnsweringMode::LiveReadOnly),
                     shared_paths: vec!["src".into()],
                     ttl_s: None,
@@ -1113,6 +1117,35 @@ async fn private_selector_needs_exactly_one_member() {
     assert!(receive(&g.b, "scoped").await.1.private);
 }
 
+/// `private:` is recognized only at the start of the recipient or right after `<room>/`. Anywhere
+/// else it must fail, never be dropped and posted to the group.
+#[tokio::test]
+async fn misplaced_private_selector_is_refused_and_never_posted_publicly() {
+    for title in [TITLE, "Ops/AOS"] {
+        let g = Group::with(live_cfg(), title).await;
+        for from in [&g.a, &g.h] {
+            let before = from.link.sent.lock().unwrap().len();
+            for peer in [
+                "Kris, private:Lum".to_string(),
+                "Kris, private:everyone".to_string(),
+                "private:private:Kris".to_string(),
+                "Kris/kb/private:Kris".to_string(),
+                format!("x/{title}/private:Kris"),
+                format!("{title}/Kris, private:Lum"),
+                "Ops/AOS/private:Kris".to_string(),
+                "private Kris".to_string(),
+            ] {
+                let res = from.engine.ask(&shim(from), ask(&peer, "nope", 0)).await;
+                assert!(res.is_err(), "{title} {peer}: {res:?}");
+            }
+            assert_eq!(from.link.sent.lock().unwrap().len(), before);
+        }
+        // The short form works whatever the group is called.
+        assert!(send(&g.a, "private:Kris", "short form").await.private);
+        assert!(receive(&g.b, "short form").await.1.private);
+    }
+}
+
 // =================================================================================================
 // Mixed versions
 // =================================================================================================
@@ -1317,6 +1350,62 @@ async fn older_recipients_still_get_private_delivery() {
     quiesce(&g.nodes()).await;
     assert_eq!(g.seen(&g.c).rings, c0);
     g.assert_only_reached("recipient via", &[&g.h, &g.a, &g.b]);
+}
+
+/// `v0.128..v0.142` guests take the first thread they see as the group's default, so a member whose
+/// first message was private later posts to everyone on that private thread id.
+#[tokio::test]
+async fn public_post_on_an_old_recipients_private_thread_stays_public() {
+    let g = Group::new().await;
+    announce_guest_caps(&g, &g.b, v142_caps()).await;
+    let private = send(&g.a, "private:Kris", "first contact").await.thread;
+    let (_, item) = receive(&g.b, "first contact").await;
+    assert_eq!(item.thread, private);
+    answer(&g.b, &item.ticket, "first answer").await;
+    assert!(receive(&g.a, "first answer").await.1.private);
+    g.settle().await;
+
+    let room = g.host_session().await;
+    let mut post = body(
+        &room,
+        request(
+            "old public post",
+            RoomTag {
+                to: vec![],
+                to_sessions: vec![],
+                reply_expected: false,
+                private: None,
+                ..guest_private_tag(&room, &room)
+            },
+        ),
+    );
+    post.thread = private.clone();
+    inject(&g.world, &g.b, &g.h, &g.grant_of(&g.b).await, post).await;
+    for n in [&g.h, &g.a, &g.c] {
+        assert!(!receive(n, "old public post").await.1.private, "{}", n.name);
+    }
+    g.settle().await;
+
+    // The group owns that thread now, so the pair moves to a fresh one and stays private.
+    let next = send(&g.a, "private:Kris", "second contact").await;
+    assert!(next.private);
+    assert_ne!(next.thread, private);
+    let (_, item) = receive(&g.b, "second contact").await;
+    assert!(item.private);
+    answer(&g.b, &item.ticket, "second answer").await;
+    assert!(receive(&g.a, "second answer").await.1.private);
+    quiesce(&g.nodes()).await;
+    // Private text transits the hub's wire, but reaches neither its agent nor Lum.
+    g.assert_only_reached("contact", &[&g.h, &g.a, &g.b]);
+    g.assert_only_reached("second answer", &[&g.h, &g.a, &g.b]);
+    for n in [&g.h, &g.c] {
+        assert!(
+            drain(n)
+                .await
+                .iter()
+                .all(|i| !i.framed_text.contains("contact") && !i.framed_text.contains("answer"))
+        );
+    }
 }
 
 #[tokio::test]

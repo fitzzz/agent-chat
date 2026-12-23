@@ -12,7 +12,8 @@ use agentchat_ipc_contract::{
     DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams, DeviceListResult,
     FindPeerParams, GroupChatSummary, HelloResult, HookEventParams, InboxParams, InboxResult,
     OwnDeviceSummary, PeerSummary, ShareOpenParams, ShareSessionParams, ShareSessionResult,
-    ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams,
+    ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams, split_private_selector,
+    to_private_selector,
 };
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
@@ -51,11 +52,6 @@ use crate::review::{Action, ReviewMode, ReviewState};
 const ROOM_PRIVATE_SHIM_EPOCH: u32 = 5;
 /// Shown when the local daemon is too old to send a private group message.
 const PRIVATE_ASK_OLD_DAEMON_HINT: &str = "Private group messages require an updated Agent Chat daemon. Run `agentchat update` and retry. Nothing was sent.";
-/// Daemon guidance on a private message that waits for the group host to come back online.
-// INTEGRATION(WP-1+3): use agentchat_policy::guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE.
-const GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE: &str = "The chat host's computer is offline. Your private message is queued and will be delivered only to that member when the host reconnects.";
-// INTEGRATION(WP-1+3): import PRIVATE_SELECTOR_PREFIX from agentchat_ipc_contract.
-const PRIVATE_SELECTOR_PREFIX: &str = "private:";
 
 /// How long to wait for the daemon's first snapshot of a screen.
 pub const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
@@ -308,12 +304,6 @@ pub async fn sessions(target: &Target) -> Result<(), CliError> {
     render_sessions_view(&view, &mut out)
 }
 
-// INTEGRATION(WP-1+3): read the typed `AskResult`, `InboxItem`, `GroupChatSummary`, and
-// `GroupMemberSummary` fields instead.
-fn json_flag(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
 fn render_who_value(
     value: &Value,
     daemon_sends_private: bool,
@@ -326,15 +316,12 @@ fn render_who_value(
         writeln!(out, "{pretty}").map_err(io_err)?;
         return Ok(());
     }
-    let group_chats: Vec<(GroupChatSummary, &Value)> = value
+    let group_chats: Vec<GroupChatSummary> = value
         .get("group_chats")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| {
-                    let group = serde_json::from_value::<GroupChatSummary>(v.clone()).ok()?;
-                    Some((group, v))
-                })
+                .filter_map(|v| serde_json::from_value::<GroupChatSummary>(v.clone()).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -349,7 +336,7 @@ fn render_who_value(
         .unwrap_or_default();
 
     let group_sessions: BTreeSet<SharedSessionId> =
-        group_chats.iter().map(|(g, _)| g.session.clone()).collect();
+        group_chats.iter().map(|g| g.session.clone()).collect();
     let mut one_to_one_lines: Vec<String> = Vec::new();
     for peer in &peers {
         let raw_who = format_participant_label(&peer.handle, &peer.display_name)
@@ -378,7 +365,7 @@ fn render_who_value(
 
     if !group_chats.is_empty() {
         writeln!(out, "Group chats").map_err(io_err)?;
-        for (group, raw_group) in &group_chats {
+        for group in &group_chats {
             let distinct_participants: BTreeSet<_> =
                 group.members.iter().map(|m| &m.participant).collect();
             let count = distinct_participants.len();
@@ -391,8 +378,7 @@ fn render_who_value(
             } else {
                 writeln!(out, "  {title} ({people})").map_err(io_err)?;
             }
-            let private_messages = json_flag(raw_group, "private_messages");
-            let private_line = if private_messages {
+            let private_line = if group.private_messages {
                 "available (agentchat ask --private <member> \"...\"; defaults to all)"
             } else if daemon_sends_private {
                 "unavailable (group host needs 'agentchat update')"
@@ -400,7 +386,7 @@ fn render_who_value(
                 "unavailable (this computer needs 'agentchat update')"
             };
             writeln!(out, "    Private 1-on-1: {private_line}").map_err(io_err)?;
-            for (i, member) in group.members.iter().enumerate() {
+            for member in &group.members {
                 let raw_label = format_participant_label(&member.handle, &member.display_name)
                     .unwrap_or_else(|| member.display_name.clone());
                 let mut label =
@@ -429,10 +415,11 @@ fn render_who_value(
                 if member.legacy {
                     status.push_str(" (needs update)");
                 }
-                let private_capable = raw_group["members"]
-                    .get(i)
-                    .is_some_and(|m| json_flag(m, "private_capable"));
-                if private_messages && !private_capable && !member.host && !member.is_self {
+                if group.private_messages
+                    && !member.private_capable
+                    && !member.host
+                    && !member.is_self
+                {
                     status.push_str(" (older build: receives privately, no private badge yet)");
                 }
                 parts.push(status);
@@ -515,8 +502,8 @@ fn render_ask_value(
     let is_group_posted_guidance =
         trimmed_guidance.is_some_and(|g| g == guidance::GROUP_POSTED_GUIDANCE);
 
-    let private = json_flag(value, "private");
-    let private_verb = if trimmed_guidance == Some(GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE) {
+    let private = result.private;
+    let private_verb = if trimmed_guidance == Some(guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE) {
         "Queued privately for"
     } else {
         "Sent privately to"
@@ -588,34 +575,6 @@ fn render_ask_value(
         writeln!(out, "{}", sanitize_cli_text(guidance_text)).map_err(io_err)?;
     }
     Ok(())
-}
-
-/// Splits a leading (or `<room>/`-qualified) case-insensitive `private:` off a recipient,
-/// returning whether it was there and the recipient without it.
-// INTEGRATION(WP-1+3): import split_private_selector from agentchat_ipc_contract.
-fn split_private_selector(raw: &str) -> (bool, String) {
-    let strip = |s: &str| {
-        let (head, rest) = s.split_at_checked(PRIVATE_SELECTOR_PREFIX.len())?;
-        head.eq_ignore_ascii_case(PRIVATE_SELECTOR_PREFIX)
-            .then(|| rest.trim().to_string())
-    };
-    let trimmed = raw.trim();
-    if let Some(member) = strip(trimmed) {
-        return (true, member);
-    }
-    if let Some((room, rest)) = trimmed.split_once('/')
-        && let Some(member) = strip(rest.trim())
-    {
-        return (true, format!("{}/{member}", room.trim()));
-    }
-    (false, trimmed.to_string())
-}
-
-/// The canonical `private:<member>` form of a recipient (idempotent).
-// INTEGRATION(WP-1+3): import to_private_selector from agentchat_ipc_contract.
-fn to_private_selector(raw: &str) -> String {
-    let (_, member) = split_private_selector(raw);
-    format!("{PRIVATE_SELECTOR_PREFIX}{member}")
 }
 
 /// Combines `agentchat ask`'s recipient with `--private` / `--all`. Privacy travels in the
@@ -885,7 +844,7 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
         writeln!(out, "No messages.").map_err(io_err)?;
         return Ok(());
     }
-    for (i, item) in result.items.into_iter().enumerate() {
+    for item in result.items {
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
             let notice = sanitize_cli_notice(&item.framed_text);
             writeln!(out, "{notice}").map_err(io_err)?;
@@ -896,7 +855,7 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
         let room = sanitize_cli_opt_label(item.room.as_deref());
         let body = sanitize_cli_text(&item.framed_text);
         if let Some(room_title) = room {
-            let (to_label, badge) = if json_flag(&value["items"][i], "private") {
+            let (to_label, badge) = if item.private {
                 let to = sanitize_cli_opt_label(item.to.as_deref());
                 (to.unwrap_or_else(|| "you".to_string()), " · private")
             } else {
@@ -4712,11 +4671,12 @@ mod tests {
         // Waiting for the host is not the same as sent.
         assert_eq!(
             render(
-                json!({ "private": true, "guidance": GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE }),
+                json!({ "private": true, "guidance": guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE }),
                 false
             ),
             format!(
-                "Queued privately for @kb (Kris) in AOS ({tk}).\n{GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE}\n"
+                "Queued privately for @kb (Kris) in AOS ({tk}).\n{}\n",
+                guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE
             )
         );
         // A refused or undecided message never claims to have been sent.
@@ -4824,21 +4784,25 @@ mod tests {
             }
             m
         };
-        let render = |private_messages: Value, daemon_sends_private: bool| {
+        // `None` leaves the field out, as daemons before `room_private_v1` do.
+        let render = |private_messages: Option<bool>, daemon_sends_private: bool| {
+            let mut group = json!({
+                "session": SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+                "title": "AOS",
+                "host_display": "Fitz",
+                "members": [
+                    member(1, "Fitz", json!({ "host": true })),
+                    member(2, "Me", json!({ "is_self": true })),
+                    member(3, "Kris", json!({ "private_capable": true })),
+                    member(4, "Lum", json!({})),
+                ]
+            });
+            if let Some(private_messages) = private_messages {
+                group["private_messages"] = json!(private_messages);
+            }
             let mut out = Vec::new();
             render_who_value(
-                &json!({ "peers": [], "group_chats": [{
-                    "session": SharedSessionId::from_timestamp_and_random(1, [1; 10]),
-                    "title": "AOS",
-                    "host_display": "Fitz",
-                    "private_messages": private_messages,
-                    "members": [
-                        member(1, "Fitz", json!({ "host": true })),
-                        member(2, "Me", json!({ "is_self": true })),
-                        member(3, "Kris", json!({ "private_capable": true })),
-                        member(4, "Lum", json!({ "private_capable": false })),
-                    ]
-                }] }),
+                &json!({ "peers": [], "group_chats": [group] }),
                 daemon_sends_private,
                 false,
                 &mut out,
@@ -4848,15 +4812,15 @@ mod tests {
         };
         const NOTE: &str = "(older build: receives privately, no private badge yet)";
 
-        let available = render(json!(true), true);
+        let available = render(Some(true), true);
         assert!(available.contains(
             "    Private 1-on-1: available (agentchat ask --private <member> \"...\"; defaults to all)\n"
         ));
         assert!(available.contains(&format!("    Lum · ONLINE {NOTE}\n")));
         assert_eq!(available.matches(NOTE).count(), 1, "{available}");
 
-        for unset in [json!(false), Value::Null] {
-            let old_host = render(unset.clone(), true);
+        for unset in [Some(false), None] {
+            let old_host = render(unset, true);
             assert!(old_host.contains(
                 "    Private 1-on-1: unavailable (group host needs 'agentchat update')\n"
             ));

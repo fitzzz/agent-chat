@@ -58,9 +58,6 @@ pub struct WaitOutcome {
     /// Raw JSON `"ticket"` object returned alongside `WaitResult::Ready` so additive group
     /// reply metadata (`room`/`room_title`, `to`, `participants`) survives typed decoding.
     pub raw_ticket: Option<serde_json::Value>,
-    /// Raw JSON `"items"` array returned alongside `WaitResult::Ready` so additive per-item
-    /// metadata (`private`, ICR ROOM-PRIVATE-001) survives typed decoding.
-    pub raw_items: Option<serde_json::Value>,
     conn: Option<DedicatedConnection>,
 }
 
@@ -143,25 +140,6 @@ fn parse_wait_result(mut val: serde_json::Value) -> Result<WaitResult, serde_jso
             serde_json::from_value(val)
         }
     }
-}
-
-/// Typed `mcp.wait` result plus the raw JSON parts whose additive fields typed decoding drops.
-struct DecodedWait {
-    result: WaitResult,
-    raw_ticket: Option<serde_json::Value>,
-    raw_items: Option<serde_json::Value>,
-}
-
-fn decode_wait(val: serde_json::Value) -> Result<DecodedWait, WaitLoopError> {
-    let raw_ticket = val.get("ticket").filter(|v| !v.is_null()).cloned();
-    let raw_items = val.get("items").filter(|v| v.is_array()).cloned();
-    let result = parse_wait_result(val)
-        .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
-    Ok(DecodedWait {
-        result,
-        raw_ticket,
-        raw_items,
-    })
 }
 
 fn enum_name<T: Serialize>(v: &T) -> String {
@@ -287,7 +265,7 @@ impl WakeClient {
         cancel: &CancellationToken,
         progress: Option<&ProgressKeepalive>,
         progress_interval_s: u32,
-    ) -> Result<DecodedWait, WaitLoopError> {
+    ) -> Result<(WaitResult, Option<serde_json::Value>), WaitLoopError> {
         let wait_fut = conn.call("mcp.wait", params);
         tokio::pin!(wait_fut);
 
@@ -306,7 +284,10 @@ impl WakeClient {
                     }
                     res = &mut wait_fut => {
                         let val = res.map_err(WaitLoopError::Daemon)?;
-                        return decode_wait(val);
+                        let raw_ticket = val.get("ticket").filter(|v| !v.is_null()).cloned();
+                        let parsed = parse_wait_result(val)
+                            .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
+                        return Ok((parsed, raw_ticket));
                     }
                     _ = ticker.tick() => {
                         count = count.saturating_add(1);
@@ -328,7 +309,10 @@ impl WakeClient {
             () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
             res = &mut wait_fut => {
                 let val = res.map_err(WaitLoopError::Daemon)?;
-                decode_wait(val)
+                let raw_ticket = val.get("ticket").filter(|v| !v.is_null()).cloned();
+                let parsed = parse_wait_result(val)
+                    .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
+                Ok((parsed, raw_ticket))
             }
         }
     }
@@ -361,7 +345,6 @@ impl WakeClient {
                 return Ok(WaitOutcome {
                     result: WaitResult::Timeout,
                     raw_ticket: None,
-                    raw_items: None,
                     conn: None,
                 });
             }
@@ -409,7 +392,6 @@ impl WakeClient {
                                 return Ok(WaitOutcome {
                                     result: WaitResult::Timeout,
                                     raw_ticket: None,
-                                    raw_items: None,
                                     conn: None,
                                 });
                             }
@@ -438,7 +420,6 @@ impl WakeClient {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
                                 raw_ticket: None,
-                                raw_items: None,
                                 conn: None,
                             });
                         }
@@ -470,7 +451,6 @@ impl WakeClient {
                 return Ok(WaitOutcome {
                     result: WaitResult::Timeout,
                     raw_ticket: None,
-                    raw_items: None,
                     conn: None,
                 });
             }
@@ -485,11 +465,7 @@ impl WakeClient {
             let wait_res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
-                () = tokio::time::sleep_until(deadline) => Ok(DecodedWait {
-                    result: WaitResult::Timeout,
-                    raw_ticket: None,
-                    raw_items: None,
-                }),
+                () = tokio::time::sleep_until(deadline) => Ok((WaitResult::Timeout, None)),
                 res = Self::wait_once(
                     &mut conn,
                     &attempt_params,
@@ -500,26 +476,17 @@ impl WakeClient {
             };
 
             match wait_res {
-                Ok(DecodedWait {
-                    result: WaitResult::Timeout,
-                    ..
-                }) => {
+                Ok((WaitResult::Timeout, _)) => {
                     return Ok(WaitOutcome {
                         result: WaitResult::Timeout,
                         raw_ticket: None,
-                        raw_items: None,
                         conn: None,
                     });
                 }
-                Ok(DecodedWait {
-                    result,
-                    raw_ticket,
-                    raw_items,
-                }) => {
+                Ok((result, raw_ticket)) => {
                     return Ok(WaitOutcome {
                         result,
                         raw_ticket,
-                        raw_items,
                         conn: Some(conn),
                     });
                 }
@@ -542,7 +509,6 @@ impl WakeClient {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
                                 raw_ticket: None,
-                                raw_items: None,
                                 conn: None,
                             });
                         }
@@ -567,7 +533,6 @@ impl WakeClient {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
                                 raw_ticket: None,
-                                raw_items: None,
                                 conn: None,
                             });
                         }
@@ -653,13 +618,12 @@ pub fn spawn_channel_pump(
             let res =
                 WakeClient::wait_once(c, &params, &cancel, None, wake.progress_interval_s).await;
             match res {
-                Ok(DecodedWait {
-                    result:
-                        WaitResult::Ready {
-                            delivery, notices, ..
-                        },
-                    ..
-                }) => {
+                Ok((
+                    WaitResult::Ready {
+                        delivery, notices, ..
+                    },
+                    _,
+                )) => {
                     let mut send_ok = true;
                     for notice in notices {
                         let notif =
@@ -690,14 +654,8 @@ pub fn spawn_channel_pump(
                         conn = None;
                     }
                 }
-                Ok(DecodedWait {
-                    result: WaitResult::Timeout,
-                    ..
-                }) => {}
-                Ok(DecodedWait {
-                    result: WaitResult::Idle | WaitResult::Busy { .. } | WaitResult::Superseded,
-                    ..
-                }) => {
+                Ok((WaitResult::Timeout, _)) => {}
+                Ok((WaitResult::Idle | WaitResult::Busy { .. } | WaitResult::Superseded, _)) => {
                     let notified = activity_notify.notified();
                     tokio::select! {
                         biased;

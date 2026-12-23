@@ -50,6 +50,10 @@
       "default": false,
       "type": "boolean"
     },
+    "private": {
+      "description": "`true` iff this reply answered a private 1-member group message and went only to its\nsender (ICR ROOM-PRIVATE-001).",
+      "type": "boolean"
+    },
     "redactions": {
       "format": "uint32",
       "minimum": 0,

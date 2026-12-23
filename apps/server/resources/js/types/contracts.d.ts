@@ -63,7 +63,14 @@ to_sessions?: Array<SharedSessionId>,
  * `true` iff this envelope carries the hub's auto-streak pause notice (intercepted pre-policy
  * on `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).
  */
-auto_paused_notice?: boolean, };
+auto_paused_notice?: boolean, 
+/**
+ * Present ONLY on private 1-member group messages (ICR ROOM-PRIVATE-001): nobody but the
+ * sender and `private.peer` may ever receive the message, its reply, or its failure.
+ */
+private?: RoomPrivate | null, };
+
+export type RoomPrivate = { peer: SharedSessionId, };
 
 export type RoomMember = { participant: ParticipantId, device: DeviceId, handle: string, display_name: string, device_name: string, session_title: string, host: boolean, legacy: boolean, 
 /**
@@ -75,7 +82,11 @@ session?: SharedSessionId | null,
  * they stay in the group, are shown as disconnected (never as connected), and catch up on
  * missed messages when their session returns (ICR ROOM-PRESENCE-001).
  */
-disconnected?: boolean, };
+disconnected?: boolean, 
+/**
+ * `true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).
+ */
+private_capable?: boolean, };
 
 export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, 
 /**

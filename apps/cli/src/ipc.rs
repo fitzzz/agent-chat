@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    CAP_MESSAGE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams, HelloResult,
-    IPC_VERSION, ShimContext,
+    CAP_MESSAGE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams,
+    HelloResult, IPC_VERSION, ShimContext,
 };
 use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
 use agentchat_platform_portable::{
@@ -19,10 +19,6 @@ use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 use crate::CliError;
 use crate::grokbot::is_hinted;
 use crate::update::manifest::{InstallReceipt, SUPERVISOR_ON_DEMAND};
-
-/// Client understands private 1-member group messages (ICR ROOM-PRIVATE-001).
-// INTEGRATION(WP-1+3): import CAP_ROOM_PRIVATE_V1 from agentchat_ipc_contract.
-pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);

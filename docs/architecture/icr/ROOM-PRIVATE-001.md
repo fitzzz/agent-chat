@@ -62,12 +62,13 @@ Public messages serialize byte for byte as before. The capability travels in the
 
 ### `crates/ipc-contract`
 
-- Re-export `CAP_ROOM_PRIVATE_V1`; add `PRIVATE_SELECTOR_PREFIX = "private:"`, `split_private_selector`, and `to_private_selector`. They accept `private:<member>` and `<room>/private:<member>`.
+- Re-export `CAP_ROOM_PRIVATE_V1`; add `PRIVATE_SELECTOR_PREFIX = "private:"`, `split_private_selector`, and `to_private_selector`. They accept `private:<member>` and `<room>/private:<member>`, split at the first `/`. `private:` anywhere else (`Kris, private:Lum`, or after a room title that contains `/`) matches no member, so the message is refused, not posted. `private:<member>` works for every room title.
 - Additive response fields, all `#[serde(default)]` and omitted when unset: `private: bool` on `AskResult`, `TicketStatusResult`, `InboxItem`, and `ReplyResult`; `GroupChatSummary.private_messages: bool`; `GroupMemberSummary.private_capable: bool`; `ConnectResult.group_private_messages: Option<bool>`.
 - **`AskParams` deliberately gains no field.** An older daemon ignores fields it does not know, so `AskParams.private` would be dropped and the message broadcast. The shim and the CLI write privacy into `peer` as `private:<member>`, which an older daemon cannot resolve to anyone.
 
 ### `crates/policy`
 
+- `InboxResult.preamble_peer` is a private preamble only when every peer item in the batch is private. The shim picks a preamble per message, so a mixed batch never labels a public message private or the reverse.
 - `frame_private_room_peer_message` renders `visibility="private"` right after `room="..."` and lists only the two parties in `participants`. `RoomFrameMeta` and `frame_room_peer_message` keep their signatures and output.
 - `evaluate_request` rejects a malformed private tag with `ReasonCode::PolicyDenied` (`g4:room_private_invalid`): it must have `reply_expected`, must not have `quiet`, `auto_paused_notice`, or `in_reply_to`, and its canonical intent must be `Ask`.
 - New static guidance: `TOOL_DESC_ASK_PRIVATE_SELECTOR`, `PREAMBLE_GROUP_PRIVATE`, `PREAMBLE_GROUP_PRIVATE_CLOSED` (both with a `_LEGACY` form), `REPLY_GUIDANCE_PRIVATE`, and `GROUP_PRIVATE_{SENT_GUIDANCE, HOST_UNSUPPORTED_GUIDANCE, OLD_RECIPIENT_GUIDANCE, HOST_OFFLINE_GUIDANCE, RECIPIENT_AWAY_GUIDANCE, ONE_MEMBER_ONLY, NOT_DELIVERED, TURN_SCOPE}`. All are hashed into `guidance_rev()`.
@@ -117,6 +118,8 @@ An older daemon that reads newer state ignores the fields it does not know. It d
 | --- | --- |
 | Tickets, inbox entries, confined turns | `room_session: None`, `room_host: None`, and `private_room: Some(PrivateRoomRef { host, session, peer_session })`. A rolled-back daemon sees an ordinary 1:1 item and replies only to the sender. |
 | Guest-to-guest bridges | Encrypted `SecretStore` key `agentchat/room-private-relays`, never `agentchat/room-relays`. `question_text` is always empty. |
+| Held and stored deliveries | `to_record` and `to_delivery_record` replace `RoomTag.session` with the nil session on private copies, so an older daemon cannot announce a declined private hold to the group. Current daemons find the room through the authenticated grant. |
+| Open guest-to-guest relays | No SQLite task row on the host. An older daemon would use that row to adopt the recipient's reply and show it to the host. |
 | Room history | Never written. `RoomHistoryReplay` cannot return a private message. |
 
 After a rollback the old hub cannot see private bridges and rebuilds no ticket for them, so G4 refuses a late guest-to-guest reply. It is lost, not leaked.
@@ -157,7 +160,8 @@ Either side may upgrade first. `StoredRooms.host_announced_wire_caps` records wh
 
 - `crates/engine/tests/room_private.rs`: four-member canary (host `H`, guests `A`, `B`, `C`) for `A -> B`, `H -> B`, and `A -> H`. Bystanders must receive zero envelopes, inbox items, wakes, activity, and history across replies, automatic replies, edited replies, declines, unanswered turns, DLP blocks, expiry, and removal.
 - The same suite covers the old-host refusal, the nil addressee against the `v0.128` lookup rule and the `v0.142` hub path (with the negative proof that an empty `to` would broadcast), old recipients, old shims, hop isolation, and cap convergence in both upgrade orders.
-- `restart_continuity.rs` checks that `agentchat/room-relays` holds no private bridge and that private records read by the `v0.142` structs have `room_session: None`. `holiday_catchup.rs` checks that replay returns no private entry and no gap.
-- `group_chat.rs` guards the default: public asks keep their fan-out, history, and `RoomTag` JSON.
+- It also covers restart (`agentchat/room-relays` holds no private bridge, and private tickets have `room_session: None`), history replay (no private entry and no gap), a misplaced `private:` selector, an old recipient posting publicly on a private thread id, and the public default (fan-out and `RoomTag` JSON).
+- `room/persist.rs` unit tests cover private bridge expiry, and `ipc.rs` covers the epoch 4 `ask` description. `rolled_back_hub_rejects_...` replays the envelope through the public hub path; no old binary was run.
+- `group_chat.rs`, `holiday_catchup.rs`, and `restart_continuity.rs` guard the unchanged public behavior.
 - `apps/mcp` and `apps/cli` unit tests cover the `visibility` schema, rejection of guessed privacy arguments and of `private:` with `visibility: "all"`, the `--private` / `--all` conflict, the old-daemon refusal, and framing.
 - Gates: `mise run contracts:check`, `mise run compat:check`, `mise run arch:wasm`, and `mise run verify`.

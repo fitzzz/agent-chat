@@ -69,6 +69,7 @@ fn generate_ts_contracts() -> String {
         agentchat_protocol::Provenance::decl(&cfg),
         agentchat_protocol::RoomAuthor::decl(&cfg),
         agentchat_protocol::RoomTag::decl(&cfg),
+        agentchat_protocol::RoomPrivate::decl(&cfg),
         agentchat_protocol::RoomMember::decl(&cfg),
         agentchat_protocol::RoomHistoryEntry::decl(&cfg),
         agentchat_protocol::Request::decl(&cfg),

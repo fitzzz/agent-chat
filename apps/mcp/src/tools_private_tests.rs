@@ -440,7 +440,7 @@ fn mixed_public_and_private_batch_isolates_preambles() {
         public_item(4, "request", true),
     ]);
     let items: Vec<InboxItem> = serde_json::from_value(raw.clone()).unwrap();
-    let metas = RoomInboxMeta::from_items(&items, Some(&raw));
+    let metas = RoomInboxMeta::from_items(&items);
     let buckets: Vec<PreambleBucket> = items
         .iter()
         .zip(&metas)

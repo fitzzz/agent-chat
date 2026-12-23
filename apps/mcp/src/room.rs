@@ -2,9 +2,12 @@
 //! (ICR GROUP-CHAT-001) and private 1-member group messages (ICR ROOM-PRIVATE-001).
 
 use agentchat_ipc_contract::InboxItem;
-pub use agentchat_ipc_contract::{CAP_ROOM_V1, GroupMemberSummary};
+pub use agentchat_ipc_contract::{
+    CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, GroupMemberSummary, split_private_selector,
+    to_private_selector,
+};
 use agentchat_policy::{
-    FRAME_CLOSE_SENTINEL, PeerFrame, RoomFrameMeta, SafeLabel, format_participant_label,
+    PeerFrame, RoomFrameMeta, SafeLabel, format_participant_label, frame_private_room_peer_message,
     frame_room_peer_message,
 };
 use serde::{Deserialize, Serialize};
@@ -12,42 +15,6 @@ use serde_json::Value;
 
 /// Maximum number of participant labels included in a single group-chat frame banner.
 pub const MAX_ROOM_FRAME_PARTICIPANTS: usize = 8;
-
-// INTEGRATION(WP-1+2): `pub use agentchat_ipc_contract::{CAP_ROOM_PRIVATE_V1, split_private_selector,
-// to_private_selector};` and delete the three local mirrors below.
-/// Capability advertised by shims that render private 1-member group messages.
-pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
-
-const PRIVATE_SELECTOR_PREFIX: &str = "private:";
-
-fn strip_private_prefix(raw: &str) -> Option<&str> {
-    let head = raw.get(..PRIVATE_SELECTOR_PREFIX.len())?;
-    head.eq_ignore_ascii_case(PRIVATE_SELECTOR_PREFIX)
-        .then(|| raw[PRIVATE_SELECTOR_PREFIX.len()..].trim())
-}
-
-/// Splits `private:<member>` or `<room>/private:<member>` into `(true, <member>)` or
-/// `(true, <room>/<member>)`; every other selector returns `(false, <trimmed>)`.
-#[must_use]
-pub fn split_private_selector(raw: &str) -> (bool, String) {
-    let trimmed = raw.trim();
-    if let Some(rest) = strip_private_prefix(trimmed) {
-        return (true, rest.to_string());
-    }
-    if let Some((room, member)) = trimmed.split_once('/')
-        && let Some(rest) = strip_private_prefix(member.trim())
-    {
-        return (true, format!("{}/{rest}", room.trim()));
-    }
-    (false, trimmed.to_string())
-}
-
-/// Canonical fail-closed IPC selector for a private message (idempotent).
-#[must_use]
-pub fn to_private_selector(raw: &str) -> String {
-    let (_, inner) = split_private_selector(raw);
-    format!("{PRIVATE_SELECTOR_PREFIX}{inner}")
-}
 
 /// Additive group-chat metadata carried on an `InboxItem` (ICR GROUP-CHAT-001).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,26 +72,14 @@ impl RoomInboxMeta {
             to,
             participants,
             reply_expected: item.reply_expected,
-            // INTEGRATION(WP-1+2): `private: item.private`. Until then `from_items` reads the flag
-            // from the raw daemon JSON because typed decoding drops it.
-            private: false,
+            private: item.private,
         }
     }
 
-    /// Extracts one `RoomInboxMeta` per typed `InboxItem`. `raw_items` is the daemon's `items`
-    /// array those items were decoded from (same order), so `private` survives typed decoding.
+    /// Extracts one `RoomInboxMeta` per typed `InboxItem`.
     #[must_use]
-    pub fn from_items(items: &[InboxItem], raw_items: Option<&Value>) -> Vec<Self> {
-        let raw = raw_items.and_then(Value::as_array);
-        items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let mut meta = Self::from_item(item);
-                meta.private |= raw.and_then(|r| r.get(idx)).is_some_and(value_is_private);
-                meta
-            })
-            .collect()
+    pub fn from_items(items: &[InboxItem]) -> Vec<Self> {
+        items.iter().map(Self::from_item).collect()
     }
 
     /// Tolerantly extracts additive room metadata from a raw daemon `InboxItem` JSON value
@@ -282,28 +237,14 @@ pub fn format_private_room_peer_frame(
     to: Option<&str>,
     participants: &[String],
 ) -> String {
-    // INTEGRATION(WP-1+2): delegate to `agentchat_policy::frame_private_room_peer_message` with
-    // `RoomFrameMeta { to: private_to(to), room, participants }`.
-    //
-    // Ring 0 does all sanitizing here: a participant-free banner always ends `room="..."⟧`, so the
-    // trusted attributes are appended before that closing sentinel on the first line only.
-    let base = frame_room_peer_message(
+    frame_private_room_peer_message(
         frame,
         &RoomFrameMeta {
             to: private_to(to),
             room,
-            participants: &[],
+            participants,
         },
-    );
-    let (banner, rest) = base.split_once('\n').unwrap_or((base.as_str(), ""));
-    let head = banner.strip_suffix(FRAME_CLOSE_SENTINEL).unwrap_or(banner);
-    let labels = sanitize_room_participants(participants);
-    let participants_attr = if labels.is_empty() {
-        String::new()
-    } else {
-        format!(" participants=\"{}\"", labels.join(", "))
-    };
-    format!("{head} visibility=\"private\"{participants_attr}{FRAME_CLOSE_SENTINEL}\n{rest}")
+    )
 }
 
 /// Frames a peer message using [`format_private_room_peer_frame`] for private group messages,
@@ -483,27 +424,6 @@ mod tests {
         );
         assert!(framed.contains("to=\"everyone\" room=\"Ops\"⟧"));
         assert!(!framed.contains("participants="));
-    }
-
-    // INTEGRATION(WP-1+2): drop once the Ring-0 helpers own these cases.
-    #[test]
-    fn private_selector_helpers_split_and_lower_idempotently() {
-        for (raw, private, inner) in [
-            ("private:Kris", true, "Kris"),
-            ("  PRIVATE:  Kris/kb ", true, "Kris/kb"),
-            ("AOS / private: Kris", true, "AOS/Kris"),
-            ("private:", true, ""),
-            ("Kris", false, "Kris"),
-            ("Kris/kb", false, "Kris/kb"),
-            ("private Kris", false, "private Kris"),
-            ("privé:Kris", false, "privé:Kris"),
-            ("", false, ""),
-        ] {
-            assert_eq!(split_private_selector(raw), (private, inner.to_string()));
-            let lowered = to_private_selector(raw);
-            assert_eq!(lowered, format!("private:{inner}"));
-            assert_eq!(to_private_selector(&lowered), lowered);
-        }
     }
 
     #[test]
