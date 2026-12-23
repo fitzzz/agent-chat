@@ -313,3 +313,107 @@ async fn cli_ask_and_inbox_render_group_posted_to_and_room_headers() {
     server.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs `agentchat ask` against a daemon of the given epoch; returns the output and the `peer` of
+/// every `mcp.ask` that daemon received.
+async fn ask_against_epoch(
+    epoch: Option<u32>,
+    args: &[&str],
+) -> (std::process::Output, Vec<Value>) {
+    let (dir, endpoint) = temp_endpoint("ask-private");
+    let listener = PortableIpc.bind(&endpoint).await.unwrap();
+    let server = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(conn.stream);
+        let mut r = BufReader::new(r);
+        let mut peers = Vec::new();
+        let mut buf = Vec::new();
+        while read_frame(&mut r, &mut buf, 1 << 20).await.unwrap_or(false) {
+            let req: JsonRpcRequest = serde_json::from_slice(&buf).unwrap();
+            buf.clear();
+            let result = if req.method == "daemon.hello" {
+                json!({
+                    "ipc_version": IPC_VERSION,
+                    "view_contract": VIEW_CONTRACT_VERSION,
+                    "daemon_build": epoch.map(|epoch| json!({
+                        "release": "0.143",
+                        "boot_id": "boot",
+                        "shim_epoch": epoch,
+                        "min_recommended_shim_epoch": 1,
+                        "min_required_shim_epoch": 0,
+                        "guidance_rev": "rev"
+                    }))
+                })
+            } else {
+                assert_eq!(req.method, "mcp.ask");
+                peers.push(req.params["peer"].clone());
+                json!({
+                    "ticket": TaskId::from_timestamp_and_random(5, [5; 10]),
+                    "thread": ThreadId::from_timestamp_and_random(6, [6; 10]),
+                    "state": "submitted",
+                    "private": true,
+                    "room_title": "AOS",
+                    "to": "@kb (Kris)"
+                })
+            };
+            write_response(&mut w, req.id, result).await;
+        }
+        peers
+    });
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let output = tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_cli(&endpoint, &args)
+    })
+    .await
+    .unwrap();
+    let peers = server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (output, peers)
+}
+
+#[tokio::test]
+async fn cli_ask_private_reaches_one_member_or_nobody() {
+    for args in [
+        ["ask", "--private", "Kris", "hi"].as_slice(),
+        &["ask", "private:Kris", "hi"],
+    ] {
+        let (output, peers) = ask_against_epoch(Some(5), args).await;
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(peers, [json!("private:Kris")]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with("Sent privately to @kb (Kris) in AOS ("),
+            "{stdout}"
+        );
+
+        for old in [None, Some(4)] {
+            let (output, peers) = ask_against_epoch(old, args).await;
+            assert!(!output.status.success(), "{output:?}");
+            assert!(peers.is_empty(), "{old:?}: {peers:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("`agentchat update`"), "{stderr}");
+            assert!(stderr.contains("Nothing was sent."), "{stderr}");
+        }
+    }
+
+    let (output, peers) = ask_against_epoch(Some(4), &["ask", "--all", "Kris", "hi"]).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(peers, [json!("Kris")]);
+}
+
+#[test]
+fn cli_ask_refuses_all_with_a_private_recipient_before_connecting() {
+    let (dir, endpoint) = temp_endpoint("ask-conflict");
+    for args in [
+        ["ask", "--all", "--private", "Kris", "hi"].as_slice(),
+        &["ask", "--all", "private:Kris", "hi"],
+    ] {
+        let output = run_cli(&endpoint, args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--all"), "{stderr}");
+        assert!(!stderr.contains("agentchatd"), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
