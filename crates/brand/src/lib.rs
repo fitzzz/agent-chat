@@ -14,7 +14,10 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// addressing rules to `INSTRUCTIONS_*`.
 /// Epoch 4 (`p-17-agy-alwaysload-mcp-tools` -> Option A): removes `antigravity/alwaysLoad` from
 /// `ask`, `close_session`, `inbox`, and `reply`, keeping only `listen` always-loaded in Antigravity.
-pub const SHIM_EPOCH: u32 = 4;
+/// Epoch 5 (ICR ROOM-PRIVATE-001): adds optional `visibility` (`all` by default, or `private`) to
+/// the MCP `ask` schema, `CAP_ROOM_PRIVATE_V1` to `SHIM_CAPABILITIES`, and private-message rules to
+/// `INSTRUCTIONS_*`.
+pub const SHIM_EPOCH: u32 = 5;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;
