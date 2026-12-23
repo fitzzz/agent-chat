@@ -405,6 +405,11 @@ pub struct PresenceProof {
 #[async_trait]
 pub trait UserPresence: Send + Sync {
     async fn available(&self) -> bool;
+    /// Optional machine-independent static diagnostic describing why `available()` returned
+    /// `false` (e.g. missing `pkcheck` vs missing/invalid polkit policy file).
+    async fn unavailable_reason(&self) -> Option<String> {
+        None
+    }
     async fn verify(&self, reason: &str) -> Result<PresenceProof, PlatformError>;
 }
 
