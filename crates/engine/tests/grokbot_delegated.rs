@@ -1400,3 +1400,247 @@ impl Ipc {
         }
     }
 }
+
+#[tokio::test]
+async fn multiple_grokbots_on_one_container_share_one_group_link_with_isolated_rings_and_private_dms()
+ {
+    let world = World::new();
+    let fitz = world.node("fitz").await;
+    let _ = fitz
+        .engine
+        .hook_event_async(
+            &Caller {
+                kind: ClientKind::Hook,
+                tty: false,
+                endpoint: Some(fitz.endpoint.clone()),
+                capabilities: BTreeSet::new(),
+            },
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "SessionStart".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Build ONE shared Grokbot container daemon hosting 4 distinct `HostDelegated` bot slugs.
+    let ep_it = EndpointId("ep_grokbot_it-bot_0001".into());
+    let ep_lead = EndpointId("ep_grokbot_lead-reassignment_0002".into());
+    let ep_courts = EndpointId("ep_grokbot_courts-bot-1_0003".into());
+    let ep_portal = EndpointId("ep_grokbot_portal-bot_0004".into());
+    let make_bot_summary = |id: &EndpointId, slug: &str| EndpointSummary {
+        id: id.clone(),
+        title: slug.into(),
+        runs_in: "Grokbot".into(),
+        connector_id: "grokbot".into(),
+        wakes_by_itself: true,
+        cwd: None,
+        repo_root: None,
+    };
+    let root = temp_root("multi-grokbot-box");
+    let mut box_node = world
+        .node_with_root("lum-box", live_cfg(), None, None, root.clone())
+        .await;
+    box_node.endpoint = ep_it.clone();
+    let fake = FakeEndpoints::new(vec![
+        make_bot_summary(&ep_it, "it-bot"),
+        make_bot_summary(&ep_lead, "lead-reassignment"),
+        make_bot_summary(&ep_courts, "courts-bot-1"),
+        make_bot_summary(&ep_portal, "portal-bot"),
+    ])
+    .with_host_confined(ep_it.clone())
+    .with_host_confined(ep_lead.clone())
+    .with_host_confined(ep_courts.clone())
+    .with_host_confined(ep_portal.clone());
+    let mut container = Bot {
+        node: box_node,
+        fake,
+        root,
+        profile: RuntimeProfile::Grokbot,
+    };
+    container.rebuild(&world).await;
+
+    let full_mcp = |ep: EndpointId| -> Caller {
+        let mut c = Caller::mcp(ep);
+        c.capabilities.insert(CAP_MESSAGE_V1.to_string());
+        c.capabilities.insert(CAP_ROOM_V1.to_string());
+        c.capabilities
+            .insert(agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string());
+        c
+    };
+
+    let share = fitz
+        .engine
+        .share_session(
+            &full_mcp(fitz.endpoint.clone()),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Ops Team Bot Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Connect 3 Grokbots on the SAME shared container daemon to the SAME group invite link.
+    let c_it = container
+        .node
+        .engine
+        .connect_share(&full_mcp(ep_it.clone()), &share.share_url)
+        .await
+        .unwrap();
+    let c_lead = container
+        .node
+        .engine
+        .connect_share(&full_mcp(ep_lead.clone()), &share.share_url)
+        .await
+        .unwrap();
+    let c_courts = container
+        .node
+        .engine
+        .connect_share(&full_mcp(ep_courts.clone()), &share.share_url)
+        .await
+        .unwrap();
+    assert_ne!(c_it.session, c_lead.session);
+    assert_ne!(c_it.session, c_courts.session);
+
+    // Wait until Fitz sees all 4 members (Fitz + 3 Grokbots).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5_000);
+    loop {
+        let groups = fitz
+            .engine
+            .find_peer_for(&full_mcp(fitz.endpoint.clone()), "")
+            .await
+            .unwrap()
+            .group_chats;
+        if groups.first().is_some_and(|g| g.members.len() == 4) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all 3 Grokbots must join the group room"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Drain initial join notices so ring counts start clean.
+    for ep in [&ep_it, &ep_lead, &ep_courts] {
+        let _ = container.node.engine.inbox(
+            &full_mcp(ep.clone()),
+            &InboxParams {
+                include_notes: true,
+                limit: None,
+                ticket: None,
+                now: true,
+            },
+        );
+    }
+    let rings_before = container.fake.recorded_rings().len();
+
+    // Fitz privately messages `lead-reassignment` directly by bare slug!
+    let priv_res = fitz
+        .engine
+        .ask(
+            &full_mcp(fitz.endpoint.clone()),
+            AskParams {
+                peer: "private:lead-reassignment".into(),
+                text: "Private task for lead-reassignment only".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(0),
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(priv_res.private);
+
+    // Only `ep_lead` is rung (zero webhook wakes on `it-bot` or `courts-bot-1`)!
+    assert!(
+        eventually(3_000, || {
+            container.fake.recorded_rings().len() > rings_before
+        })
+        .await,
+        "lead-reassignment must be woken via HostDelegated ring"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let new_rings = &container.fake.recorded_rings()[rings_before..];
+    assert_eq!(
+        new_rings.len(),
+        1,
+        "only lead-reassignment may be rung (exactly 1 new ring): {new_rings:?}"
+    );
+    assert_eq!(
+        new_rings[0].0, ep_lead,
+        "the sole webhook wake must target ep_lead, never sibling bots"
+    );
+
+    // `lead-reassignment` reads its private message and replies; siblings have empty inboxes.
+    let lead_inbox = container.node.engine.inbox(
+        &full_mcp(ep_lead.clone()),
+        &InboxParams {
+            include_notes: false,
+            limit: None,
+            ticket: None,
+            now: true,
+        },
+    );
+    let item = lead_inbox
+        .items
+        .iter()
+        .find(|i| {
+            i.framed_text
+                .contains("Private task for lead-reassignment only")
+        })
+        .expect("lead-reassignment must see its private message");
+    assert!(item.private);
+
+    for sibling in [&ep_it, &ep_courts] {
+        let sib_inbox = container.node.engine.inbox(
+            &full_mcp(sibling.clone()),
+            &InboxParams {
+                include_notes: false,
+                limit: None,
+                ticket: None,
+                now: true,
+            },
+        );
+        assert!(
+            sib_inbox.items.is_empty(),
+            "sibling {sibling:?} must not see lead-reassignment's private message: {:?}",
+            sib_inbox.items
+        );
+    }
+
+    container
+        .node
+        .engine
+        .reply(
+            &full_mcp(ep_lead.clone()),
+            ReplyParams {
+                ticket: item.ticket.clone(),
+                text: "Lead bot finished private task".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Advance past `delegated_cooling_s` (15 s) so the HostDelegated cooling window clears, then
+    // connect a 4th Grokbot (`portal-bot`) and confirm it joins cleanly as its own member!
+    world.clock.advance_ms(20_000);
+    assert!(!container.node.engine.has_active_delegated_turn());
+    let c_portal = container
+        .node
+        .engine
+        .connect_share(&full_mcp(ep_portal.clone()), &share.share_url)
+        .await
+        .unwrap();
+    assert_ne!(c_portal.session, c_it.session);
+    assert_ne!(c_portal.session, c_lead.session);
+    assert_ne!(c_portal.session, c_courts.session);
+}

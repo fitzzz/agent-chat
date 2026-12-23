@@ -71,10 +71,19 @@ fn member_matches_tier2(m: &RoomTargetMember, token_lower: &str) -> bool {
     if !dev.is_empty() && token_lower == dev {
         return true;
     }
-    if token_lower == m.label().to_lowercase() {
+    let base_label = m.label().to_lowercase();
+    if token_lower == base_label {
+        return true;
+    }
+    if !st.is_empty()
+        && ((!m.host && token_lower == st) || token_lower == format!("{base_label} - {st}"))
+    {
         return true;
     }
     if !dev.is_empty() {
+        if token_lower == format!("{base_label} - {dev}") {
+            return true;
+        }
         if !h.is_empty()
             && (token_lower == format!("{h}/{dev}") || token_lower == format!("@{h}/{dev}"))
         {
@@ -375,7 +384,6 @@ impl Engine {
             if !seen.insert(key) {
                 continue;
             }
-            let is_local_guest = room.host == me;
             let other_members = room
                 .members
                 .iter()
@@ -384,11 +392,7 @@ impl Engine {
                         m,
                         &me,
                         room.self_session.as_ref(),
-                        if is_local_guest {
-                            room.self_session_title.as_deref()
-                        } else {
-                            None
-                        },
+                        room.self_session_title.as_deref(),
                     )
                 })
                 .map(|m| RoomTargetMember {

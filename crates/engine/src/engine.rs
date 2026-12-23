@@ -674,7 +674,7 @@ pub struct State {
     pub inbox: Vec<InboxEntry>,
     pub leases: BTreeMap<EndpointId, TaintedTurnLease>,
     pub owner_shares: BTreeMap<ShareId, OwnerShare>,
-    pub redeems: BTreeMap<ShareId, PendingRedeem>,
+    pub redeems: BTreeMap<GrantId, PendingRedeem>,
     pub session_grants: BTreeMap<SharedSessionId, BTreeSet<GrantId>>,
     pub session_shares: BTreeMap<SharedSessionId, BTreeSet<ShareId>>,
     pub revoked_received: BTreeSet<GrantId>,
@@ -774,8 +774,8 @@ pub struct State {
     pub restrict_reads_to_workspace: bool,
     /// Cleared live deliveries awaiting reply (for `NoAnswer` escalation and wake doorbells).
     pub live_deliveries: BTreeMap<TaskId, Cleared<InboundDelivery>>,
-    /// Shares opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.
-    pub pending_pairs: BTreeMap<ShareId, EndpointId>,
+    /// Grants opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.
+    pub pending_pairs: BTreeMap<GrantId, EndpointId>,
     /// Monotonic generation incremented on close-all so in-flight connects cannot create sessions
     /// after the human closed everything.
     pub connect_cancel_gen: u64,

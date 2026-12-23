@@ -1099,3 +1099,149 @@ async fn notify_users_bulk_uses_single_batched_query_and_notifies_all_active_dev
         "every active device notified once, revoked device skipped"
     );
 }
+
+#[laravel::test]
+async fn shared_device_multi_session_group_redeem_issues_distinct_grants_and_per_session_remove(
+    app: Application,
+) {
+    let fitz_user = user("fitz_bots").await;
+    let lum_user = user("lum_bots").await;
+    let carol_user = user("carol_bots").await;
+
+    let fitz = enroll(&app, &fitz_user, "fitz-host", 120).await;
+    let lum_box = enroll(&app, &lum_user, "lum-grokbot-box", 121).await;
+    let carol = enroll(&app, &carol_user, "carol-box", 122).await;
+
+    let group_share = create_group_share(&app, &fitz, "Ops Team Bot Room", None, 123).await;
+
+    let redeem_for_session = |dev: &TestDevice, ss: &SharedSessionId| {
+        let app = app.clone();
+        let share_id = group_share.id.clone();
+        let token = dev.token.clone();
+        let redeem_token = B64(group_share.derived.redeem_token.to_vec());
+        let ss = ss.clone();
+        async move {
+            app.post(format!("/api/v1/shares/{share_id}/redeem"))
+                .token(&token)
+                .json(json!({
+                    "redeem_token": redeem_token,
+                    "grantee_shared_session": ss,
+                }))
+                .await
+        }
+    };
+
+    let ss_it = session_id(124);
+    let ss_lead = session_id(125);
+    let ss_courts = session_id(126);
+
+    // 1. First bot (`it-bot`) redeems with its local session id; re-redeeming is idempotent.
+    let r_it_1 = redeem_for_session(&lum_box, &ss_it).await;
+    r_it_1.assert_ok();
+    let g_it: GrantId = r_it_1.json()["grant_id"].as_str().unwrap().parse().unwrap();
+
+    let r_it_2 = redeem_for_session(&lum_box, &ss_it).await;
+    r_it_2.assert_ok();
+    let g_it_again: GrantId = r_it_2.json()["grant_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(g_it, g_it_again, "same bot re-redeem must be idempotent");
+
+    // 2. Sibling bots on the SAME container/device get distinct grants from the SAME invite link.
+    let r_lead = redeem_for_session(&lum_box, &ss_lead).await;
+    r_lead.assert_ok();
+    let g_lead: GrantId = r_lead.json()["grant_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(
+        g_lead, g_it,
+        "second bot on same device needs its own grant"
+    );
+
+    let r_courts = redeem_for_session(&lum_box, &ss_courts).await;
+    r_courts.assert_ok();
+    let g_courts: GrantId = r_courts.json()["grant_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(g_courts, g_it);
+    assert_ne!(g_courts, g_lead);
+
+    connect(&app, &lum_box, &g_it, &ss_it, "it-bot")
+        .await
+        .assert_no_content();
+    connect(&app, &lum_box, &g_lead, &ss_lead, "lead-reassignment")
+        .await
+        .assert_no_content();
+    connect(&app, &lum_box, &g_courts, &ss_courts, "courts-bot-1")
+        .await
+        .assert_no_content();
+
+    // 3. Cross-device session hijacking on redeem must be refused (403).
+    let hijack = redeem_for_session(&carol, &ss_it).await;
+    hijack.assert_forbidden();
+
+    // 4. Dashboard exposes all 3 bots with distinct `session_id`s and `removable: true`.
+    let page = app
+        .get("/sessions")
+        .acting_as(&fitz_user)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let meta = page
+        .prop(&format!("session_meta.{}", group_share.session))
+        .expect("group session meta present");
+    let peers = meta["peers"].as_array().unwrap();
+    let bot_sessions: Vec<&str> = peers
+        .iter()
+        .filter_map(|p| p["session_id"].as_str())
+        .collect();
+    assert!(bot_sessions.contains(&ss_it.as_str()), "peers: {peers:?}");
+    assert!(bot_sessions.contains(&ss_lead.as_str()), "peers: {peers:?}");
+    assert!(
+        bot_sessions.contains(&ss_courts.as_str()),
+        "peers: {peers:?}"
+    );
+    assert!(
+        peers.iter().all(|p| p["removable"] == true),
+        "all 3 bots on owner session must be removable: {peers:?}"
+    );
+
+    // 5. Removing ONLY `lead-reassignment` via optional `session` leaves sibling bots active.
+    app.post(format!(
+        "/sessions/{}/members/{}/remove",
+        group_share.session, lum_box.participant
+    ))
+    .acting_as(&fitz_user)
+    .json(json!({
+        "device": lum_box.id,
+        "session": ss_lead,
+    }))
+    .await
+    .assert_redirect();
+
+    assert!(
+        shares::find_grant_by_public_id(g_lead.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some(),
+        "lead-reassignment grant must be revoked"
+    );
+    assert!(
+        shares::find_grant_by_public_id(g_it.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "it-bot grant on the same container must remain active"
+    );
+    assert!(
+        shares::find_grant_by_public_id(g_courts.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "courts-bot-1 grant on the same container must remain active"
+    );
+}

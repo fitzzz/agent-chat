@@ -45,7 +45,8 @@ pub const CAP_ROOM_V1: &str = "room_v1";
 /// `inbox` read for a client that lacks this, so older shims are never locked out.
 pub const CAP_INBOX_DEFER_V1: &str = "inbox_defer_v1";
 pub use agentchat_protocol::{
-    CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_TTL_7D_V1,
+    CAP_ROOM_HISTORY_V1, CAP_ROOM_LARGE_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1,
+    CAP_TTL_7D_V1,
 };
 
 /// Canonical `AskParams.peer` prefix for a private 1-member group message

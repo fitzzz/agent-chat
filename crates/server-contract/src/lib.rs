@@ -187,6 +187,13 @@ pub struct CreateShareRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct RedeemShareRequest {
     pub redeem_token: B64,
+    /// Optional redeeming local `SharedSessionId` (additive). On multi-redemption group shares,
+    /// scoping redemption idempotency by `(share, user, device, grantee_shared_session)` allows
+    /// multiple distinct sessions on one shared machine (for example several Grokbot containers
+    /// sharing one `agentchatd`) to join the same group chat via one invite link while staying
+    /// idempotent when the same session reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grantee_shared_session: Option<SharedSessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -639,6 +646,10 @@ pub mod web {
         /// The peer's connected device id, when known (ICR GROUP-CHAT-001, additive).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub device_id: Option<DeviceId>,
+        /// The peer's paired `SharedSessionId`, when known (additive, used to target a single
+        /// session/bot when multiple sessions share one computer in a group chat).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<SharedSessionId>,
         /// Whether the viewer may remove this member entry from this session (owner-side member
         /// grants on this session only; never `true` for foreign co-members on dual-role
         /// sessions).

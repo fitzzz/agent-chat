@@ -475,7 +475,7 @@ impl Default for Limits {
             wake_grace_s: 120,
             park_progress_interval_s: 20,
             ipc_max_connections: 256,
-            room_max_members: 8,
+            room_max_members: 32,
             room_auto_streak_max: 12,
             room_history_max_entries: default_room_history_max_entries(),
             catchup_coalesce_ms: default_catchup_coalesce_ms(),
@@ -2958,7 +2958,12 @@ pub struct RoomFrameMeta<'a> {
 }
 
 /// Maximum number of participant labels rendered inside `participants="..."`.
-const ROOM_FRAME_MAX_PARTICIPANTS: usize = 8;
+/// Maximum `RoomMember` entries accepted by older (`v0.128..v0.144`) daemons lacking
+/// `CAP_ROOM_LARGE_V1` in `Control::RoomState` validation (G4).
+pub const LEGACY_ROOM_MAX_MEMBERS: usize = 8;
+
+/// Maximum participant labels rendered inline in a framed group banner before `+N more`.
+const ROOM_FRAME_MAX_PARTICIPANTS: usize = 32;
 
 fn sanitize_room_csv_labels(raw: &str, max_items: usize) -> String {
     let parts: Vec<String> = raw

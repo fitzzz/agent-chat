@@ -3810,3 +3810,452 @@ async fn daemon_restart_does_not_falsely_reconnect_a_parked_member() {
     );
     assert!(eventually_member_disconnected(&fitz, "kb", true).await);
 }
+
+#[tokio::test]
+async fn shared_daemon_multiple_bots_join_one_group_with_isolated_routing_private_dms_and_slug_targeting()
+ {
+    let world = World::new();
+    let (fitz, _r1) = live_node_with_handle(&world, "fitz", "Fitz").await;
+    let (kris, _r2) = live_node_with_handle(&world, "kb", "Kris").await;
+    let (lum_box, _r3) = live_node_with_handle(&world, "lum", "Alex Chen").await;
+
+    // Three distinct sessions running inside ONE shared daemon (`lum_box`).
+    let ep_it = lum_box.endpoints.add_endpoint("ep-it-bot", "it-bot");
+    let ep_lead = lum_box
+        .endpoints
+        .add_endpoint("ep-lead-reassignment", "lead-reassignment");
+    let ep_courts = lum_box
+        .endpoints
+        .add_endpoint("ep-courts-bot-1", "courts-bot-1");
+    for ep in [&ep_it, &ep_lead, &ep_courts] {
+        prove_hook_ep(&lum_box, ep).await;
+    }
+
+    let link = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Ops Team Bot Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let private_mcp = |node: &Node| -> Caller {
+        let mut c = room_mcp(node);
+        c.capabilities
+            .insert(agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string());
+        c
+    };
+    let private_mcp_ep = |ep: EndpointId| -> Caller {
+        let mut c = room_mcp_ep(ep);
+        c.capabilities
+            .insert(agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string());
+        c
+    };
+
+    // Kris joins from his own computer, then 3 bots on Lum's ONE shared daemon join the SAME link.
+    kris.engine
+        .connect_share(&private_mcp(&kris), &link.share_url)
+        .await
+        .unwrap();
+    let c_it = lum_box
+        .engine
+        .connect_share(&private_mcp_ep(ep_it.clone()), &link.share_url)
+        .await
+        .unwrap();
+    let c_lead = lum_box
+        .engine
+        .connect_share(&private_mcp_ep(ep_lead.clone()), &link.share_url)
+        .await
+        .unwrap();
+    let c_courts = lum_box
+        .engine
+        .connect_share(&private_mcp_ep(ep_courts.clone()), &link.share_url)
+        .await
+        .unwrap();
+    assert_ne!(c_it.session, c_lead.session);
+    assert_ne!(c_it.session, c_courts.session);
+    assert_ne!(c_lead.session, c_courts.session);
+
+    // Wait until Fitz sees all 5 members (Fitz + Kris + 3 Lum bots) and Lum's bots see each other.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5_000);
+    loop {
+        let fitz_groups = fitz
+            .engine
+            .find_peer_for(&private_mcp(&fitz), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let it_groups = lum_box
+            .engine
+            .find_peer_for(&private_mcp_ep(ep_it.clone()), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let lead_groups = lum_box
+            .engine
+            .find_peer_for(&private_mcp_ep(ep_lead.clone()), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let courts_groups = lum_box
+            .engine
+            .find_peer_for(&private_mcp_ep(ep_courts.clone()), "")
+            .await
+            .unwrap()
+            .group_chats;
+        if fitz_groups.first().is_some_and(|g| g.members.len() == 5)
+            && it_groups.first().is_some_and(|g| g.members.len() == 5)
+            && lead_groups.first().is_some_and(|g| g.members.len() == 5)
+            && courts_groups.first().is_some_and(|g| g.members.len() == 5)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all 3 shared-daemon bots must be active in the 5-member room"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Clear initial join notices across all endpoints.
+    let _ = drain_notices(&fitz, 100).await;
+    let _ = drain_notices(&kris, 101).await;
+    let _ = release_inbox_caller(&lum_box, &private_mcp_ep(ep_it.clone()), 102).await;
+    let _ = release_inbox_caller(&lum_box, &private_mcp_ep(ep_lead.clone()), 103).await;
+    let _ = release_inbox_caller(&lum_box, &private_mcp_ep(ep_courts.clone()), 104).await;
+
+    // 1. Fitz privately messages `lead-reassignment` directly by bare slug!
+    let priv_ask = fitz
+        .engine
+        .ask(
+            &private_mcp(&fitz),
+            ask(
+                "private:lead-reassignment",
+                "Secret lead assignment check",
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(priv_ask.private, "host ask must be marked private");
+
+    let lead_got = {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+        let mut seq = 110u64;
+        loop {
+            let res = release_inbox_caller(&lum_box, &private_mcp_ep(ep_lead.clone()), seq).await;
+            seq += 1;
+            if res
+                .items
+                .iter()
+                .any(|i| i.framed_text.contains("Secret lead assignment check"))
+            {
+                break res;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "lead-reassignment never received private message"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    let lead_item = lead_got
+        .items
+        .iter()
+        .find(|i| i.framed_text.contains("Secret lead assignment check"))
+        .unwrap();
+    assert!(lead_item.private);
+
+    // Sibling bots (`it-bot`, `courts-bot-1`) and Kris must see ZERO copies.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let it_check = release_inbox_caller(&lum_box, &private_mcp_ep(ep_it.clone()), 140).await;
+    let courts_check =
+        release_inbox_caller(&lum_box, &private_mcp_ep(ep_courts.clone()), 141).await;
+    let kris_check = drain_notices(&kris, 142).await;
+    assert!(
+        it_check.items.is_empty() && courts_check.items.is_empty() && kris_check.is_empty(),
+        "private ask leaked to bystander/sibling: it={:?}, courts={:?}, kris={:?}",
+        it_check.items,
+        courts_check.items,
+        kris_check
+    );
+
+    // `lead-reassignment` replies -> ONLY Fitz gets it; siblings and Kris see nothing.
+    lum_box
+        .engine
+        .reply(
+            &private_mcp_ep(ep_lead.clone()),
+            ReplyParams {
+                ticket: lead_item.ticket.clone(),
+                text: "Lead bot private reply".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let fitz_reply = eventually_inbox_items(&fitz, 150, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Lead bot private reply"))
+    })
+    .await;
+    assert!(fitz_reply.items.iter().any(|i| i.private));
+    let _ = lum_box
+        .engine
+        .hook_event_async(
+            &Caller {
+                kind: ClientKind::Hook,
+                tty: false,
+                endpoint: Some(ep_lead.clone()),
+                capabilities: BTreeSet::new(),
+            },
+            &HookEventParams {
+                event: "Stop".into(),
+                harness: "claude".into(),
+                payload: json!({}),
+            },
+        )
+        .await;
+    hook(&fitz, "Stop", json!({})).await;
+
+    // 2. Sibling-to-sibling private 1-on-1 (`it-bot` -> `lead-reassignment` on the SAME daemon)!
+    let sib_ask = lum_box
+        .engine
+        .ask(
+            &private_mcp_ep(ep_it.clone()),
+            ask("private:lead-reassignment", "Sibling bot DM", 0),
+        )
+        .await
+        .unwrap();
+    assert!(sib_ask.private, "sib_ask={sib_ask:?}");
+    assert_eq!(sib_ask.state, TaskState::Submitted, "sib_ask={sib_ask:?}");
+
+    let lead_sib = {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+        let mut seq = 170u64;
+        loop {
+            let res = release_inbox_caller(&lum_box, &private_mcp_ep(ep_lead.clone()), seq).await;
+            seq += 1;
+            if res
+                .items
+                .iter()
+                .any(|i| i.framed_text.contains("Sibling bot DM"))
+            {
+                break res;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "lead-reassignment never received sibling bot DM"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    let lead_sib_item = lead_sib
+        .items
+        .iter()
+        .find(|i| i.framed_text.contains("Sibling bot DM"))
+        .unwrap();
+    assert!(lead_sib_item.private);
+    assert!(
+        lead_sib_item.from_display.contains("it-bot"),
+        "expected disambiguated sibling sender label, got {}",
+        lead_sib_item.from_display
+    );
+
+    lum_box
+        .engine
+        .reply(
+            &private_mcp_ep(ep_lead.clone()),
+            ReplyParams {
+                ticket: lead_sib_item.ticket.clone(),
+                text: "Sibling bot DM reply".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let it_got_reply = {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+        let mut seq = 190u64;
+        loop {
+            let res = release_inbox_caller(&lum_box, &private_mcp_ep(ep_it.clone()), seq).await;
+            seq += 1;
+            if res
+                .items
+                .iter()
+                .any(|i| i.framed_text.contains("Sibling bot DM reply"))
+            {
+                break res;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "it-bot never received sibling DM reply"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    assert!(it_got_reply.items.iter().any(|i| i.private));
+
+    // Neither Fitz (the host), Kris, nor `courts-bot-1` saw the sibling DM or its reply!
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(drain_notices(&fitz, 210).await.is_empty());
+    assert!(drain_notices(&kris, 211).await.is_empty());
+    assert!(
+        release_inbox_caller(&lum_box, &private_mcp_ep(ep_courts.clone()), 212)
+            .await
+            .items
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn large_group_exceeding_8_members_admits_up_to_32_and_caps_room_state_for_legacy_guests() {
+    let world = World::new();
+    let (fitz, _r1) = live_node_with_handle(&world, "fitz", "Fitz").await;
+    let (legacy_guest, _r2) = live_node_with_handle(&world, "oldie", "Old Guest").await;
+    let (bot_box, _r3) = live_node_with_handle(&world, "lum", "Lum").await;
+
+    let link = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Large Bot Cloud".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Connect legacy guest, then send a real SessionConnect WITHOUT `CAP_ROOM_LARGE_V1` (exact
+    // v0.144 wire caps) so the host records legacy_guest as an older 8-member-capped peer.
+    let legacy_conn = legacy_guest
+        .engine
+        .connect_share(&room_mcp(&legacy_guest), &link.share_url)
+        .await
+        .unwrap();
+    let legacy_rec = legacy_guest.store.list_received_shares().await.unwrap()[0].clone();
+    let parsed_link = ShareLink::parse_url(&link.share_url).unwrap();
+    let derived = derive_share_link_keys(&parsed_link.secret, &parsed_link.share);
+    let proof = share_link_proof(
+        &derived.key_auth_key,
+        ShareRole::Grantee,
+        &legacy_guest.engine.public_keys(),
+        &fitz.engine.public_keys(),
+    );
+    let legacy_connect_body = EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0 + 50, [0x44; 10]),
+        task: TaskId::from_timestamp_and_random(T0 + 50, [0x45; 10]),
+        seq: 0,
+        hops: 0,
+        target: Some(legacy_rec.session.clone()),
+        binding_generation: 0,
+        kind: BodyKind::Control(Control::SessionConnect {
+            share: parsed_link.share.clone(),
+            grant: legacy_rec.grant.clone(),
+            grantee_session: legacy_conn.session.clone(),
+            grantee_device_name: "old-laptop".into(),
+            grantee_session_title: "Old Session".into(),
+            grantee_runs_in: "Claude Code".into(),
+            proof: B64(proof.to_vec()),
+            caps: vec![
+                CAP_ROOM_V1.to_string(),
+                agentchat_ipc_contract::CAP_TTL_7D_V1.to_string(),
+                agentchat_ipc_contract::CAP_ROOM_HISTORY_V1.to_string(),
+                agentchat_ipc_contract::CAP_ROOM_PRESENCE_V1.to_string(),
+                agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string(),
+            ],
+        }),
+    };
+    let legacy_header = EnvelopeHeader {
+        v: PROTOCOL_VERSION,
+        id: EnvelopeId::from_timestamp_and_random(T0 + 51, [0x46; 10]),
+        from: legacy_guest.addr.clone(),
+        to: fitz.addr.clone(),
+        to_kem_key: fitz.engine.public_keys().kem_key_id.clone(),
+        grant: legacy_rec.grant.clone(),
+        sent_at: Timestamp(T0 + 51),
+        ttl_s: 3600,
+        suite: CipherSuite::X25519ChaCha20,
+    };
+    let entropy = agentchat_testkit::SeededEntropy::new(145);
+    let mut rng = EntropyRng(&entropy);
+    let sealed = seal_envelope(
+        &legacy_header,
+        &serde_json::to_vec(&legacy_connect_body).unwrap(),
+        &legacy_guest.engine.keys_snapshot(),
+        &fitz.engine.public_keys(),
+        &mut rng,
+    )
+    .unwrap();
+    let _ = agentchat_ports::Link::send(legacy_guest.link.as_ref(), &fitz.addr, &sealed).await;
+
+    // Add 8 distinct bots on `bot_box` -> total 10 members (Fitz + Old Guest + 8 bots > legacy 8!).
+    let mut bot_eps = Vec::new();
+    for i in 1..=8 {
+        let slug = format!("bot-{i}");
+        let ep = bot_box
+            .endpoints
+            .add_endpoint(&format!("ep_grokbot_{slug}"), &slug);
+        prove_hook_ep(&bot_box, &ep).await;
+        bot_box
+            .engine
+            .connect_share(&room_mcp_ep(ep.clone()), &link.share_url)
+            .await
+            .unwrap();
+        bot_eps.push(ep);
+    }
+
+    // Host admits all 10 members, modern bots see all 10 members, and the legacy guest receives a
+    // valid 8-member capped roster containing both the host and itself!
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(6_000);
+    loop {
+        let fitz_groups = fitz
+            .engine
+            .find_peer_for(&room_mcp(&fitz), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let modern_groups = bot_box
+            .engine
+            .find_peer_for(&room_mcp_ep(bot_eps[0].clone()), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let legacy_groups = legacy_guest
+            .engine
+            .find_peer_for(&room_mcp(&legacy_guest), "")
+            .await
+            .unwrap()
+            .group_chats;
+        let host_ok = fitz_groups.first().is_some_and(|g| g.members.len() == 10);
+        let modern_ok = modern_groups.first().is_some_and(|g| g.members.len() == 10);
+        let legacy_ok = legacy_groups.first().is_some_and(|g| {
+            g.members.len() == agentchat_policy::LEGACY_ROOM_MAX_MEMBERS
+                && g.members.iter().any(|m| m.host)
+                && g.members.iter().any(|m| m.handle == "oldie")
+        });
+        if host_ok && modern_ok && legacy_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "10-member room must deliver full roster to modern bots and 8-member capped roster to legacy guest (host={:?}, modern={:?}, legacy={:?})",
+            fitz_groups.first().map(|g| g.members.len()),
+            modern_groups.first().map(|g| g.members.len()),
+            legacy_groups.first().map(|g| g.members.len())
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

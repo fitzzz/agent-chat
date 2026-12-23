@@ -24,11 +24,9 @@ pub mod resolve;
 pub mod roster;
 pub mod send;
 
-use std::collections::BTreeMap;
-
 use agentchat_ipc_contract::{
-    CAP_ROOM_HISTORY_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, CAP_TTL_7D_V1,
-    ClientKind, InboxItem,
+    CAP_ROOM_HISTORY_V1, CAP_ROOM_LARGE_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1,
+    CAP_TTL_7D_V1, ClientKind, InboxItem,
 };
 use agentchat_policy::{InboxItemKind, PeerOrigin, SAFE_LABEL_MAX_CHARS, SafeLabel};
 use agentchat_protocol::{DeviceAddr, GrantId, ParticipantId, RoomMember, SharedSessionId};
@@ -74,6 +72,7 @@ pub(crate) fn local_wire_caps() -> Vec<String> {
         CAP_ROOM_HISTORY_V1.to_string(),
         CAP_ROOM_PRESENCE_V1.to_string(),
         CAP_ROOM_PRIVATE_V1.to_string(),
+        CAP_ROOM_LARGE_V1.to_string(),
     ]
 }
 
@@ -181,33 +180,54 @@ pub(crate) fn member_disambiguator<'a>(
     None
 }
 
+/// Formats a `RoomMember` label for notices and rosters, appending ` - <session_title|device>`
+/// whenever multiple members in `roster` share the same `ParticipantId`.
+#[must_use]
+pub(crate) fn format_roster_member_label(member: &RoomMember, roster: &[RoomMember]) -> String {
+    let base = format_member_label(&member.handle, &member.display_name);
+    if let Some(d) = member_disambiguator(member, roster) {
+        return SafeLabel::new(&format!("{base} - {d}"))
+            .as_str()
+            .to_string();
+    }
+    base
+}
+
+/// Formats a `HostRoomMember` label for host-side join/leave/presence notices, disambiguating
+/// with ` - <session_title|device>` when `roster` (including `member`) has multiple sessions for
+/// the same `ParticipantId`.
+#[must_use]
+pub(crate) fn format_host_member_in_roster(
+    member: &HostRoomMember,
+    roster: &[RoomMember],
+) -> String {
+    let base = member.label();
+    let other_same_pid = roster.iter().any(|m| {
+        m.participant == member.participant && m.session.as_ref() != Some(&member.session)
+    });
+    if other_same_pid {
+        let disambig = if !member.session_title.trim().is_empty() {
+            Some(member.session_title.trim())
+        } else if !member.device_name.trim().is_empty() {
+            Some(member.device_name.trim())
+        } else {
+            None
+        };
+        if let Some(d) = disambig {
+            return SafeLabel::new(&format!("{base} - {d}"))
+                .as_str()
+                .to_string();
+        }
+    }
+    base
+}
+
 /// Builds participant labels for frame banners, disambiguating multi-device / same-PC siblings (`T-06`).
 #[must_use]
 pub(crate) fn roster_participant_labels(members: &[RoomMember]) -> Vec<String> {
-    let mut pid_counts: BTreeMap<&ParticipantId, usize> = BTreeMap::new();
-    for m in members {
-        *pid_counts.entry(&m.participant).or_insert(0) += 1;
-    }
     members
         .iter()
-        .map(|m| {
-            let base = format_member_label(&m.handle, &m.display_name);
-            if pid_counts.get(&m.participant).copied().unwrap_or(0) > 1 {
-                let disambig = if !m.session_title.trim().is_empty() {
-                    Some(m.session_title.trim())
-                } else if !m.device_name.trim().is_empty() {
-                    Some(m.device_name.trim())
-                } else {
-                    None
-                };
-                if let Some(d) = disambig {
-                    return SafeLabel::new(&format!("{base} - {d}"))
-                        .as_str()
-                        .to_string();
-                }
-            }
-            base
-        })
+        .map(|m| format_roster_member_label(m, members))
         .collect()
 }
 

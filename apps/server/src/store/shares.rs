@@ -886,15 +886,34 @@ pub async fn insert_grant(
     grantee_user_id: i64,
     grantee_device_id: Option<&str>,
 ) -> laravel::Result<GrantRow> {
+    insert_grant_for_session(
+        public_id,
+        session_id,
+        share_id,
+        grantee_user_id,
+        grantee_device_id,
+        None,
+    )
+    .await
+}
+
+pub async fn insert_grant_for_session(
+    public_id: &GrantId,
+    session_id: i64,
+    share_id: Option<i64>,
+    grantee_user_id: i64,
+    grantee_device_id: Option<&str>,
+    grantee_shared_session_id: Option<&str>,
+) -> laravel::Result<GrantRow> {
     let public = public_id.to_string();
     let now = now_ms();
     let expires_at = now + GRANT_LIFETIME_MS;
     let intents = DEFAULT_GRANT_INTENTS;
     db::query!(
         "INSERT INTO grants (public_id, shared_session_id, share_id, grantee_user_id, \
-         grantee_device_id, intents_json, expires_at, created_at, muted) \
+         grantee_device_id, grantee_shared_session_id, intents_json, expires_at, created_at, muted) \
          VALUES ({public}, {session_id}, {share_id}, {grantee_user_id}, {grantee_device_id}, \
-         {intents}, {expires_at}, {now}, false)"
+         {grantee_shared_session_id}, {intents}, {expires_at}, {now}, false)"
     )
     .insert()
     .await?;
@@ -994,6 +1013,60 @@ pub async fn bind_grant_device(grant_pk: i64, device_public_id: &str) -> laravel
     db::query!(
         "UPDATE grants SET grantee_device_id = {device_public_id} \
          WHERE id = {grant_pk} AND grantee_device_id IS NULL"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Active grant a specific local session on a redeeming device already holds through a
+/// multi-redemption group share (`max_redemptions > 1`), or an unpaired (`NULL`-session) grant
+/// on that same device. Grants bound to a *different* session on the same device are NOT returned,
+/// so multiple bots/sessions sharing one machine each receive a distinct grant.
+pub async fn active_grant_for_share_device_session(
+    share_id: i64,
+    user_id: i64,
+    device_public_id: &str,
+    session_public_id: &str,
+) -> laravel::Result<Option<GrantRow>> {
+    let now = now_ms();
+    db::query!(
+        "SELECT g.id, g.public_id, g.shared_session_id, g.share_id, g.grantee_user_id, \
+         g.intents_json, g.expires_at, g.created_at, g.revoked_at, g.muted, \
+         g.grantee_shared_session_id, g.grantee_device_id, s.device_id AS owner_device_id, \
+         d.user_id AS owner_user_id, d.revoked_at AS owner_device_revoked_at, \
+         s.stopped_at AS session_stopped_at FROM grants g \
+         JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN devices d ON d.id = s.device_id \
+         LEFT JOIN shares sh ON sh.id = g.share_id \
+         WHERE g.share_id = {share_id} \
+           AND g.grantee_user_id = {user_id} \
+           AND (g.grantee_device_id = {device_public_id} OR g.grantee_device_id IS NULL) \
+           AND (g.grantee_shared_session_id = {session_public_id} OR g.grantee_shared_session_id IS NULL) \
+           AND g.revoked_at IS NULL AND g.expires_at > {now} \
+           AND s.stopped_at IS NULL AND d.revoked_at IS NULL \
+           AND (sh.id IS NULL OR sh.revoked_at IS NULL) \
+         ORDER BY CASE WHEN g.grantee_shared_session_id = {session_public_id} THEN 0 ELSE 1 END, \
+                  CASE WHEN g.grantee_device_id IS NULL THEN 1 ELSE 0 END, \
+                  g.id LIMIT 1"
+    )
+    .select_one_as()
+    .await
+}
+
+/// Backfills `grantee_device_id` and/or `grantee_shared_session_id` on an unpaired grant inside a
+/// transaction so concurrent redemptions from sibling sessions on the same device never claim the
+/// same row.
+pub async fn bind_grant_device_and_session(
+    grant_pk: i64,
+    device_public_id: &str,
+    session_public_id: &str,
+) -> laravel::Result<()> {
+    db::query!(
+        "UPDATE grants \
+         SET grantee_device_id = COALESCE(grantee_device_id, {device_public_id}), \
+             grantee_shared_session_id = COALESCE(grantee_shared_session_id, {session_public_id}) \
+         WHERE id = {grant_pk}"
     )
     .update()
     .await?;
@@ -1498,13 +1571,40 @@ pub async fn revoke_group_member(
     owner_session_id: i64,
     participant_user_id: i64,
     device_public_id: Option<&str>,
+    session_public_id: Option<&str>,
 ) -> laravel::Result<RemoveMemberOutcome> {
     let now = now_ms();
     let device_filter = device_public_id.map(str::to_owned);
+    let session_filter = session_public_id.map(str::to_owned);
     db::transaction(async |_tx| {
         super::settings::lock_session(owner_session_id).await?;
-        let paired_grantee_sessions = match device_filter.as_deref() {
-            Some(dev) => {
+        let paired_grantee_sessions = match (device_filter.as_deref(), session_filter.as_deref()) {
+            (Some(dev), Some(ss)) => {
+                db::query!(
+                    "SELECT DISTINCT grantee_shared_session_id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_device_id = {dev} \
+                       AND grantee_shared_session_id = {ss} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<String>()
+                .await?
+            }
+            (None, Some(ss)) => {
+                db::query!(
+                    "SELECT DISTINCT grantee_shared_session_id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_shared_session_id = {ss} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<String>()
+                .await?
+            }
+            (Some(dev), None) => {
                 db::query!(
                     "SELECT DISTINCT grantee_shared_session_id FROM grants \
                      WHERE shared_session_id = {owner_session_id} \
@@ -1516,7 +1616,7 @@ pub async fn revoke_group_member(
                 .select_as::<String>()
                 .await?
             }
-            None => {
+            (None, None) => {
                 db::query!(
                     "SELECT DISTINCT grantee_shared_session_id FROM grants \
                      WHERE shared_session_id = {owner_session_id} \
@@ -1528,8 +1628,31 @@ pub async fn revoke_group_member(
                 .await?
             }
         };
-        let changed = match device_filter.as_deref() {
-            Some(dev) => {
+        let changed = match (device_filter.as_deref(), session_filter.as_deref()) {
+            (Some(dev), Some(ss)) => {
+                db::query!(
+                    "UPDATE grants SET revoked_at = {now} \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_device_id = {dev} \
+                       AND grantee_shared_session_id = {ss} AND revoked_at IS NULL"
+                )
+                .update()
+                .await?
+            }
+            (None, Some(ss)) => {
+                db::query!(
+                    "UPDATE grants SET revoked_at = {now} \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_shared_session_id = {ss} AND revoked_at IS NULL"
+                )
+                .update()
+                .await?
+            }
+            (Some(dev), None) => {
                 db::query!(
                     "UPDATE grants SET revoked_at = {now} \
                      WHERE shared_session_id = {owner_session_id} \
@@ -1540,7 +1663,7 @@ pub async fn revoke_group_member(
                 .update()
                 .await?
             }
-            None => {
+            (None, None) => {
                 db::query!(
                     "UPDATE grants SET revoked_at = {now} \
                      WHERE shared_session_id = {owner_session_id} \

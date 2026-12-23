@@ -36,6 +36,10 @@ pub const CAP_ROOM_PRESENCE_V1: &str = "room_presence_v1";
 /// carried in `RoomTag.private` (ICR ROOM-PRIVATE-001). A guest never sends a private group
 /// message to a host that did not advertise it.
 pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
+/// Negotiated peer-daemon capability: accepts group-chat rosters larger than the legacy 8-member
+/// cap (up to `Limits.room_max_members` = 32). Hosts cap `Control::RoomState.members` to 8 for
+/// older peers lacking this capability so they never fail G4 validation.
+pub const CAP_ROOM_LARGE_V1: &str = "room_large_v1";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdError {

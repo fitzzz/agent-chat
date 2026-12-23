@@ -435,11 +435,11 @@ impl Engine {
         {
             return Ok(local_result);
         }
-        let opened = self
-            .open_share_for_endpoint(url, caller.endpoint.as_ref())
+        let (opened, grant_id) = self
+            .open_share_for_endpoint_with_grant(url, caller.endpoint.as_ref())
             .await?;
         if is_cancelled(self) {
-            self.forget_pending_redeem(&opened.share).await;
+            self.forget_pending_redeem(&grant_id).await;
             return Err(EngineError::Forbidden(
                 "connection cancelled by close-all".to_string(),
             ));
@@ -449,14 +449,14 @@ impl Engine {
         if let Some(ep) = &caller.endpoint {
             self.state()
                 .pending_pairs
-                .insert(opened.share.clone(), ep.clone());
+                .insert(grant_id.clone(), ep.clone());
         }
         let accepted = self
-            .wait_share_accepted(&opened.share, CONNECT_ACCEPT_WAIT_MS)
+            .wait_share_accepted_by_grant(&grant_id, CONNECT_ACCEPT_WAIT_MS)
             .await;
         if is_cancelled(self) {
-            self.state().pending_pairs.remove(&opened.share);
-            self.forget_pending_redeem(&opened.share).await;
+            self.state().pending_pairs.remove(&grant_id);
+            self.forget_pending_redeem(&grant_id).await;
             return Err(EngineError::Forbidden(
                 "connection cancelled by close-all".to_string(),
             ));
@@ -488,7 +488,7 @@ impl Engine {
         let local = match &caller.endpoint {
             Some(ep) => {
                 if is_cancelled(self) {
-                    self.state().pending_pairs.remove(&record.share);
+                    self.state().pending_pairs.remove(&record.grant);
                     return Err(EngineError::Forbidden(
                         "connection cancelled by close-all".to_string(),
                     ));
@@ -497,7 +497,7 @@ impl Engine {
             }
             None => None,
         };
-        self.state().pending_pairs.remove(&record.share);
+        self.state().pending_pairs.remove(&record.grant);
         // Only wait for initial `Control::RoomState` when joining a group-capable share (`T-18`).
         // Targeted 1:1 shares (`opened.group == false`) return immediately with zero sleep.
         if local.is_some() && opened.group {
@@ -527,14 +527,14 @@ impl Engine {
     }
 
     /// Completes a pairing requested by `connect` once the owner's `ShareAccept` arrived.
-    pub(crate) async fn complete_pending_pair(&self, share: &ShareId) {
-        let Some(endpoint) = self.state().pending_pairs.remove(share) else {
+    pub(crate) async fn complete_pending_pair(&self, grant: &GrantId) {
+        let Some(endpoint) = self.state().pending_pairs.remove(grant) else {
             return;
         };
         let Ok(received) = self.inner.store.list_received_shares().await else {
             return;
         };
-        if let Some(record) = received.into_iter().rev().find(|r| &r.share == share)
+        if let Some(record) = received.into_iter().rev().find(|r| &r.grant == grant)
             && let Err(err) = self.pair_received_share(&record, &endpoint).await
         {
             tracing::warn!(target: "agentchat::tunnel", %err, "pairing after share accept failed");
@@ -1348,11 +1348,11 @@ impl Engine {
             self.persist_session_grants_fallback().await;
             self.stop_orphaned_grantee_session(&g.session).await;
         }
-        self.state().pending_pairs.remove(&record.share);
+        self.state().pending_pairs.remove(&record.grant);
         if self.state().server_paired_grants.remove(&record.grant) {
             self.persist_server_paired_grants().await;
         }
-        self.forget_pending_redeem(&record.share).await;
+        self.forget_pending_redeem(&record.grant).await;
         self.mark_received_revoked(record.grant.clone()).await;
         self.enqueue_server_grant_revoke(&record.grant).await;
         self.inner

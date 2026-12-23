@@ -167,13 +167,28 @@ impl Engine {
         if parked_grants.is_empty() {
             return Ok(None);
         }
+        let new_is_bot = crate::live::is_managed_bot_endpoint(new_endpoint);
         let Some(mut record) = self
             .inner
             .store
             .list_received_shares()
             .await?
             .into_iter()
-            .find(|r| &r.share == share && parked_grants.contains_key(&r.grant))
+            .find(|r| {
+                if &r.share != share {
+                    return false;
+                }
+                let Some(parked) = parked_grants.get(&r.grant) else {
+                    return false;
+                };
+                // Managed bots on a shared container have distinct identities per slug: a new
+                // bot joining the room MUST NOT hijack a parked sibling bot's membership.
+                if new_is_bot || crate::live::is_managed_bot_endpoint(&parked.endpoint) {
+                    parked.endpoint == *new_endpoint
+                } else {
+                    true
+                }
+            })
         else {
             return Ok(None);
         };
@@ -365,15 +380,15 @@ impl Engine {
                 None
             } else {
                 member.disconnected_since = next;
-                let label = member.label();
+                let member_snap = member.clone();
                 let active = room.active;
                 if active {
                     room.rev = room.rev.saturating_add(1);
                 }
-                Some((room.clone(), label, active))
+                Some((room.clone(), member_snap, active))
             }
         };
-        let Some((room, label, active)) = changed else {
+        let Some((room, member_snap, active)) = changed else {
             return Ok(());
         };
         self.persist_rooms().await;
@@ -381,6 +396,7 @@ impl Engine {
             return Ok(());
         }
         let roster = self.host_room_roster_members(&room);
+        let label = super::format_host_member_in_roster(&member_snap, &roster);
         self.broadcast_room_state(&room, &roster, None).await;
         let safe_title = SafeLabel::new(&room.title);
         let text = if connected {

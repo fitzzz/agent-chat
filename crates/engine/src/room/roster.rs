@@ -804,8 +804,13 @@ impl Engine {
         if became_active || is_new_member {
             // Structured `participants` carries the full roster; keep notice text clean (`T-24`).
             let safe_room_title = SafeLabel::new(&room_snapshot.title);
+            let display_newcomer = room_snapshot
+                .members
+                .get(reg.grant)
+                .map(|m| super::format_host_member_in_roster(m, &roster))
+                .unwrap_or(newcomer_label);
             let notice_text =
-                format!("[agent-chat] {newcomer_label} joined \"{safe_room_title}\".");
+                format!("[agent-chat] {display_newcomer} joined \"{safe_room_title}\".");
             self.emit_room_daemon_notice(
                 &room_snapshot.endpoint,
                 &room_snapshot.title,
@@ -818,6 +823,40 @@ impl Engine {
         }
     }
 
+    /// Caps a `Control::RoomState` roster to `LEGACY_ROOM_MAX_MEMBERS` (8) for older
+    /// (`v0.128..v0.144`) guests lacking `CAP_ROOM_LARGE_V1` so their G4 validator never rejects
+    /// rosters from larger rooms, while always preserving the host and the recipient itself.
+    fn cap_roster_for_legacy_member(
+        roster: &[RoomMember],
+        recipient_session: &SharedSessionId,
+    ) -> Vec<RoomMember> {
+        let cap = agentchat_policy::LEGACY_ROOM_MAX_MEMBERS;
+        if roster.len() <= cap {
+            return roster.to_vec();
+        }
+        let mut out: Vec<RoomMember> = Vec::with_capacity(cap);
+        if let Some(host) = roster.iter().find(|m| m.host) {
+            out.push(host.clone());
+        }
+        if let Some(recipient) = roster
+            .iter()
+            .find(|m| !m.host && m.session.as_ref() == Some(recipient_session))
+            && out.len() < cap
+        {
+            out.push(recipient.clone());
+        }
+        for m in roster {
+            if out.len() >= cap {
+                break;
+            }
+            if m.host || m.session.as_ref() == Some(recipient_session) {
+                continue;
+            }
+            out.push(m.clone());
+        }
+        out
+    }
+
     pub(crate) async fn unicast_room_state(
         &self,
         room: &HostRoom,
@@ -827,6 +866,17 @@ impl Engine {
         if member.legacy || member.local_pair {
             return;
         }
+        let peer_supports_large = self
+            .state()
+            .peer_grant_caps
+            .get(&member.grant)
+            .is_some_and(|caps| caps.contains(agentchat_ipc_contract::CAP_ROOM_LARGE_V1));
+        let wire_members =
+            if roster.len() > agentchat_policy::LEGACY_ROOM_MAX_MEMBERS && !peer_supports_large {
+                Self::cap_roster_for_legacy_member(roster, &member.session)
+            } else {
+                roster.to_vec()
+            };
         let body = EnvelopeBody {
             thread: self.inner.ids.thread(),
             task: self.inner.ids.task(),
@@ -839,7 +889,7 @@ impl Engine {
                 session: room.session.clone(),
                 rev: room.rev,
                 title: SafeLabel::new(&room.title).as_str().to_string(),
-                members: roster.to_vec(),
+                members: wire_members,
                 epoch: room.epoch,
                 latest_history_seq: room.latest_history_seq,
                 caps: crate::room::local_wire_caps(),
@@ -1040,8 +1090,8 @@ impl Engine {
             return None;
         }
 
-        let leaver_label = removed_member.label();
         let roster = self.host_room_roster_members(&room_snapshot);
+        let leaver_label = super::format_host_member_in_roster(&removed_member, &roster);
         self.broadcast_room_state(&room_snapshot, &roster, None)
             .await;
 
@@ -1794,7 +1844,7 @@ fn diff_roster_notice(
                 }
                 return None;
             }
-            let who = format_member_label(&newest.handle, &newest.display_name);
+            let who = super::format_roster_member_label(newest, next);
             Some(format!("[agent-chat] {who} joined \"{safe_title}\"."))
         }
         Some(old) => {
@@ -1807,7 +1857,7 @@ fn diff_roster_notice(
                     !old_keys.contains(&member_identity_key(m))
                         && !is_self_member(m, me, self_session, local_session_title)
                 })
-                .map(|m| format_member_label(&m.handle, &m.display_name))
+                .map(|m| super::format_roster_member_label(m, next))
                 .collect();
             if !added.is_empty() {
                 return Some(format!(
@@ -1821,7 +1871,7 @@ fn diff_roster_notice(
                     !new_keys.contains(&member_identity_key(m))
                         && !is_self_member(m, me, self_session, local_session_title)
                 })
-                .map(|m| format_member_label(&m.handle, &m.display_name))
+                .map(|m| super::format_roster_member_label(m, old))
                 .collect();
             if !removed.is_empty() {
                 return Some(format!(
@@ -1843,7 +1893,7 @@ fn diff_roster_notice(
                                 == Some(&!now_disconnected)
                             && !is_self_member(m, me, self_session, local_session_title)
                     })
-                    .map(|m| format_member_label(&m.handle, &m.display_name))
+                    .map(|m| super::format_roster_member_label(m, next))
                     .collect()
             };
             let went_down = flipped(true);

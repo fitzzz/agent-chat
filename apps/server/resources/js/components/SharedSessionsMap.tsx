@@ -610,9 +610,16 @@ export function SharedSessionsMap({
   };
 
   const removeMember = (session: ManagedSessionDto, peer: SessionPeerDto) => {
+    const payload: Record<string, string> = {};
+    if (peer.device_id) {
+      payload.device = peer.device_id;
+    }
+    if (peer.session_id) {
+      payload.session = peer.session_id;
+    }
     router.post(
       `/sessions/${session.id}/members/${peer.participant}/remove`,
-      peer.device_id ? { device: peer.device_id } : {},
+      payload,
       { preserveScroll: true },
     );
   };

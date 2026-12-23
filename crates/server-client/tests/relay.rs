@@ -197,6 +197,7 @@ async fn rfc8628_device_login_enrolls_and_authorizes_directory_calls() {
             &created.id,
             &RedeemShareRequest {
                 redeem_token: B64(vec![5; 32]),
+                grantee_shared_session: None,
             },
         )
         .await

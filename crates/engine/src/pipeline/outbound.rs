@@ -196,7 +196,8 @@ impl Engine {
                         return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
                     }
                     if let Some(share) = &pending_redeem_share
-                        && let Some(pending_keys) = self.pending_redeem_keys_for_share(to, share)
+                        && let Some(pending_keys) =
+                            self.pending_redeem_keys_for_grant(to, grant, share)
                         && pending_keys.sign != pinned.keys.sign
                     {
                         // Seal ShareRedeem to the tentative PendingRedeem keys (already vetted against
@@ -215,7 +216,7 @@ impl Engine {
                         )));
                     };
                     let keys = self
-                        .pending_redeem_keys_for_share(to, share)
+                        .pending_redeem_keys_for_grant(to, grant, share)
                         .ok_or_else(|| {
                             EngineError::NotFound(format!("no pending keys for {}", to.device))
                         })?;

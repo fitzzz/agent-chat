@@ -816,7 +816,7 @@ impl Engine {
                 {
                     let mut st = self.state();
                     if let Some(r) = &received_route
-                        && let Some(ep) = st.pending_pairs.remove(&r.share)
+                        && let Some(ep) = st.pending_pairs.remove(&r.grant)
                     {
                         affected_endpoints.insert(ep);
                     }

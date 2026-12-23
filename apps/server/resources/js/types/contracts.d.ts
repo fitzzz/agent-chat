@@ -304,6 +304,11 @@ role?: string | null,
  */
 device_id?: DeviceId | null, 
 /**
+ * The peer's paired `SharedSessionId`, when known (additive, used to target a single
+ * session/bot when multiple sessions share one computer in a group chat).
+ */
+session_id?: SharedSessionId | null, 
+/**
  * Whether the viewer may remove this member entry from this session (owner-side member
  * grants on this session only; never `true` for foreign co-members on dual-role
  * sessions).

@@ -585,18 +585,19 @@ impl Engine {
             local_endpoint: pending.local_endpoint.clone(),
             group: pending.group,
         };
-        let key = format!("agentchat/pending-redeem/{}", pending.share);
+        let entry_id = pending.grant.as_str().to_string();
+        let key = format!("agentchat/pending-redeem/{entry_id}");
         self.put_encrypted_secret(&key, b"agentchat/v1/pending-redeem", &stored)
             .await?;
-        let mut index: Vec<ShareId> = self
+        let mut index: Vec<String> = self
             .try_get_encrypted_secret(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
             .await?
             .unwrap_or_default();
-        if !index.contains(&pending.share) {
-            index.push(pending.share.clone());
+        if !index.contains(&entry_id) {
+            index.push(entry_id);
         }
         self.put_encrypted_secret(
             PENDING_REDEEM_INDEX_KEY,
@@ -606,17 +607,26 @@ impl Engine {
         .await
     }
 
-    pub(crate) async fn forget_pending_redeem(&self, share: &ShareId) {
-        self.state().redeems.remove(share);
+    pub(crate) async fn forget_pending_redeem(&self, grant: &GrantId) {
+        let removed_share = self.state().redeems.remove(grant).map(|p| p.share);
         let _guard = self.inner.secrets_lock.lock().await;
+        let grant_id = grant.as_str().to_string();
         let _ = self
             .inner
             .platform
             .secrets
-            .delete(&format!("agentchat/pending-redeem/{share}"))
+            .delete(&format!("agentchat/pending-redeem/{grant_id}"))
             .await;
+        if let Some(ref sh) = removed_share {
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .delete(&format!("agentchat/pending-redeem/{sh}"))
+                .await;
+        }
         let Ok(Some(mut index)) = self
-            .try_get_encrypted_secret::<Vec<ShareId>>(
+            .try_get_encrypted_secret::<Vec<String>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
@@ -624,23 +634,28 @@ impl Engine {
         else {
             return;
         };
-        index.retain(|s| s != share);
-        let _ = self
-            .put_encrypted_secret(
-                PENDING_REDEEM_INDEX_KEY,
-                b"agentchat/v1/pending-redeem-index",
-                &index,
-            )
-            .await;
+        let before = index.len();
+        index.retain(|entry| {
+            entry != &grant_id && removed_share.as_ref().is_none_or(|sh| entry != sh.as_str())
+        });
+        if index.len() != before {
+            let _ = self
+                .put_encrypted_secret(
+                    PENDING_REDEEM_INDEX_KEY,
+                    b"agentchat/v1/pending-redeem-index",
+                    &index,
+                )
+                .await;
+        }
     }
 
     /// Reloads unexpired grantee-side pending redemptions from `SecretStore` after a restart,
     /// pruning expired or missing entries from both `SecretStore` and `PENDING_REDEEM_INDEX_KEY`
-    /// (`T-36` / `CARBON-10`).
+    /// (`T-36` / `CARBON-10`). Accepts both new `GrantId`-keyed and legacy `ShareId`-keyed entries.
     pub(crate) async fn load_pending_redeems(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
         let Ok(Some(index)) = self
-            .try_get_encrypted_secret::<Vec<ShareId>>(
+            .try_get_encrypted_secret::<Vec<String>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
@@ -649,10 +664,10 @@ impl Engine {
             return;
         };
         let now = self.now();
-        let mut kept_index: Vec<ShareId> = Vec::with_capacity(index.len());
+        let mut kept_index: Vec<String> = Vec::with_capacity(index.len());
         let mut dirty_index = false;
-        for share in index {
-            let key = format!("agentchat/pending-redeem/{share}");
+        for entry_id in index {
+            let key = format!("agentchat/pending-redeem/{entry_id}");
             let stored = match self
                 .try_get_encrypted_secret::<StoredPendingRedeem>(
                     &key,
@@ -672,7 +687,7 @@ impl Engine {
                 }
                 Err(_) => {
                     // Transient SecretStore error: keep index entry for retry.
-                    kept_index.push(share);
+                    kept_index.push(entry_id);
                     continue;
                 }
             };
@@ -688,9 +703,9 @@ impl Engine {
                 dirty_index = true;
                 continue;
             };
-            kept_index.push(share);
+            kept_index.push(entry_id);
             self.state().redeems.insert(
-                stored.share.clone(),
+                stored.grant.clone(),
                 PendingRedeem {
                     share: stored.share,
                     key_auth: Zeroizing::new(key_auth),
@@ -724,7 +739,11 @@ impl Engine {
         let (share_ids, redeem_ids) = {
             let mut st = self.state();
             let sids: Vec<ShareId> = st.owner_shares.keys().cloned().collect();
-            let rids: Vec<ShareId> = st.redeems.keys().cloned().collect();
+            let rids: Vec<String> = st
+                .redeems
+                .iter()
+                .flat_map(|(g, p)| [g.as_str().to_string(), p.share.as_str().to_string()])
+                .collect();
             st.owner_shares.clear();
             st.session_shares.clear();
             st.redeems.clear();
@@ -750,7 +769,7 @@ impl Engine {
 
         let mut all_redeems = redeem_ids;
         if let Ok(Some(persisted)) = self
-            .try_get_encrypted_secret::<Vec<ShareId>>(
+            .try_get_encrypted_secret::<Vec<String>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
@@ -772,16 +791,17 @@ impl Engine {
 
     /// Looks up tentative owner keys for an outbound `Control::ShareRedeem` before the owner is
     /// pinned in `Store`.
-    pub(crate) fn pending_redeem_keys_for_share(
+    pub(crate) fn pending_redeem_keys_for_grant(
         &self,
         owner: &DeviceAddr,
+        grant: &GrantId,
         share: &ShareId,
     ) -> Option<DevicePublicKeys> {
         let now = self.now();
         self.state()
             .redeems
-            .get(share)
-            .filter(|p| &p.owner == owner && p.expires_at > now)
+            .get(grant)
+            .filter(|p| &p.owner == owner && &p.share == share && p.expires_at > now)
             .map(|p| p.owner_keys.clone())
     }
 
@@ -1059,6 +1079,16 @@ impl Engine {
         url: &str,
         local_endpoint: Option<&EndpointId>,
     ) -> Result<OpenShareResult, EngineError> {
+        self.open_share_for_endpoint_with_grant(url, local_endpoint)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    pub(crate) async fn open_share_for_endpoint_with_grant(
+        &self,
+        url: &str,
+        local_endpoint: Option<&EndpointId>,
+    ) -> Result<(OpenShareResult, GrantId), EngineError> {
         let link = ShareLink::parse_url(url).map_err(|e| EngineError::Invalid(e.to_string()))?;
         let configured_server = self.state().server_url.clone().ok_or_else(|| {
             EngineError::Unavailable("no team server is configured on this device".to_string())
@@ -1097,6 +1127,14 @@ impl Engine {
         let descriptor: ShareDescriptor = serde_json::from_slice(&plaintext)
             .map_err(|e| EngineError::Invalid(format!("descriptor: {e}")))?;
 
+        // For group shares redeemed by a specific local session, allocate/reuse its local
+        // `SharedSessionId` ahead of redemption so the server can issue one distinct grant per
+        // session on a shared machine (while staying idempotent for the same session).
+        let grantee_shared_session = match (descriptor.group, local_endpoint) {
+            (true, Some(ep)) => Some(self.ensure_local_session(ep).await?.id),
+            _ => None,
+        };
+
         let redeemed = self
             .inner
             .directory
@@ -1104,6 +1142,7 @@ impl Engine {
                 &link.share,
                 &RedeemShareRequest {
                     redeem_token: B64(derived.redeem_token.to_vec()),
+                    grantee_shared_session,
                 },
             )
             .await?;
@@ -1178,8 +1217,9 @@ impl Engine {
             local_endpoint: local_endpoint.cloned(),
             group: descriptor.group,
         };
+        let grant_id = redeemed.grant_id.clone();
         self.persist_pending_redeem(&pending).await?;
-        self.state().redeems.insert(link.share.clone(), pending);
+        self.state().redeems.insert(grant_id.clone(), pending);
 
         let body = EnvelopeBody {
             thread: self.inner.ids.thread(),
@@ -1194,36 +1234,55 @@ impl Engine {
                 proof: B64(proof.to_vec()),
             }),
         };
-        match self
-            .send_body(&owner, &redeemed.grant_id, body, false)
-            .await
-        {
+        match self.send_body(&owner, &grant_id, body, false).await {
             Ok(SendOutcome::Sent { .. }) => {}
             Ok(SendOutcome::Blocked(code)) => {
-                self.forget_pending_redeem(&link.share).await;
+                self.forget_pending_redeem(&grant_id).await;
                 return Err(EngineError::Policy(code));
             }
             Ok(SendOutcome::Held { .. }) => {
-                self.forget_pending_redeem(&link.share).await;
+                self.forget_pending_redeem(&grant_id).await;
                 return Err(EngineError::Unavailable(
                     "share redeem control message was blocked by outbound policy".to_string(),
                 ));
             }
             Err(err) => {
-                self.forget_pending_redeem(&link.share).await;
+                self.forget_pending_redeem(&grant_id).await;
                 return Err(err);
             }
         }
-        Ok(OpenShareResult {
-            share: link.share.clone(),
-            session: redeemed.share.shared_session,
-            title: session_label,
-            owner_display,
-            harness: descriptor.harness,
-            answering_hint: descriptor.answering_hint,
-            state: "pending".to_string(),
-            group: descriptor.group,
-        })
+        Ok((
+            OpenShareResult {
+                share: link.share.clone(),
+                session: redeemed.share.shared_session,
+                title: session_label,
+                owner_display,
+                harness: descriptor.harness,
+                answering_hint: descriptor.answering_hint,
+                state: "pending".to_string(),
+                group: descriptor.group,
+            },
+            grant_id,
+        ))
+    }
+
+    /// Waits (bounded) until the owner's `ShareAccept` for `grant` completes mutual key pinning.
+    pub async fn wait_share_accepted_by_grant(
+        &self,
+        grant: &GrantId,
+        timeout_ms: u64,
+    ) -> Option<ReceivedShareRecord> {
+        let grant = grant.clone();
+        let store = std::sync::Arc::clone(&self.inner.store);
+        let pending = |e: &Self| (!e.state().redeems.contains_key(&grant)).then_some(());
+        self.wait_until(timeout_ms, pending).await?;
+        store
+            .list_received_shares()
+            .await
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|r| r.grant == grant)
     }
 
     /// Waits (bounded) until the owner's `ShareAccept` completes mutual key pinning.
@@ -1234,7 +1293,8 @@ impl Engine {
     ) -> Option<ReceivedShareRecord> {
         let share = share.clone();
         let store = std::sync::Arc::clone(&self.inner.store);
-        let pending = |e: &Self| (!e.state().redeems.contains_key(&share)).then_some(());
+        let pending =
+            |e: &Self| (!e.state().redeems.values().any(|p| p.share == share)).then_some(());
         self.wait_until(timeout_ms, pending).await?;
         store
             .list_received_shares()
@@ -1520,10 +1580,14 @@ impl Engine {
         let pending = self
             .state()
             .redeems
-            .get(share)
+            .get(grant)
             .cloned()
-            .ok_or_else(|| EngineError::NotFound(format!("pending redemption {share}")))?;
-        if header.from != pending.owner || grant != &pending.grant || session != &pending.session {
+            .ok_or_else(|| EngineError::NotFound(format!("pending redemption {grant}")))?;
+        if header.from != pending.owner
+            || share != &pending.share
+            || grant != &pending.grant
+            || session != &pending.session
+        {
             return Err(EngineError::Forbidden(
                 "share acceptance does not match".to_string(),
             ));
@@ -1655,7 +1719,7 @@ impl Engine {
         if !caps.is_empty() {
             self.record_peer_grant_caps(grant, caps).await;
         }
-        self.forget_pending_redeem(share).await;
+        self.forget_pending_redeem(grant).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
         if pending.owner.participant == self.me().participant
             && pending.owner.device != self.me().device
@@ -1676,7 +1740,7 @@ impl Engine {
         }
         self.refresh_sessions_view().await;
         self.bump();
-        self.complete_pending_pair(share).await;
+        self.complete_pending_pair(grant).await;
         Ok(())
     }
 
@@ -1713,7 +1777,7 @@ impl Engine {
             return Some(ep.clone());
         }
         let st = self.state();
-        if let Some(ep) = st.pending_pairs.get(&record.share) {
+        if let Some(ep) = st.pending_pairs.get(&record.grant) {
             return Some(ep.clone());
         }
         st.tickets
@@ -2319,21 +2383,21 @@ impl Engine {
         }
 
         // 4. Clear any pending in-flight connect pairs belonging to `ep`.
-        let pending_shares: Vec<ShareId> = {
+        let pending_grants: Vec<GrantId> = {
             let mut st = self.state();
-            let shares: Vec<ShareId> = st
+            let grants: Vec<GrantId> = st
                 .pending_pairs
                 .iter()
                 .filter(|(_, p_ep)| *p_ep == ep)
-                .map(|(sh, _)| sh.clone())
+                .map(|(g, _)| g.clone())
                 .collect();
-            for sh in &shares {
-                st.pending_pairs.remove(sh);
+            for g in &grants {
+                st.pending_pairs.remove(g);
             }
-            shares
+            grants
         };
-        for sh in pending_shares {
-            self.forget_pending_redeem(&sh).await;
+        for g in pending_grants {
+            self.forget_pending_redeem(&g).await;
         }
         Ok((closed, notified_peers))
     }
@@ -2471,16 +2535,16 @@ impl Engine {
                 notified_peers = notified_peers.saturating_add(n);
             }
             // Cancel all pending in-flight connect pairs and redemptions on close-all (ES-67).
-            let pending_shares: BTreeSet<ShareId> = {
+            let pending_grants: BTreeSet<GrantId> = {
                 let mut st = self.state();
                 st.connect_cancel_gen = st.connect_cancel_gen.wrapping_add(1);
-                let mut shares: BTreeSet<ShareId> = st.pending_pairs.keys().cloned().collect();
-                shares.extend(st.redeems.keys().cloned());
+                let mut grants: BTreeSet<GrantId> = st.pending_pairs.keys().cloned().collect();
+                grants.extend(st.redeems.keys().cloned());
                 st.pending_pairs.clear();
-                shares
+                grants
             };
-            for sh in pending_shares {
-                self.forget_pending_redeem(&sh).await;
+            for g in pending_grants {
+                self.forget_pending_redeem(&g).await;
             }
             (closed, notified_peers, None)
         } else if let Some(q) = query {

@@ -223,7 +223,12 @@ pub async fn redeem(
     }
     let share_id = share.id;
     let grantee_pk = me.user_pk();
+    let device_pk = me.device_pk();
     let device_public = me.device_id()?.to_string();
+    let requested_session = body
+        .grantee_shared_session
+        .as_ref()
+        .map(|s| s.as_str().to_owned());
     let (grant_id, created, is_group_chat) = laravel::db::transaction(async |_tx| {
         // Acquire the share row lock FIRST so concurrent redemptions by the same participant
         // serialize cleanly before inspecting active grants or consuming a slot.
@@ -247,8 +252,39 @@ pub async fn redeem(
             ));
         }
         let is_group_share = session.group_chat && locked_share.group_chat;
+        let bind_session: Option<&str> = if is_group_share && locked_share.max_redemptions > 1 {
+            requested_session.as_deref()
+        } else {
+            None
+        };
+        if let Some(req_ss) = bind_session
+            && let Some(existing_ss) = shares::find_session_by_public_id(req_ss).await?
+            && existing_ss.device_id != device_pk
+        {
+            return Err(laravel::abort_with(
+                403,
+                "that shared session belongs to another device",
+            ));
+        }
         if locked_share.max_redemptions > 1 {
-            if let Some(existing) =
+            if let Some(req_ss) = bind_session {
+                if let Some(existing) = shares::active_grant_for_share_device_session(
+                    share_id,
+                    grantee_pk,
+                    &device_public,
+                    req_ss,
+                )
+                .await?
+                {
+                    if existing.grantee_device_id.is_none()
+                        || existing.grantee_shared_session_id.is_none()
+                    {
+                        shares::bind_grant_device_and_session(existing.id, &device_public, req_ss)
+                            .await?;
+                    }
+                    return Ok((existing.grant_id()?, false, is_group_share));
+                }
+            } else if let Some(existing) =
                 shares::active_grant_for_share_device(share_id, grantee_pk, &device_public).await?
             {
                 if existing.grantee_device_id.is_none() {
@@ -283,12 +319,13 @@ pub async fn redeem(
             ));
         }
         let grant_id = new_grant_id()?;
-        shares::insert_grant(
+        shares::insert_grant_for_session(
             &grant_id,
             locked_share.shared_session_id,
             Some(share_id),
             grantee_pk,
             Some(&device_public),
+            bind_session,
         )
         .await?;
         Ok((grant_id, true, is_group_share))

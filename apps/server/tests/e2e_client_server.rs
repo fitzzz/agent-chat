@@ -294,6 +294,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             &share_rec.id,
             &RedeemShareRequest {
                 redeem_token: B64(derived.redeem_token.to_vec()),
+                grantee_shared_session: None,
             },
         )
         .await
@@ -995,6 +996,7 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
                 &client_share_id,
                 &RedeemShareRequest {
                     redeem_token: B64(vec![0xff; 32]),
+                    grantee_shared_session: None,
                 },
             )
             .await
@@ -1007,6 +1009,7 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
             &client_share_id,
             &RedeemShareRequest {
                 redeem_token: B64(derived.redeem_token.to_vec()),
+                grantee_shared_session: None,
             },
         )
         .await
@@ -1024,6 +1027,7 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
             &client_share_id,
             &RedeemShareRequest {
                 redeem_token: B64(derived.redeem_token.to_vec()),
+                grantee_shared_session: None,
             },
         )
         .await
@@ -1038,6 +1042,7 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
                 &client_share_id,
                 &RedeemShareRequest {
                     redeem_token: B64(derived.redeem_token.to_vec()),
+                    grantee_shared_session: None,
                 },
             )
             .await

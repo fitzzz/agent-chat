@@ -134,6 +134,10 @@ fn map_peer_rows(
                     .device_public_id
                     .as_deref()
                     .and_then(|raw| DeviceId::parse(raw).ok());
+                let session_id = row
+                    .peer_session_public_id
+                    .as_deref()
+                    .and_then(|raw| SharedSessionId::parse(raw).ok());
                 let room_session_id = row
                     .room_session_public_id
                     .as_deref()
@@ -149,6 +153,7 @@ fn map_peer_rows(
                     session_runs_in: row.session_runs_in.clone(),
                     role: row.role.clone(),
                     device_id,
+                    session_id,
                     removable: is_active && row.removable,
                     room_session_id,
                     room_title: row.room_title.clone(),
@@ -973,49 +978,74 @@ pub async fn stop_session(
 struct RemoveMemberBody {
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
 }
 
-async fn extract_optional_device(
+async fn extract_optional_remove_filter(
     query: &QueryParams,
     request: Request,
-) -> laravel::Result<Option<String>> {
-    let raw = if let Some(dev) = query
+) -> laravel::Result<(Option<String>, Option<String>)> {
+    let mut device = query
         .string("device")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(dev.to_owned())
-    } else {
+        .map(str::to_owned);
+    let mut session = query
+        .string("session")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if device.is_none() || session.is_none() {
         let body = request.into_http().into_body();
         let bytes = laravel::axum::body::to_bytes(body, 4096)
             .await
             .map_err(|_| laravel::abort_with(413, "the request body is too large"))?;
-        if bytes.is_empty() {
-            None
-        } else if let Ok(parsed) = serde_json::from_slice::<RemoveMemberBody>(&bytes) {
-            parsed
-                .device
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
-            QueryParams::parse(text)
-                .string("device")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        } else {
-            None
+        if !bytes.is_empty() {
+            if let Ok(parsed) = serde_json::from_slice::<RemoveMemberBody>(&bytes) {
+                if device.is_none() {
+                    device = parsed
+                        .device
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                if session.is_none() {
+                    session = parsed
+                        .session
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+            } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                let form = QueryParams::parse(text);
+                if device.is_none() {
+                    device = form
+                        .string("device")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                if session.is_none() {
+                    session = form
+                        .string("session")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+            }
         }
-    };
-    if let Some(ref dev) = raw {
+    }
+    if let Some(ref dev) = device {
         DeviceId::parse(dev).map_err(|_| laravel::abort_with(422, "invalid device id"))?;
     }
-    Ok(raw)
+    if let Some(ref ss) = session {
+        SharedSessionId::parse(ss).map_err(|_| laravel::abort_with(422, "invalid session id"))?;
+    }
+    Ok((device, session))
 }
 
 /// `POST /sessions/{id}/members/{participant}/remove`: host-only tightening (Law L8) revoking one
-/// participant's grant(s) (or one specific device's grant when optional `device` query/form/JSON
-/// param is given) on a `group_chat = TRUE` session and notifying everyone live.
+/// participant's grant(s) (scoped to optional `device` and/or `session` query/form/JSON params)
+/// on a `group_chat = TRUE` session and notifying everyone live.
 pub async fn remove_group_member(
     Authenticated(user): Authenticated<UserRow>,
     hub: Inject<Hub>,
@@ -1023,7 +1053,7 @@ pub async fn remove_group_member(
     query: QueryParams,
     request: Request,
 ) -> laravel::Result<Redirect> {
-    let device_filter = extract_optional_device(&query, request).await?;
+    let (device_filter, session_filter) = extract_optional_remove_filter(&query, request).await?;
     let session = shares::find_session_by_public_id(&id)
         .await?
         .filter(|session| session.role() == ROLE_OWNER && session.group_chat)
@@ -1038,8 +1068,13 @@ pub async fn remove_group_member(
     let target = users::find_by_public_id(&participant_id)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
-    let outcome =
-        shares::revoke_group_member(session.id, target.id, device_filter.as_deref()).await?;
+    let outcome = shares::revoke_group_member(
+        session.id,
+        target.id,
+        device_filter.as_deref(),
+        session_filter.as_deref(),
+    )
+    .await?;
     if !outcome.revoked {
         return Err(laravel::abort(404));
     }
@@ -1504,6 +1539,7 @@ mod tests {
             session_runs_in: None,
             role: None,
             device_id: None,
+            session_id: None,
             removable: false,
             room_session_id: None,
             room_title: None,
