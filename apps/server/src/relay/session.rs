@@ -39,8 +39,9 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(120);
 pub const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Minimum spacing between `devices::touch` calls driven by one session's Pings. Uses the
-/// application clock and stays well inside `ONLINE_WINDOW_MS` (90 s).
-const PING_TOUCH_THROTTLE_MS: i64 = 30_000;
+/// application clock and stays well inside `ONLINE_WINDOW_MS` (90 s) even alongside the store's
+/// 45 s write throttle and 15 s client Ping cadence.
+const PING_TOUCH_THROTTLE_MS: i64 = 25_000;
 
 /// Upper bound on one Ping-driven `devices::touch`, so a slow database cannot stall the session.
 const PING_TOUCH_TIMEOUT: Duration = Duration::from_secs(5);

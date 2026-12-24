@@ -747,7 +747,7 @@ async fn ping_pongs_promptly_and_throttles_touch_to_30s_within_the_90s_window(ap
         .unwrap();
     app.travel(20.seconds());
     ping(&mut alice).await;
-    assert_eq!(last_seen(device).await, backdated, "touched before 30 s");
+    assert_eq!(last_seen(device).await, backdated, "touched before 25 s");
 
     app.travel(11.seconds());
     ping(&mut alice).await;
