@@ -49,6 +49,8 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | Constant | Value | Derivation |
 | --- | --- | --- |
 | `PRIVATE_CAPS_REFRESH_S` | `60` | Minimum seconds between two capability re-checks for one group after a private message was refused or rejected (`ICR ROOM-PRIVATE-001`). One minute lets a person retry soon after the host changes version, while a repeating agent costs at most one `SessionConnect` a minute. Entries older than this are pruned. |
+| `PRIVATE_CAPS_WAIT_MS` | `2,500` | Longest a private group message waits for an online host to confirm that it keeps messages private. Covers a relay round trip and the host's roster lookup, and stays far below the shim's 35 s call timeout. Never spent when the host is offline. |
+| `LIVE_SILENCE_MIN_S` | `30` | Shortest time between the first and the deciding live delivery before missing receipts count as a rollback. Longer than the first two outbox retries (about 5 s and 15 s), so one lost receipt or a short relay reconnect cannot trigger it. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 

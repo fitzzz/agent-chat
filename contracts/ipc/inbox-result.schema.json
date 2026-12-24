@@ -210,6 +210,12 @@
     "wake": {
       "$ref": "#/$defs/WakePath",
       "default": "next_turn"
+    },
+    "withheld_count": {
+      "description": "Unread entries for this session that this call could not release (an open peer turn,\nunverified confinement, a pause, another reader, or the owner's review). A count only: it\ncarries no peer-authored text (Law L6).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
     }
   },
   "required": [

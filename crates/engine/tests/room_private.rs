@@ -31,7 +31,7 @@ use agentchat_ipc_contract::{
 };
 use agentchat_platform_api::SecretStore as _;
 use agentchat_policy::confine::ConfinePhase;
-use agentchat_policy::{InboxItemKind, OwnerDecision, PeerOrigin, guidance};
+use agentchat_policy::{InboxItemKind, LEGACY_MAX_TTL_S, OwnerDecision, PeerOrigin, guidance};
 use agentchat_ports::{
     AnswerError, Clock as _, EndpointId, GrepMatch, RepoFile, RepoReader, Store as _,
 };
@@ -2242,6 +2242,7 @@ async fn two_party_group_link_is_already_private_once_the_host_proves_support() 
     let caps = Control::PeerCaps {
         grant: record.grant.clone(),
         caps: v142_caps(),
+        passive_wake: false,
     };
     inject(
         &world,
@@ -2931,4 +2932,240 @@ async fn hosts_own_terminal_ask_still_receives_its_private_reply() {
                 .any(|i| i.private && i.framed_text == "terminal answer")
         );
     }
+}
+
+// =================================================================================================
+// Capability loss and recovery (BUG-5)
+// =================================================================================================
+
+/// Stops `node` from processing (and receipting) anything while the network still shows it online.
+async fn wedge(node: &Node) {
+    node.bg.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn unwedge(node: &mut Node) {
+    node.bg = tokio_util::sync::CancellationToken::new();
+    node.start();
+}
+
+async fn retry_after(g: &Group, node: &Node, ms: u64) {
+    g.world.clock.advance_ms(ms);
+    let _ = node.engine.retry_outbox().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
+/// Lifetime `from` sealed into its newest envelope for `to`.
+fn last_ttl(g: &Group, from: &Node, to: &Node) -> u32 {
+    g.world
+        .net
+        .sent_headers()
+        .into_iter()
+        .rfind(|h| h.from == from.addr && h.to == to.addr)
+        .unwrap()
+        .ttl_s
+}
+
+const WEEK_S: u32 = 604_800;
+
+/// A group on a server that keeps messages for 7 days.
+async fn modern_group() -> Group {
+    let g = Group::new().await;
+    for node in g.nodes() {
+        node.engine.refresh_server_info().await;
+    }
+    g
+}
+
+async fn private_ready(node: &Node) -> bool {
+    group_chat(node).await.unwrap().private_messages
+}
+
+/// The field report: the first private message worked, a receipt got lost, and seconds later the
+/// second one was refused with `unsupported_version` although both computers ran the same release.
+#[tokio::test]
+async fn a_lost_receipt_never_costs_private_messages() {
+    let mut g = modern_group().await;
+    send(&g.a, "private:Fitz", "first private").await;
+    let (_, item) = receive(&g.h, "first private").await;
+    answer(&g.h, &item.ticket, "first answer").await;
+    receive(&g.a, "first answer").await;
+    g.settle().await;
+
+    wedge(&g.h).await;
+    send(&g.a, "everyone", "unrelated post").await;
+    assert_eq!(last_ttl(&g, &g.a, &g.h), WEEK_S);
+    // Retry #1 comes about 5 s later, long before silence means anything.
+    retry_after(&g, &g.a, 6_000).await;
+    assert!(private_ready(&g.a).await);
+    send(&g.a, "everyone", "second post").await;
+    assert_eq!(
+        last_ttl(&g, &g.a, &g.h),
+        WEEK_S,
+        "one lost receipt is not a rollback"
+    );
+    // Lasting silence drops the 7-day lifetime, but never the private capability.
+    retry_after(&g, &g.a, 60_000).await;
+    send(&g.a, "everyone", "third post").await;
+    assert_eq!(last_ttl(&g, &g.a, &g.h), LEGACY_MAX_TTL_S);
+    assert!(private_ready(&g.a).await);
+
+    unwedge(&mut g.h);
+    let second = send(&g.a, "private:Fitz", "second private").await;
+    assert_eq!((second.state, second.reason), (TaskState::Submitted, None));
+    assert!(receive(&g.h, "second private").await.1.private);
+}
+
+/// A host drops a rate-limited history request without a receipt, so its silence proves nothing.
+#[tokio::test]
+async fn an_unanswered_history_request_never_downgrades_the_host() {
+    let g = modern_group().await;
+    wedge(&g.h).await;
+    let grant = g.grant_of(&g.a).await;
+    let Some(Control::RoomState {
+        grant: room_grant,
+        session,
+        rev,
+        title,
+        members,
+        epoch,
+        latest_history_seq,
+        caps,
+    }) = g
+        .wire(&g.h, &g.a)
+        .into_iter()
+        .rev()
+        .find_map(|b| match b.kind {
+            BodyKind::Control(c @ Control::RoomState { .. }) => Some(c),
+            _ => None,
+        })
+    else {
+        panic!("no roster was sent");
+    };
+    let newer = Control::RoomState {
+        grant: room_grant,
+        session: session.clone(),
+        rev,
+        title,
+        members,
+        epoch,
+        latest_history_seq: latest_history_seq + 5,
+        caps,
+    };
+    inject(
+        &g.world,
+        &g.h,
+        &g.a,
+        &grant,
+        body(&session, BodyKind::Control(newer)),
+    )
+    .await;
+    let asked = || {
+        g.wire(&g.a, &g.h)
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    BodyKind::Control(Control::RoomHistoryRequest { .. })
+                )
+            })
+            .count()
+    };
+    until(3_000, "history request", async || asked() == 1).await;
+    for _ in 0..3 {
+        retry_after(&g, &g.a, 60_000).await;
+    }
+    assert_eq!(asked(), 4, "delivered live and retried three times");
+    assert!(private_ready(&g.a).await);
+    send(&g.a, "everyone", "still modern").await;
+    assert_eq!(last_ttl(&g, &g.a, &g.h), WEEK_S);
+}
+
+/// One silent envelope downgrades once. After the host has announced itself again, later retries
+/// of that same envelope must not undo it.
+#[tokio::test]
+async fn a_silent_envelope_downgrades_only_once() {
+    let g = modern_group().await;
+    wedge(&g.h).await;
+    let Some(caps) = g
+        .wire(&g.h, &g.a)
+        .into_iter()
+        .rev()
+        .find_map(|b| match b.kind {
+            BodyKind::Control(Control::RoomState { caps, .. }) => Some(caps),
+            _ => None,
+        })
+    else {
+        panic!("no roster was sent");
+    };
+    send(&g.a, "everyone", "never receipted").await;
+    retry_after(&g, &g.a, 60_000).await;
+    send(&g.a, "everyone", "legacy lifetime").await;
+    assert_eq!(last_ttl(&g, &g.a, &g.h), LEGACY_MAX_TTL_S);
+
+    announce_host_caps(&g, &g.a, caps).await;
+    quiesce(&[&g.a]).await;
+    for _ in 0..3 {
+        retry_after(&g, &g.a, 700_000).await;
+    }
+    send(&g.a, "everyone", "modern again").await;
+    assert_eq!(last_ttl(&g, &g.a, &g.h), WEEK_S);
+    assert!(private_ready(&g.a).await);
+}
+
+/// A guest whose stored capabilities went stale asks an online host and sends in the same call.
+#[tokio::test]
+async fn a_private_ask_waits_for_an_online_host_to_confirm_itself() {
+    let g = Group::new().await;
+    announce_host_caps(&g, &g.a, v142_caps()).await;
+    until(3_000, "stale host caps", async || {
+        !private_ready(&g.a).await
+    })
+    .await;
+    quiesce(&g.nodes()).await;
+    let before = requests(&g.wire(&g.a, &g.h)).len();
+    let sent = send(&g.a, "private:Kris", "same call").await;
+    assert_eq!((sent.state, sent.reason), (TaskState::Submitted, None));
+    assert_eq!(requests(&g.wire(&g.a, &g.h)).len(), before + 1);
+    assert!(receive(&g.b, "same call").await.1.private);
+}
+
+/// State saved by a daemon that had dropped the capability by mistake heals at the next start.
+#[tokio::test]
+async fn a_restart_restores_a_lost_private_capability() {
+    let mut g = Group::new().await;
+    announce_host_caps(&g, &g.a, v142_caps()).await;
+    until(3_000, "stale host caps", async || {
+        !private_ready(&g.a).await
+    })
+    .await;
+    quiesce(&g.nodes()).await;
+    g.world.restart(&mut g.a).await;
+    until(3_000, "healed", async || private_ready(&g.a).await).await;
+}
+
+/// Without any word from the host, the refusal says "not delivered", not "the host is too old".
+#[tokio::test]
+async fn an_unconfirmed_offline_host_is_unavailable_and_costs_no_wait() {
+    let mut g = Group::new().await;
+    g.world.net.set_offline(&g.h.addr, true);
+    g.a.secrets
+        .delete("agentchat/peer-grant-caps")
+        .await
+        .unwrap();
+    g.world.restart(&mut g.a).await;
+    prove_hook(&g.a).await;
+    let before = requests(&g.wire(&g.a, &g.h)).len();
+    let started = tokio::time::Instant::now();
+    for _ in 0..2 {
+        let refused = send(&g.a, "private:Kris", "must not leave").await;
+        assert_eq!(refused.state, TaskState::Rejected);
+        assert_eq!(refused.reason, Some(ReasonCode::Unavailable));
+        assert_eq!(
+            refused.guidance.as_deref(),
+            Some(guidance::GROUP_PRIVATE_NOT_DELIVERED)
+        );
+    }
+    assert!(started.elapsed() < Duration::from_millis(2_000));
+    assert_eq!(requests(&g.wire(&g.a, &g.h)).len(), before);
 }

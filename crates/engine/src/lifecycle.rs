@@ -230,6 +230,7 @@ impl Engine {
         self.refresh_own_identity_cache().await;
         self.reannounce_room_caps(false).await;
         self.reannounce_host_room_caps(false).await;
+        Box::pin(self.sync_passive_wake()).await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
         }
@@ -245,7 +246,35 @@ impl Engine {
             }
         }
         self.refresh_sessions_view().await;
+        self.log_restored_state();
         report
+    }
+
+    /// Logs how many unread messages and open peer turns came back, per endpoint. Counts only.
+    fn log_restored_state(&self) {
+        let mut restored: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let degraded = self.inbox_recovery_degraded();
+        {
+            let st = self.state();
+            for entry in &st.inbox {
+                let ep = entry
+                    .endpoint
+                    .as_ref()
+                    .map_or("unbound", |ep| ep.0.as_str());
+                restored.entry(ep.to_string()).or_default().0 += 1;
+            }
+            for ep in st.turns.keys() {
+                restored.entry(ep.0.clone()).or_default().1 += 1;
+            }
+        }
+        tracing::info!(
+            target: "agentchat::recovery",
+            inbox = restored.values().map(|(n, _)| n).sum::<usize>(),
+            confined_turns = restored.values().map(|(_, n)| n).sum::<usize>(),
+            degraded,
+            by_endpoint = ?restored,
+            "restored unread inbox and open turns, as (unread, turns) per endpoint"
+        );
     }
 
     /// Refreshes the connected server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat`
@@ -603,7 +632,8 @@ impl Engine {
                     None => break,
                 },
                 item = changes.next(), if changes_open => match item {
-                    Some(_) => {
+                    Some(ep) => {
+                        self.maybe_announce_passive_wake_change(&ep, false).await;
                         let snapshot = self.inner.endpoints.cached_list().await;
                         self.refresh_sessions_view_with_snapshot(&snapshot).await;
                     }
@@ -664,6 +694,7 @@ impl Engine {
                         let snapshot = self.inner.endpoints.list().await;
                         self.reap_dead_sessions_with_snapshot(&snapshot).await;
                         self.refresh_sessions_view_with_snapshot(&snapshot).await;
+                        Box::pin(self.sync_passive_wake()).await;
                     }
                     // Flush buffered activity metadata every 60 s (zero HTTP calls when empty).
                     if n.is_multiple_of(ACTIVITY_FLUSH_EVERY_TICKS) {

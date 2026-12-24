@@ -69,6 +69,10 @@
         "participant": {
           "$ref": "#/$defs/ParticipantId"
         },
+        "passive_wake": {
+          "description": "`true` iff this member's session does not wake automatically and reads messages only on\nits next turn.",
+          "type": "boolean"
+        },
         "private_capable": {
           "description": "`true` iff this member's daemon marks private group messages as private\n(ICR ROOM-PRIVATE-001). Members without it still receive private messages privately.",
           "type": "boolean"
@@ -118,6 +122,10 @@
             "string",
             "null"
           ]
+        },
+        "passive_wake": {
+          "description": "`true` iff this session does not wake automatically and reads messages only on its next\nturn. `PeerSummary.online` covers the computer, not the session.",
+          "type": "boolean"
         },
         "session": {
           "$ref": "#/$defs/SharedSessionId"

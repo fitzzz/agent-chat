@@ -107,6 +107,12 @@ struct StoredPeerGrantCaps {
     owner_participant: Option<ParticipantId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_url: Option<String>,
+    /// Grants whose peer session does not wake automatically.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    passive_wake: BTreeSet<GrantId>,
+    /// Local endpoints peers were last told do not wake automatically.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    announced_passive_wake: BTreeSet<agentchat_ports::EndpointId>,
 }
 
 /// Backward-compatible reader accepting both scoped [`StoredPeerGrantCaps`] and legacy raw maps.
@@ -118,7 +124,7 @@ enum StoredPeerGrantCapsWire {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReannounceOutcome {
+pub(crate) enum ReannounceOutcome {
     Skipped,
     DeliveredLive,
     Attempted,
@@ -135,6 +141,17 @@ const fn relay_secret(private: bool) -> (&'static str, &'static [u8]) {
 
 /// Lookups across public and private relay bridges, whose `hub_task` keys never collide.
 impl crate::engine::State {
+    /// Drops everything learned about the peer behind a closed `grant`. Returns `true` when the
+    /// persisted part changed.
+    pub(crate) fn forget_peer_caps(&mut self, grant: &GrantId) -> bool {
+        self.peer_grant_caps_rev.remove(grant);
+        self.peer_grant_modern_evidence.remove(grant);
+        self.boot_ttl_heal_sent.remove(grant);
+        let caps = self.peer_grant_caps.remove(grant).is_some();
+        let passive = self.peer_passive_wake.remove(grant);
+        caps || passive
+    }
+
     pub(crate) fn relays(&self) -> impl Iterator<Item = (&TaskId, &RoomRelayBridge)> {
         self.room_relays.iter().chain(&self.room_private_relays)
     }
@@ -807,6 +824,7 @@ impl Engine {
             st.peer_grant_caps
                 .keys()
                 .chain(st.in_flight_history_requests.keys())
+                .chain(&st.peer_passive_wake)
                 .cloned()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -858,11 +876,12 @@ impl Engine {
                     let mut cc = false;
                     let mut rc = false;
                     for g in &stale_cap_grants {
-                        if st.peer_grant_caps.remove(g).is_some() {
+                        if st.forget_peer_caps(g) {
                             cc = true;
                         }
                         st.in_flight_history_requests.remove(g);
                         st.private_caps_refresh_at.remove(g);
+                        st.private_caps_refresh_live.remove(g);
                         if st.announced_wire_caps.remove(g).is_some() {
                             rc = true;
                         }
@@ -887,7 +906,7 @@ impl Engine {
 
     /// Sends one `Control::SessionConnect` advertising `local_wire_caps()` for a single active
     /// remote guest `ReceivedShareRecord` (never for an owner's reverse route).
-    async fn send_session_connect_reannounce(
+    pub(crate) async fn send_session_connect_reannounce(
         &self,
         record: &agentchat_ports::ReceivedShareRecord,
         now: Timestamp,
@@ -948,6 +967,7 @@ impl Engine {
             .to_vec(),
             None => Vec::new(),
         };
+        let passive_wake = self.current_passive_wake(&local_session.endpoint).await;
         let body = EnvelopeBody {
             thread: self.inner.ids.thread(),
             task: self.inner.ids.task(),
@@ -964,6 +984,7 @@ impl Engine {
                 grantee_runs_in: local_session.runs_in.clone(),
                 proof: agentchat_protocol::B64(proof),
                 caps: crate::room::local_wire_caps(),
+                passive_wake,
             }),
         };
         match self
@@ -1000,17 +1021,18 @@ impl Engine {
         self.announce_room_caps_now(grant).await;
     }
 
-    pub(super) async fn announce_room_caps_now(&self, grant: &GrantId) {
+    /// Returns `true` iff the announcement reached an online host.
+    pub(super) async fn announce_room_caps_now(&self, grant: &GrantId) -> bool {
         let now = self.now();
         let Ok(received) = self.inner.store.list_received_shares().await else {
-            return;
+            return false;
         };
         let Some(record) = received.into_iter().find(|r| &r.grant == grant) else {
-            return;
+            return false;
         };
-        if self.send_session_connect_reannounce(&record, now).await
-            == ReannounceOutcome::DeliveredLive
-        {
+        let delivered = self.send_session_connect_reannounce(&record, now).await
+            == ReannounceOutcome::DeliveredLive;
+        if delivered {
             let target_caps: BTreeSet<String> =
                 crate::room::local_wire_caps().into_iter().collect();
             {
@@ -1024,12 +1046,15 @@ impl Engine {
             }
             self.persist_rooms().await;
         }
+        delivered
     }
 
     /// Startup/reconnect `Control::SessionConnect` re-announcement with `local_wire_caps()` for
     /// active remote guest `ReceivedShareRecord`s (skipping owner reverse routes!), handling:
     /// - pre-existing `v0.128..v0.132` upgraded rooms & 1:1 shares (`announced_wire_caps` incomplete);
     /// - guest-upgraded-first / host-rolled-back-then-re-upgraded (`peer_grant_caps` lacks `ttl_7d_v1`);
+    /// - guest rooms whose host has not confirmed `room_private_v1` (once per daemon start, so
+    ///   state saved by a daemon that dropped the capability by mistake recovers);
     /// - guest-rolled-back-then-re-upgraded (re-announces once per daemon start, `F-04` / `F-05`).
     ///
     /// Reconnect probes are gated by the per-grant exponential backoff ledger (`5m -> 30m -> 2h ->
@@ -1038,9 +1063,15 @@ impl Engine {
     pub(crate) async fn reannounce_room_caps(&self, on_reconnect: bool) {
         let now = self.now();
         let target_caps: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
-        let (announced_wire, boot_announced, peer_caps, revoked_received) = {
+        let me = self.me();
+        let (guest_grants, announced_wire, boot_announced, peer_caps, revoked_received) = {
             let st = self.state();
             (
+                st.guest_rooms
+                    .iter()
+                    .filter(|(_, room)| room.host != me)
+                    .map(|(grant, _)| grant.clone())
+                    .collect::<BTreeSet<GrantId>>(),
                 st.announced_wire_caps.clone(),
                 st.boot_announced_wire_caps.clone(),
                 st.peer_grant_caps.clone(),
@@ -1064,7 +1095,13 @@ impl Engine {
                 .get(&record.grant)
                 .is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1));
             let boot_sent = boot_announced.contains(&record.grant);
-            let should_send = !announced_ok || (!peer_has_ttl_7d && (on_reconnect || !boot_sent));
+            let host_lacks_private = guest_grants.contains(&record.grant)
+                && !peer_caps
+                    .get(&record.grant)
+                    .is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_PRIVATE_V1));
+            let should_send = !announced_ok
+                || (!peer_has_ttl_7d && (on_reconnect || !boot_sent))
+                || (host_lacks_private && !boot_sent);
             if !should_send {
                 continue;
             }
@@ -1554,6 +1591,12 @@ impl Engine {
                     );
                     return;
                 }
+                {
+                    let mut st = self.state();
+                    st.peer_passive_wake.extend(scoped.passive_wake);
+                    st.announced_passive_wake
+                        .extend(scoped.announced_passive_wake);
+                }
                 scoped.caps
             }
             StoredPeerGrantCapsWire::Legacy(legacy) => legacy,
@@ -1576,6 +1619,8 @@ impl Engine {
                 caps: st.peer_grant_caps.clone(),
                 owner_participant: Some(me_participant),
                 server_url: st.server_url.clone(),
+                passive_wake: st.peer_passive_wake.clone(),
+                announced_passive_wake: st.announced_passive_wake.clone(),
             }
         };
         if let Err(err) = self
@@ -1590,6 +1635,8 @@ impl Engine {
         let set = sanitize_wire_caps(caps.iter().map(String::as_str));
         let changed = {
             let mut st = self.state();
+            let rev = st.peer_grant_caps_rev.entry(grant.clone()).or_insert(0);
+            *rev = rev.wrapping_add(1);
             if set.is_empty() {
                 st.peer_grant_caps.remove(grant).is_some()
             } else {
@@ -1600,6 +1647,23 @@ impl Engine {
                     *entry = set;
                     true
                 }
+            }
+        };
+        // The peer answered, even when nothing changed: wake a private message waiting for it.
+        self.bump();
+        if changed {
+            self.persist_peer_grant_caps().await;
+        }
+    }
+
+    /// Records whether the session behind `grant` wakes automatically, as its daemon announced.
+    pub(crate) async fn record_peer_passive_wake(&self, grant: &GrantId, passive: bool) {
+        let changed = {
+            let mut st = self.state();
+            if passive {
+                st.peer_passive_wake.insert(grant.clone())
+            } else {
+                st.peer_passive_wake.remove(grant)
             }
         };
         if changed {
@@ -1801,6 +1865,12 @@ impl Engine {
             st.private_auto_streak.clear();
             st.host_announced_wire_caps.clear();
             st.private_caps_refresh_at.clear();
+            st.private_caps_refresh_live.clear();
+            st.peer_grant_caps_rev.clear();
+            st.peer_grant_modern_evidence.clear();
+            st.boot_ttl_heal_sent.clear();
+            st.peer_passive_wake.clear();
+            st.announced_passive_wake.clear();
             st.room_history.clear();
             st.room_history_member_envelopes.clear();
             st.in_flight_history_requests.clear();
@@ -2068,6 +2138,7 @@ mod tests {
                 join_order: 1,
                 share: None,
                 disconnected_since: None,
+                passive_wake: false,
             },
         );
         eng.state().host_rooms.insert(room_sid.clone(), hr);
@@ -2324,6 +2395,7 @@ mod tests {
                 join_order: 1,
                 share: None,
                 disconnected_since: None,
+                passive_wake: false,
             },
         );
         eng.state().host_rooms.insert(live_sid.clone(), hr);
@@ -2822,6 +2894,7 @@ mod tests {
                         session: Some(host_sid.clone()),
                         disconnected: false,
                         private_capable: false,
+                        passive_wake: false,
                     }],
                     self_session: None,
                     self_session_title: None,
@@ -3394,6 +3467,8 @@ mod tests {
             caps: BTreeMap::from([(g_other.clone(), BTreeSet::from([CAP_TTL_7D_V1.to_string()]))]),
             owner_participant: Some(other_owner),
             server_url: Some("https://chat.test".into()),
+            passive_wake: BTreeSet::new(),
+            announced_passive_wake: BTreeSet::new(),
         };
         eng.put_encrypted_secret(
             PEER_GRANT_CAPS_SECRET_KEY,
@@ -3623,5 +3698,102 @@ mod tests {
             "concurrent second ring must execute and succeed after first ring returns Refused"
         );
         assert_eq!(eps.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A failed read at startup must never let the next save replace the stored unread messages.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_inbox_recovery_never_overwrites_unread_messages() {
+        const KEY: &str = "agentchat/pending-inbox-entries";
+        let clock = Arc::new(FakeClock::new(1_800_000_000_000));
+        let store = Arc::new(InMemoryStore::default());
+        let secrets = Arc::new(FaultySecretStore::default());
+        let start =
+            |seed| make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), seed);
+        let (eng, ep) = start(910);
+        let note = |n: u8, text: &str| -> crate::engine::InboxEntry {
+            serde_json::from_value(serde_json::json!({
+                "endpoint": ep,
+                "is_note": false,
+                "item": {
+                    "ticket": TaskId::from_timestamp_and_random(1, [n; 10]),
+                    "thread": ThreadId::from_timestamp_and_random(1, [n; 10]),
+                    "from_display": "Kris",
+                    "intent": "inform",
+                    "framed_text": text,
+                    "received_at": 1,
+                    "item_kind": "daemon_notice"
+                }
+            }))
+            .unwrap()
+        };
+        let texts = |eng: &Engine| {
+            let mut texts: Vec<String> = eng
+                .state()
+                .inbox
+                .iter()
+                .map(|e| e.item.framed_text.clone())
+                .collect();
+            texts.sort();
+            texts
+        };
+        eng.state().inbox.push(note(1, "old"));
+        eng.persist_inbox_strict().await.unwrap();
+        let stored = secrets.inner.get(KEY).await.unwrap().unwrap();
+
+        secrets.fail_get_keys.lock().unwrap().insert(KEY.into());
+        let (eng, _) = start(911);
+        eng.load_inbox().await;
+        assert!(eng.inbox_recovery_degraded());
+        eng.state().inbox.push(note(2, "new"));
+        assert!(matches!(
+            eng.persist_inbox_strict().await,
+            Err(EngineError::Unavailable(_))
+        ));
+        assert_eq!(
+            *secrets.inner.get(KEY).await.unwrap().unwrap(),
+            *stored,
+            "the stored inbox is untouched"
+        );
+        eng.state().inbox.clear();
+        let caller = crate::Caller::mcp(ep.clone());
+        let read = async |eng: &Engine| {
+            eng.inbox_leased(&caller, crate::ConnId(1), &Default::default())
+                .await
+                .0
+        };
+        assert_eq!(
+            read(&eng).await.guidance.as_deref(),
+            Some(agentchat_policy::guidance::INBOX_RECOVERY_DEGRADED_GUIDANCE)
+        );
+
+        // Storage works again: both messages survive, and the next read is an ordinary one.
+        eng.state().inbox.push(note(2, "new"));
+        secrets.fail_get_keys.lock().unwrap().clear();
+        eng.persist_inbox_strict().await.unwrap();
+        assert!(!eng.inbox_recovery_degraded());
+        assert_eq!(texts(&eng), ["new", "old"]);
+        let (eng, _) = start(912);
+        eng.load_inbox().await;
+        assert_eq!(texts(&eng), ["new", "old"]);
+        assert_eq!(read(&eng).await.items.len(), 2);
+
+        // A stored inbox that can never be decoded is kept aside instead of blocking every save.
+        secrets.inner.put(KEY, &[7; 64]).await.unwrap();
+        let (eng, _) = start(913);
+        eng.load_inbox().await;
+        eng.state().inbox.push(note(3, "after"));
+        eng.persist_inbox_strict().await.unwrap();
+        eng.persist_inbox_strict().await.unwrap();
+        assert_eq!(texts(&eng), ["after"]);
+        assert_eq!(
+            *secrets
+                .inner
+                .get("agentchat/pending-inbox-entries.unreadable")
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![7; 64]
+        );
+        assert!(!eng.doctor().await.ok, "still reported by doctor");
     }
 }

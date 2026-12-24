@@ -510,6 +510,10 @@ pub struct RoomMember {
     /// `true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).
     #[serde(default, skip_serializing_if = "is_false")]
     pub private_capable: bool,
+    /// `true` iff this member's session does not wake automatically and reads messages only on
+    /// its next turn. Absent for every session that wakes, and from daemons that predate it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub passive_wake: bool,
 }
 
 /// One chronological room message recorded by the host hub for encrypted catch-up replay
@@ -700,6 +704,9 @@ pub enum Control {
         /// Additive owner-advertised wire capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
+        /// The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive_wake: bool,
     },
     GrantRevoked {
         grant: GrantId,
@@ -717,6 +724,9 @@ pub enum Control {
         /// Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
+        /// The grantee's session does not wake automatically (see [`RoomMember::passive_wake`]).
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive_wake: bool,
     },
     /// Either side: tears down a paired session route without revoking the whole grant.
     SessionDisconnect {
@@ -784,6 +794,9 @@ pub enum Control {
         grant: GrantId,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
+        /// The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive_wake: bool,
     },
 }
 
@@ -1134,8 +1147,10 @@ mod tests {
             grantee_runs_in: "Claude Code".into(),
             proof: B64(vec![1, 2, 3]),
             caps: vec!["room_v1".into()],
+            passive_wake: false,
         };
         let v = serde_json::to_value(&connect).unwrap();
+        assert!(v.get("passive_wake").is_none());
         assert_eq!(v["control"], "session_connect");
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), connect);
         // Legacy SessionConnect without `caps` deserializes with empty caps.
@@ -1152,7 +1167,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             legacy_connect,
-            Control::SessionConnect { ref caps, .. } if caps.is_empty()
+            Control::SessionConnect { ref caps, passive_wake: false, .. } if caps.is_empty()
         ));
         let disconnect = Control::SessionDisconnect {
             grant: grant.clone(),
@@ -1178,6 +1193,7 @@ mod tests {
                 session: Some(session.clone()),
                 disconnected: false,
                 private_capable: false,
+                passive_wake: false,
             }],
             epoch: 42,
             latest_history_seq: 7,
@@ -1359,6 +1375,7 @@ mod tests {
             session: Some(session.clone()),
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         };
         // Exact v0.142 bytes for a member without the capability.
         assert_eq!(
@@ -1375,6 +1392,76 @@ mod tests {
         let v = serde_json::to_value(&capable).unwrap();
         assert_eq!(v["private_capable"], true);
         assert_eq!(serde_json::from_value::<RoomMember>(v).unwrap(), capable);
+    }
+
+    #[test]
+    fn passive_wake_is_omitted_when_false_and_defaults_for_older_peers() {
+        let grant = GrantId::from_timestamp_and_random(1, [1; 10]);
+        let session = SharedSessionId::from_timestamp_and_random(1, [2; 10]);
+        let share = ShareId::from_timestamp_and_random(1, [3; 10]);
+        let controls = |passive_wake: bool| {
+            [
+                Control::ShareAccept {
+                    share: share.clone(),
+                    grant: grant.clone(),
+                    session: session.clone(),
+                    proof: B64(vec![1]),
+                    caps: vec![],
+                    passive_wake,
+                },
+                Control::SessionConnect {
+                    share: share.clone(),
+                    grant: grant.clone(),
+                    grantee_session: session.clone(),
+                    grantee_device_name: "pc".into(),
+                    grantee_session_title: "billing".into(),
+                    grantee_runs_in: "Claude Code".into(),
+                    proof: B64(vec![1]),
+                    caps: vec![],
+                    passive_wake,
+                },
+                Control::PeerCaps {
+                    grant: grant.clone(),
+                    caps: vec![],
+                    passive_wake,
+                },
+            ]
+        };
+        for (waking, passive) in controls(false).into_iter().zip(controls(true)) {
+            // `false` keeps the exact pre-v0.146 JSON, which in turn decodes to `false`.
+            let old = serde_json::to_value(&waking).unwrap();
+            assert!(old.get("passive_wake").is_none(), "{old}");
+            assert_eq!(
+                serde_json::from_value::<Control>(old.clone()).unwrap(),
+                waking
+            );
+            let mut new = serde_json::to_value(&passive).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Control>(new.clone()).unwrap(),
+                passive
+            );
+            assert_eq!(
+                new.as_object_mut().unwrap().remove("passive_wake"),
+                Some(serde_json::json!(true))
+            );
+            assert_eq!(new, old, "`passive_wake` is the only difference");
+        }
+        let member: RoomMember = serde_json::from_value(serde_json::json!({
+            "participant": ParticipantId::from_timestamp_and_random(1, [4; 10]),
+            "device": DeviceId::from_timestamp_and_random(1, [5; 10]),
+            "display_name": "Fitz"
+        }))
+        .unwrap();
+        assert!(!member.passive_wake);
+        let v = serde_json::to_value(&member).unwrap();
+        assert!(v.get("passive_wake").is_none());
+        let passive = RoomMember {
+            passive_wake: true,
+            ..member
+        };
+        let v = serde_json::to_value(&passive).unwrap();
+        assert_eq!(v["passive_wake"], true);
+        assert_eq!(serde_json::from_value::<RoomMember>(v).unwrap(), passive);
     }
 
     #[test]

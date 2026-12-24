@@ -33,7 +33,8 @@ use super::{
 };
 use crate::ask::{WaitGuard, preambles_for_reply};
 use crate::engine::{
-    Caller, ConnId, Direction, Engine, EngineError, State, StoredOutboundTicket, Ticket,
+    Caller, ConnId, Direction, Engine, EngineError, PRIVATE_CAPS_WAIT_MS, State,
+    StoredOutboundTicket, Ticket,
 };
 use crate::live::ConfinedTurn;
 use crate::pipeline::outbound::SendOutcome;
@@ -474,23 +475,34 @@ impl Engine {
         if let Some(grant) = &room.guest_grant
             && !Self::guest_room_private_ready(&self.state(), &me, grant)
         {
-            // The stored capabilities may be stale; ask the host again so a later try can work.
-            self.refresh_host_private_caps(grant).await;
-            let thread = params
-                .thread
-                .clone()
-                .unwrap_or_else(|| self.inner.ids.thread());
-            return Ok((
-                self.refused_private_ask(
-                    caller,
-                    &labels,
-                    self.inner.ids.task(),
-                    thread,
-                    ReasonCode::UnsupportedVersion,
-                )
-                .await,
-                None,
-            ));
+            // The stored capabilities may be stale, so let an online host confirm them first.
+            if let Some(refusal) = Box::pin(self.await_host_private_caps(grant)).await {
+                let thread = params
+                    .thread
+                    .clone()
+                    .unwrap_or_else(|| self.inner.ids.thread());
+                return Ok((
+                    self.refused_private_ask(
+                        caller,
+                        &labels,
+                        self.inner.ids.task(),
+                        thread,
+                        refusal,
+                    )
+                    .await,
+                    None,
+                ));
+            }
+            // The caller's turn may have changed during the wait, and with it whom it may ask.
+            if let Some(ep) = &caller.endpoint
+                && (self.confined_turn(ep).map(|t| t.generation) != confined.map(|t| t.generation)
+                    || self.active_lease(ep).is_some())
+            {
+                return Err(EngineError::Unavailable(
+                    "this session's turn changed while the group chat's host was being checked; nothing was sent, try again"
+                        .to_string(),
+                ));
+            }
         }
         let peer_session = target.member_session.clone().ok_or_else(|| {
             EngineError::Invalid(guidance::GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE.to_string())
@@ -778,6 +790,7 @@ impl Engine {
         } else {
             None
         };
+        let recipient_passive_wake = self.recipient_passive_wake_now(&ticket).await;
         let guidance = if has_reply {
             None
         } else if !ticket.is_open() {
@@ -786,6 +799,8 @@ impl Engine {
             Some(guidance::GROUP_PRIVATE_HOST_OFFLINE_GUIDANCE)
         } else if target.disconnected {
             Some(guidance::GROUP_PRIVATE_RECIPIENT_AWAY_GUIDANCE)
+        } else if recipient_passive_wake {
+            Some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
         } else if !target.host && !target.private_capable {
             Some(guidance::GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE)
         } else {
@@ -817,9 +832,55 @@ impl Engine {
                 to: to.or(Some(labels.target)),
                 participants,
                 private: true,
+                recipient_passive_wake,
             },
             reply_delivery,
         ))
+    }
+
+    /// Asks the host behind `grant` for its current capabilities and, when it is online, waits up
+    /// to [`PRIVATE_CAPS_WAIT_MS`] for the answer. `None` once private messages are confirmed to
+    /// work, else why the message must not be sent.
+    ///
+    /// Adds no delay when the host is offline or was re-checked moments ago.
+    async fn await_host_private_caps(&self, grant: &GrantId) -> Option<ReasonCode> {
+        let me = self.me();
+        let caps_rev = |st: &State| {
+            Self::guest_room_key_for_grant(st, grant)
+                .and_then(|key| st.peer_grant_caps_rev.get(&key).copied())
+                .unwrap_or(0)
+        };
+        let still_guest = |st: &State| {
+            Self::guest_room_key_for_grant(st, grant).is_some_and(|key| {
+                !st.revoked_received.contains(&key) && !st.parked_memberships.contains_key(&key)
+            })
+        };
+        let rev_before = caps_rev(&self.state());
+        if self.refresh_host_private_caps(grant).await {
+            self.wait_until(PRIVATE_CAPS_WAIT_MS, |engine| {
+                let st = engine.state();
+                // Any answer ends the wait, also one that still lacks the capability.
+                (caps_rev(&st) != rev_before
+                    || !still_guest(&st)
+                    || Self::guest_room_private_ready(&st, &me, grant))
+                .then_some(())
+            })
+            .await;
+        }
+        let st = self.state();
+        if !still_guest(&st) {
+            return Some(ReasonCode::Unavailable);
+        }
+        if Self::guest_room_private_ready(&st, &me, grant) {
+            return None;
+        }
+        let host_answered = Self::guest_room_key_for_grant(&st, grant)
+            .is_some_and(|key| st.peer_grant_caps.contains_key(&key));
+        Some(if host_answered {
+            ReasonCode::UnsupportedVersion
+        } else {
+            ReasonCode::Unavailable
+        })
     }
 
     async fn caller_wake(&self, caller: &Caller) -> (WakePath, bool) {
@@ -861,6 +922,7 @@ impl Engine {
             to: Some(labels.target.clone()),
             participants: vec![labels.own.clone(), labels.target.clone()],
             private: true,
+            recipient_passive_wake: false,
         }
     }
 
@@ -870,25 +932,40 @@ impl Engine {
     ///
     /// Does nothing while the membership is parked: a `SessionConnect` would tell the host that a
     /// closed session came back. Resuming the membership re-announces instead.
-    pub(crate) async fn refresh_host_private_caps(&self, grant: &GrantId) {
+    ///
+    /// Returns `true` iff the host's answer can arrive any moment: an announcement reached an
+    /// online host now, or did within the last [`PRIVATE_CAPS_WAIT_MS`].
+    pub(crate) async fn refresh_host_private_caps(&self, grant: &GrantId) -> bool {
         let now = self.now();
-        {
+        let key = {
             let me = self.me();
             let mut st = self.state();
             let Some(key) = Self::guest_room_key_for_grant(&st, grant) else {
-                return;
+                return false;
             };
             if st.guest_rooms.get(&key).is_none_or(|r| r.host == me)
                 || st.parked_memberships.contains_key(&key)
-                || recently_refreshed(&st, &key, now)
             {
-                return;
+                return false;
+            }
+            if recently_refreshed(&st, &key, now) {
+                return st.private_caps_refresh_live.contains(&key)
+                    && st
+                        .private_caps_refresh_at
+                        .get(&key)
+                        .is_some_and(|at| now.0.saturating_sub(at.0) < PRIVATE_CAPS_WAIT_MS);
             }
             st.private_caps_refresh_at
                 .retain(|_, at| now < at.saturating_add_secs(PRIVATE_CAPS_REFRESH_S));
-            st.private_caps_refresh_at.insert(key, now);
+            st.private_caps_refresh_live.remove(&key);
+            st.private_caps_refresh_at.insert(key.clone(), now);
+            key
+        };
+        let delivered = self.announce_room_caps_now(grant).await;
+        if delivered {
+            self.state().private_caps_refresh_live.insert(key);
         }
-        self.announce_room_caps_now(grant).await;
+        delivered
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1583,6 +1660,7 @@ mod tests {
                     join_order: u64::from(n),
                     share: None,
                     disconnected_since: None,
+                    passive_wake: false,
                 };
                 store
                     .put_grant(&GrantSnapshot {

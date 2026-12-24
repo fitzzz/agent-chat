@@ -160,6 +160,9 @@ pub(crate) struct DedicatedConnection {
     bound_endpoint: Option<String>,
     daemon_build: Option<DaemonBuildInfo>,
     restarting: bool,
+    /// The last call failed before a single byte of it left this process, so the daemon cannot
+    /// have seen it.
+    nothing_sent: bool,
 }
 
 impl DedicatedConnection {
@@ -169,6 +172,10 @@ impl DedicatedConnection {
 
     pub(crate) fn daemon_build(&self) -> Option<&DaemonBuildInfo> {
         self.daemon_build.as_ref()
+    }
+
+    fn boot_id(&self) -> Option<&str> {
+        self.daemon_build.as_ref().map(|b| b.boot_id.as_str())
     }
 
     pub(crate) async fn open(target: &DaemonTarget) -> Result<Self, DaemonError> {
@@ -232,6 +239,7 @@ impl DedicatedConnection {
             bound_endpoint: None,
             daemon_build: None,
             restarting: false,
+            nothing_sent: false,
         };
         let hello = HelloParams {
             client: ClientKind::McpShim,
@@ -338,10 +346,21 @@ impl DedicatedConnection {
         let mut line =
             serde_json::to_string(&request).map_err(|e| DaemonError::Protocol(e.to_string()))?;
         line.push('\n');
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+        self.nothing_sent = false;
+        let mut rest = line.as_bytes();
+        while !rest.is_empty() {
+            let failure = match self.writer.write(rest).await {
+                Ok(0) => "connection closed".to_string(),
+                Ok(n) => {
+                    rest = &rest[n..];
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => e.to_string(),
+            };
+            self.nothing_sent = rest.len() == line.len();
+            return Err(DaemonError::Unavailable(failure));
+        }
         self.writer
             .flush()
             .await
@@ -694,7 +713,14 @@ impl ConnPool {
         self.entries
             .push_back((key.map(str::to_string), vec![conn]));
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
+
+/// Endpoint IDs of managed bots are `ep_grokbot_<slug>_<hash>`.
+const MANAGED_BOT_ENDPOINT_PREFIX: &str = "ep_grokbot_";
 
 /// Lazily connected, auto-reconnecting daemon client with a non-blocking bounded LRU pool keyed by
 /// `Option<codex_session_id>` so concurrent hints never tear down each other's sockets and
@@ -703,6 +729,13 @@ pub struct DaemonClient {
     target: DaemonTarget,
     pool: StdMutex<ConnPool>,
     last_daemon_build: Arc<StdMutex<Option<DaemonBuildInfo>>>,
+    /// The bot this shim was started for (`--grokbot=<name>`). Only checked here, never sent: the
+    /// daemon binds from what it observes itself (Law L9).
+    expected_bot: Option<String>,
+    /// Managed-bot endpoint each session hint was first bound to. A daemon restart must bind the
+    /// same one, or this shim would silently read another, empty inbox. Ordinary sessions are
+    /// never pinned: their endpoint may legitimately change when a host is recognized.
+    pinned_bots: StdMutex<BTreeMap<Option<String>, String>>,
     next_id: AtomicU64,
     connect_timeout: Duration,
     call_timeout: Duration,
@@ -733,10 +766,67 @@ impl DaemonClient {
             target,
             pool: StdMutex::new(ConnPool::new()),
             last_daemon_build: Arc::new(StdMutex::new(None)),
+            expected_bot: None,
+            pinned_bots: StdMutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
             connect_timeout: CONNECT_TIMEOUT,
             call_timeout: DEFAULT_CALL_TIMEOUT,
         }
+    }
+
+    /// Refuses session-scoped calls unless the daemon binds this shim to the managed bot `slug`.
+    #[must_use]
+    pub fn with_expected_grokbot_slug(mut self, slug: Option<String>) -> Self {
+        self.expected_bot = slug;
+        self
+    }
+
+    /// Why `conn` must not carry the session-scoped `method`, or `None` when its binding is the
+    /// expected one. Remembers the first managed-bot endpoint seen for `codex_session_id`.
+    fn binding_problem(
+        &self,
+        conn: &DedicatedConnection,
+        codex_session_id: Option<&str>,
+        method: &str,
+    ) -> Option<String> {
+        let changed = || {
+            Some(format!(
+                "session binding changed or is not bound to the expected bot endpoint; refusing `{method}`; restart this MCP server and verify --grokbot=<name>"
+            ))
+        };
+        let mut pinned = self.pinned_bots.lock().unwrap_or_else(|e| e.into_inner());
+        let key = codex_session_id.map(str::to_string);
+        let Some(bound) = conn.bound_endpoint() else {
+            if self.expected_bot.is_some() || pinned.contains_key(&key) {
+                return changed();
+            }
+            return Some(format!(
+                "session is not bound to an active agent endpoint; refusing `{method}`; restart this MCP server (and verify --grokbot=<name> if multiple bots share this container)"
+            ));
+        };
+        if self.expected_bot.as_ref().is_some_and(|slug| {
+            !bound.starts_with(&format!("{MANAGED_BOT_ENDPOINT_PREFIX}{slug}_"))
+        }) || pinned.get(&key).is_some_and(|prev| prev != bound)
+        {
+            return changed();
+        }
+        if bound.starts_with(MANAGED_BOT_ENDPOINT_PREFIX) {
+            if pinned.len() >= MAX_POOLED_KEYS && !pinned.contains_key(&key) {
+                pinned.pop_last();
+            }
+            pinned.insert(key, bound.to_string());
+        }
+        None
+    }
+
+    /// `true` iff `conn` talks to the daemon run this shim reached last.
+    fn is_current_boot(&self, conn: &DedicatedConnection) -> bool {
+        self.last_daemon_build
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.boot_id.as_str())
+            == conn.boot_id()
     }
 
     #[cfg(test)]
@@ -768,13 +858,22 @@ impl DaemonClient {
     }
 
     fn checkout(&self, codex_session_id: Option<&str>) -> Option<DedicatedConnection> {
-        self.pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .checkout(codex_session_id)
+        loop {
+            let conn = self
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkout(codex_session_id)?;
+            if self.is_current_boot(&conn) {
+                return Some(conn);
+            }
+        }
     }
 
     fn checkin(&self, codex_session_id: Option<&str>, conn: DedicatedConnection) {
+        if !self.is_current_boot(&conn) {
+            return;
+        }
         self.pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -814,6 +913,10 @@ impl DaemonClient {
         let mut conn =
             DedicatedConnection::open_with_timeout(&target, self.connect_timeout).await?;
         conn.next_id = self.next_id.fetch_add(100, Ordering::Relaxed);
+        if !self.is_current_boot(&conn) {
+            // Every idle socket still points at the daemon run that is gone.
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         *self
             .last_daemon_build
             .lock()
@@ -836,7 +939,8 @@ impl DaemonClient {
     ///
     /// Only idempotent read-only methods (`mcp.find_peer`, `mcp.status`, `daemon.status`,
     /// `mcp.guidance`) are auto-retried once after a connection drop; mutating methods surface
-    /// [`DaemonError::DisconnectedUncertain`] instead of risking duplicate side effects.
+    /// [`DaemonError::DisconnectedUncertain`] instead of risking duplicate side effects. A call of
+    /// which not one byte was sent is retried once whatever the method.
     ///
     /// `min_daemon_epoch` is checked on the very connection that would carry the request, before every
     /// write including retries, so a daemon downgraded since an earlier check never receives it.
@@ -857,7 +961,8 @@ impl DaemonClient {
         let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
         let mut attempt = 0usize;
         let mut restart_attempts = 0usize;
-        let mut unbound_retried = false;
+        let mut rebind_retried = false;
+        let mut resent_unsent = false;
         loop {
             // Check out an idle connection without holding the pool lock across I/O so concurrent
             // calls (including `mcp.status`/`inbox` during a waiting `mcp.ask`) never stall each
@@ -884,24 +989,25 @@ impl DaemonClient {
                     return Err(DaemonError::TooOld { required, actual });
                 }
             }
-            if requires_bound_endpoint(method) && conn.bound_endpoint().is_none() {
-                // Never cache an unbound connection for session-scoped calls; drop it and retry
-                // a fresh handshake once after a short delay before failing closed.
+            if requires_bound_endpoint(method)
+                && let Some(message) = self.binding_problem(&conn, codex_session_id, method)
+            {
+                // Never cache an unbound or wrongly bound connection for session-scoped calls;
+                // drop it and retry a fresh handshake once after a short delay before failing
+                // closed.
                 drop(conn);
-                if !unbound_retried {
-                    unbound_retried = true;
+                if !rebind_retried {
+                    rebind_retried = true;
                     tracing::debug!(
                         %method,
-                        "IPC #1 handshake returned unbound endpoint; re-handshaking once"
+                        "IPC #1 handshake returned no or an unexpected endpoint; re-handshaking once"
                     );
                     tokio::time::sleep(UNBOUND_REHANDSHAKE_DELAY).await;
                     continue;
                 }
                 return Err(DaemonError::Rejected {
                     code: -32001,
-                    message: format!(
-                        "session is not bound to an active agent endpoint; refusing `{method}`"
-                    ),
+                    message,
                 });
             }
             match conn
@@ -939,7 +1045,13 @@ impl DaemonClient {
                     return Err(err);
                 }
                 Err(DaemonError::Unavailable(m)) => {
+                    let nothing_sent = conn.nothing_sent;
                     drop(conn);
+                    if nothing_sent && !resent_unsent {
+                        resent_unsent = true;
+                        tracing::debug!(%method, %m, "dead idle connection; sending on a fresh one");
+                        continue;
+                    }
                     if attempt + 1 < max_attempts {
                         attempt += 1;
                         tracing::debug!(%method, %m, "daemon connection dropped; retrying idempotent call");
@@ -1813,5 +1925,210 @@ mod tests {
         assert!(target(Some("/tmp/other.sock")).endpoint_file.is_none());
         assert!(target(None).endpoint_file.is_some());
         assert!(target(Some("  ")).endpoint_file.is_some());
+    }
+
+    /// One `daemon.hello` answer: the endpoint it binds and the daemon run it comes from.
+    fn hello_answer(bound: Option<&str>, boot: &str) -> Value {
+        json!({
+            "ipc_version": 1,
+            "view_contract": 1,
+            "bound_endpoint": bound,
+            "daemon_build": {
+                "release": "0.146",
+                "boot_id": boot,
+                "shim_epoch": 7,
+                "min_recommended_shim_epoch": 1,
+                "min_required_shim_epoch": 0,
+                "guidance_rev": "r"
+            }
+        })
+    }
+
+    /// Serves one connection per `(bound endpoint, boot, calls)` and hangs up after `calls`
+    /// answered calls. Returns every method called, in order.
+    async fn serve_bindings(
+        listener: Box<dyn agentchat_platform_api::IpcListener>,
+        script: Vec<(Option<&'static str>, &'static str, usize)>,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        for (bound, boot, calls) in script {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut l = BufReader::new(r).lines();
+            let hello = read_json_line(&mut l).await.unwrap();
+            reply_ok(&mut w, &hello["id"], hello_answer(bound, boot)).await;
+            for _ in 0..calls {
+                let Some(call) = read_json_line(&mut l).await else {
+                    break;
+                };
+                seen.push(call["method"].as_str().unwrap().to_string());
+                reply_ok(&mut w, &call["id"], json!({ "items": [] })).await;
+            }
+        }
+        seen
+    }
+
+    async fn inbox(client: &DaemonClient) -> Result<Value, DaemonError> {
+        client.call("mcp.inbox", &json!({})).await
+    }
+
+    fn is_wrong_binding(res: &Result<Value, DaemonError>) -> bool {
+        matches!(res, Err(DaemonError::Rejected { code: -32001, message })
+            if message.contains("restart this MCP server") && message.contains("--grokbot=<name>"))
+    }
+
+    #[tokio::test]
+    async fn a_bot_shim_never_reads_another_endpoints_inbox_after_a_restart() {
+        const BOT: &str = "ep_grokbot_it-bot_aa412cb778a96a59";
+        // Started with `--grokbot=it-bot`, or pinned by its first binding.
+        for slug in [Some("it-bot".to_string()), None] {
+            for lost in [Some("ep_mcp_4242"), Some("ep_grokbot_lead_00"), None] {
+                let (dir, target) = temp_target("bot-binding");
+                let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+                let server = tokio::spawn(serve_bindings(
+                    listener,
+                    vec![
+                        (Some(BOT), "b1", 1),
+                        (lost, "b2", 0),
+                        (lost, "b2", 0),
+                        (Some(BOT), "b2", 1),
+                    ],
+                ));
+                let client = DaemonClient::new(target).with_expected_grokbot_slug(slug.clone());
+                inbox(&client).await.unwrap();
+                let res = inbox(&client).await;
+                assert!(is_wrong_binding(&res), "{slug:?} {lost:?}: {res:?}");
+                inbox(&client).await.unwrap();
+                assert_eq!(server.await.unwrap(), ["mcp.inbox"; 2]);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bot_shim_refuses_a_first_binding_that_is_not_its_bot() {
+        let (dir, target) = temp_target("bot-first-binding");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(serve_bindings(
+            listener,
+            // `it-bot-2` shares the name's prefix but is another bot.
+            vec![
+                (Some("ep_mcp_1"), "b1", 0),
+                (Some("ep_grokbot_it-bot-2_00"), "b1", 0),
+            ],
+        ));
+        let client = DaemonClient::new(target).with_expected_grokbot_slug(Some("it-bot".into()));
+        let res = inbox(&client).await;
+        assert!(is_wrong_binding(&res), "{res:?}");
+        assert!(server.await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_session_may_move_to_a_better_endpoint() {
+        let (dir, target) = temp_target("desktop-merge");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(serve_bindings(
+            listener,
+            vec![
+                (Some("ep_mcp_4242"), "b1", 1),
+                (Some("ep_claude_native"), "b2", 1),
+            ],
+        ));
+        let client = DaemonClient::new(target);
+        inbox(&client).await.unwrap();
+        inbox(&client).await.unwrap();
+        assert_eq!(server.await.unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Accepts reads forever, but every write fails before a byte is taken.
+    struct DeadWriter;
+
+    impl tokio::io::AsyncRead for DeadWriter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DeadWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn dead_connection(boot: Option<&str>) -> DedicatedConnection {
+        let (r, writer) = tokio::io::split(Box::new(DeadWriter) as Box<dyn IpcStream>);
+        DedicatedConnection {
+            reader: BufReader::new(r),
+            writer,
+            next_id: 1,
+            bound_endpoint: Some("ep_test".into()),
+            daemon_build: boot.map(|b| {
+                serde_json::from_value(hello_answer(None, b)["daemon_build"].take()).unwrap()
+            }),
+            restarting: false,
+            nothing_sent: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_of_which_nothing_was_sent_is_retried_once() {
+        let (dir, target) = temp_target("pre-write");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(serve_bindings(listener, vec![(Some("ep_test"), "b1", 1)]));
+        let client = DaemonClient::new(target);
+        client.checkin(None, dead_connection(None));
+        inbox(&client).await.unwrap();
+        assert_eq!(server.await.unwrap(), ["mcp.inbox"], "sent exactly once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_evicts_every_idle_connection_of_the_old_one() {
+        let (dir, target) = temp_target("boot-evict");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(serve_bindings(
+            listener,
+            vec![(Some("ep_test"), "b1", 0), (Some("ep_test"), "b2", 1)],
+        ));
+        let client = DaemonClient::new(target);
+        let first = client.open(None).await.unwrap();
+        let late = dead_connection(Some("b1"));
+        for hint in [Some("thread-a"), Some("thread-b")] {
+            client.checkin(hint, dead_connection(Some("b1")));
+        }
+        assert_eq!(client.pool.lock().unwrap().entries.len(), 2);
+
+        let second = client.open(None).await.unwrap();
+        assert!(client.pool.lock().unwrap().entries.is_empty());
+        // Calls that were still running on the old daemon do not put its sockets back.
+        client.checkin(None, first);
+        client.checkin(Some("thread-a"), late);
+        assert!(client.pool.lock().unwrap().entries.is_empty());
+        client.checkin(None, second);
+        inbox(&client).await.unwrap();
+        assert_eq!(server.await.unwrap(), ["mcp.inbox"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

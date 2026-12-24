@@ -181,9 +181,22 @@ pub struct HostRoomMember {
     /// receiving fan-out so they can catch up (ICR ROOM-PRESENCE-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disconnected_since: Option<Timestamp>,
+    /// The member's session does not wake automatically, as its daemon last announced. For
+    /// same-PC members use [`Self::is_passive_wake`], which reads the live value.
+    #[serde(default)]
+    pub passive_wake: bool,
 }
 
 impl HostRoomMember {
+    /// Whether this member's session does not wake automatically.
+    #[must_use]
+    pub(crate) fn is_passive_wake(&self, st: &crate::engine::State) -> bool {
+        match &self.local_endpoint {
+            Some(ep) if self.local_pair => st.local_passive_wake.contains(ep),
+            _ => self.passive_wake,
+        }
+    }
+
     #[must_use]
     pub fn device_addr(&self) -> DeviceAddr {
         DeviceAddr {
@@ -227,6 +240,7 @@ impl HostRoomMember {
             session: Some(self.session.clone()),
             disconnected: self.disconnected_since.is_some(),
             private_capable: false,
+            passive_wake: self.passive_wake,
         }
     }
 }
@@ -821,6 +835,7 @@ impl AskResultExt for AskResult {
             to: None,
             participants: Vec::new(),
             private: false,
+            recipient_passive_wake: false,
         }
     }
 
@@ -845,6 +860,7 @@ impl AskResultExt for AskResult {
             to: outcome.to,
             participants: outcome.participants,
             private: false,
+            recipient_passive_wake: false,
         }
     }
 }

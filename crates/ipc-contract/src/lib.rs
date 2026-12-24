@@ -563,6 +563,10 @@ pub struct PeerSharedSessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     pub session: SharedSessionId,
+    /// `true` iff this session does not wake automatically and reads messages only on its next
+    /// turn. `PeerSummary.online` covers the computer, not the session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive_wake: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -605,6 +609,10 @@ pub struct GroupMemberSummary {
     /// (ICR ROOM-PRIVATE-001). Members without it still receive private messages privately.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_capable: bool,
+    /// `true` iff this member's session does not wake automatically and reads messages only on
+    /// its next turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive_wake: bool,
 }
 
 /// Active group chat visible to the calling session (ICR GROUP-CHAT-001).
@@ -703,6 +711,14 @@ pub struct AskParams {
     pub turn_budget: Option<u16>,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 const fn default_ask_intent() -> Intent {
     Intent::Ask
 }
@@ -754,6 +770,10 @@ pub struct AskResult {
     /// their reply (ICR ROOM-PRIVATE-001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// `true` iff the one addressed session does not wake automatically and reads this message
+    /// only on its next turn. Never set on group broadcasts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipient_passive_wake: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -851,6 +871,11 @@ pub struct InboxResult {
     /// HUMAN-TURN-DEFER-001). A count only: it carries no peer-authored text (Law L6).
     #[serde(default)]
     pub deferred_count: u32,
+    /// Unread entries for this session that this call could not release (an open peer turn,
+    /// unverified confinement, a pause, another reader, or the owner's review). A count only: it
+    /// carries no peer-authored text (Law L6).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub withheld_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -893,6 +918,10 @@ pub struct TicketStatusResult {
     /// `true` iff this ticket is a private 1-member group message (ICR ROOM-PRIVATE-001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// `true` iff the one addressed session does not wake automatically and reads this message
+    /// only on its next turn. Never set on group broadcasts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipient_passive_wake: bool,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
@@ -1524,6 +1553,55 @@ mod tests {
             ),
         ] {
             assert_eq!(serde_json::to_value(method).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn passive_wake_and_withheld_fields_are_omitted_by_default() {
+        // Exact v0.145 results: every new field is absent, and decodes to its default.
+        let inbox: InboxResult =
+            serde_json::from_value(serde_json::json!({ "items": [], "deferred_count": 0 }))
+                .unwrap();
+        assert_eq!(inbox.withheld_count, 0);
+        let v = serde_json::to_value(&inbox).unwrap();
+        assert!(v.get("withheld_count").is_none());
+        let withheld = InboxResult {
+            withheld_count: 2,
+            ..inbox
+        };
+        let v = serde_json::to_value(&withheld).unwrap();
+        assert_eq!(v["withheld_count"], 2);
+        assert_eq!(serde_json::from_value::<InboxResult>(v).unwrap(), withheld);
+
+        let ticket = TaskId::from_timestamp_and_random(1, [1; 10]);
+        let thread = ThreadId::from_timestamp_and_random(1, [2; 10]);
+        let open = serde_json::json!({ "ticket": ticket, "thread": thread, "state": "submitted" });
+        let ask: AskResult = serde_json::from_value(open.clone()).unwrap();
+        let status: TicketStatusResult = serde_json::from_value(open).unwrap();
+        assert!(!ask.recipient_passive_wake && !status.recipient_passive_wake);
+        for v in [
+            serde_json::to_value(&ask).unwrap(),
+            serde_json::to_value(&status).unwrap(),
+        ] {
+            assert!(v.get("recipient_passive_wake").is_none());
+        }
+
+        let participant = ParticipantId::from_timestamp_and_random(1, [3; 10]);
+        let member: GroupMemberSummary = serde_json::from_value(
+            serde_json::json!({ "participant": participant, "display_name": "Kris" }),
+        )
+        .unwrap();
+        let shared: PeerSharedSessionSummary = serde_json::from_value(serde_json::json!({
+            "title": "crm",
+            "session": SharedSessionId::from_timestamp_and_random(1, [4; 10])
+        }))
+        .unwrap();
+        assert!(!member.passive_wake && !shared.passive_wake);
+        for v in [
+            serde_json::to_value(&member).unwrap(),
+            serde_json::to_value(&shared).unwrap(),
+        ] {
+            assert!(v.get("passive_wake").is_none());
         }
     }
 

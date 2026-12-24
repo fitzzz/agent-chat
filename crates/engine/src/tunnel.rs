@@ -247,6 +247,7 @@ impl Engine {
                 grantee_runs_in: session.runs_in.clone(),
                 proof: B64(proof),
                 caps: crate::room::local_wire_caps(),
+                passive_wake: self.current_passive_wake(endpoint).await,
             }),
         };
         // Persist mirror grant only after verifying SessionConnect is accepted by outbound policy
@@ -649,6 +650,7 @@ impl Engine {
         runs_in: &str,
         proof: &[u8],
         caps: &[String],
+        passive_wake: bool,
     ) -> Result<(), EngineError> {
         if &header.grant != grant {
             return Err(EngineError::Forbidden("grant mismatch".to_string()));
@@ -766,6 +768,7 @@ impl Engine {
             )
         };
         self.record_peer_grant_caps(grant, caps).await;
+        self.record_peer_passive_wake(grant, passive_wake).await;
         let has_private = caps
             .iter()
             .any(|c| c == agentchat_protocol::CAP_ROOM_PRIVATE_V1);
@@ -802,25 +805,176 @@ impl Engine {
         if !active_room_sent_room_state
             && caps.iter().any(|c| c == agentchat_protocol::CAP_TTL_7D_V1)
         {
-            let peer_caps_body = EnvelopeBody {
-                thread: self.inner.ids.thread(),
-                task: self.inner.ids.task(),
-                seq: 0,
-                hops: 0,
-                target: Some(grantee_session.clone()),
-                binding_generation: 0,
-                kind: BodyKind::Control(Control::PeerCaps {
-                    grant: grant.clone(),
-                    caps: crate::room::local_wire_caps(),
-                }),
-            };
-            let _ = self
-                .send_body(&header.from, grant, peer_caps_body, false)
-                .await;
+            Box::pin(self.send_peer_caps(
+                &header.from,
+                grant,
+                grantee_session,
+                &owner_session.endpoint,
+            ))
+            .await;
         }
         self.refresh_sessions_view().await;
         self.bump();
         Ok(())
+    }
+
+    /// Owner side: tells a paired 1:1 peer that advertised `CAP_TTL_7D_V1` about this daemon's
+    /// capabilities and whether the shared session wakes automatically.
+    async fn send_peer_caps(
+        &self,
+        peer: &DeviceAddr,
+        grant: &GrantId,
+        peer_session: &SharedSessionId,
+        endpoint: &EndpointId,
+    ) {
+        let body = EnvelopeBody {
+            thread: self.inner.ids.thread(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(peer_session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::PeerCaps {
+                grant: grant.clone(),
+                caps: crate::room::local_wire_caps(),
+                passive_wake: self.current_passive_wake(endpoint).await,
+            }),
+        };
+        let _ = self.send_body(peer, grant, body, false).await;
+    }
+
+    /// Checks every managed session this computer hosts and tells its peers when it started or
+    /// stopped waking automatically. Does nothing on a computer without managed agents.
+    pub async fn sync_passive_wake(&self) {
+        let known: BTreeSet<EndpointId> = self
+            .inner
+            .endpoints
+            .cached_list()
+            .await
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        // An endpoint missing from discovery is unknown, not awake.
+        let candidates: Vec<EndpointId> = {
+            let announced = self.state().announced_passive_wake.clone();
+            known
+                .into_iter()
+                .filter(|ep| self.inner.endpoints.is_host_confined(ep) || announced.contains(ep))
+                .collect()
+        };
+        for ep in candidates {
+            self.maybe_announce_passive_wake_change(&ep, true).await;
+        }
+    }
+
+    /// Tells the peers of `endpoint` when its wake behavior differs from what they were last told.
+    ///
+    /// A listener detaches for a moment after every wake, so callers reacting to single endpoint
+    /// changes pass `allow_passive: false`: becoming wakeable is announced at once, and losing it
+    /// only by the periodic [`Self::sync_passive_wake`].
+    ///
+    /// Boxed: the announcements read [`Self::current_passive_wake`], which may announce.
+    pub(crate) fn maybe_announce_passive_wake_change<'a>(
+        &'a self,
+        endpoint: &'a EndpointId,
+        allow_passive: bool,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(self.announce_passive_wake_change(endpoint, allow_passive))
+    }
+
+    /// Whether `endpoint` does not wake automatically, for a message that tells one peer. Tells
+    /// everyone else first when that is news, so all peers always know the same.
+    pub(crate) async fn current_passive_wake(&self, endpoint: &EndpointId) -> bool {
+        let passive = self.is_endpoint_passive_wake(endpoint).await;
+        let news = self.state().announced_passive_wake.contains(endpoint) != passive;
+        if news {
+            self.maybe_announce_passive_wake_change(endpoint, true)
+                .await;
+        }
+        passive
+    }
+
+    async fn announce_passive_wake_change(&self, endpoint: &EndpointId, allow_passive: bool) {
+        let passive = self.is_endpoint_passive_wake(endpoint).await;
+        {
+            let mut st = self.state();
+            if st.announced_passive_wake.contains(endpoint) == passive
+                || (passive && !allow_passive)
+            {
+                return;
+            }
+            if passive {
+                st.announced_passive_wake.insert(endpoint.clone());
+            } else {
+                st.announced_passive_wake.remove(endpoint);
+            }
+        }
+        self.persist_peer_grant_caps().await;
+        let rooms: Vec<crate::room::HostRoom> = {
+            let mut st = self.state();
+            st.host_rooms
+                .values_mut()
+                .filter(|r| {
+                    r.active
+                        && (r.endpoint == *endpoint
+                            || r.members.values().any(|m| {
+                                m.local_pair && m.local_endpoint.as_ref() == Some(endpoint)
+                            }))
+                })
+                .map(|r| {
+                    r.rev = r.rev.saturating_add(1);
+                    r.clone()
+                })
+                .collect()
+        };
+        for room in &rooms {
+            let roster = self.host_room_roster_members(room);
+            self.broadcast_room_state(room, &roster, None).await;
+        }
+        let me = self.me();
+        let now = self.now();
+        let received = self
+            .inner
+            .store
+            .list_received_shares()
+            .await
+            .unwrap_or_default();
+        for record in received {
+            if record.owner == me
+                || self.received_share_owner_endpoint(&record).await.as_ref() != Some(endpoint)
+            {
+                continue;
+            }
+            // A reverse route means this computer owns the share and the peer paired back.
+            let (owned, reaches_peer) = {
+                let st = self.state();
+                (
+                    st.grant_shares.contains_key(&record.grant),
+                    !st.revoked_received.contains(&record.grant)
+                        && !st
+                            .host_rooms
+                            .values()
+                            .any(|r| r.active && r.members.contains_key(&record.grant))
+                        && st
+                            .peer_grant_caps
+                            .get(&record.grant)
+                            .is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1)),
+                )
+            };
+            if !owned {
+                self.send_session_connect_reannounce(&record, now).await;
+            } else if reaches_peer {
+                self.send_peer_caps(&record.owner, &record.grant, &record.session, endpoint)
+                    .await;
+            }
+        }
+        tracing::info!(
+            target: "agentchat::live",
+            endpoint = %endpoint.0,
+            passive,
+            rooms = rooms.len(),
+            "announced a change in how this managed session wakes"
+        );
     }
 
     /// Cleans up open tickets, holds, leases, and active confined turns belonging to a closed or
@@ -913,7 +1067,7 @@ impl Engine {
             }
             // `F-12`: Clear `peer_grant_caps` and `in_flight_history_requests` unconditionally
             // on both local revoke and remote `GrantRevoked` / `SessionDisconnect`!
-            let caps_removed = st.peer_grant_caps.remove(grant).is_some();
+            let caps_removed = st.forget_peer_caps(grant);
             let ledger_removed = st.grant_probe_ledger.remove(grant).is_some();
             st.in_flight_history_requests.remove(grant);
             st.boot_announced_wire_caps.remove(grant);

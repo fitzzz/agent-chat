@@ -312,6 +312,7 @@ async fn send_session_connect_with_caps(
             grantee_runs_in: "claude".into(),
             proof: B64(proof),
             caps,
+            passive_wake: false,
         }),
     };
     let entropy = agentchat_testkit::SeededEntropy::new(u64::from(seed_byte) + 99);
@@ -1494,7 +1495,23 @@ async fn f02_retry_outbox_drops_queued_room_history_replay_after_revocation() {
             .outbox_due(world.clock.now().saturating_add_secs(600))
             .await
             .unwrap_or_default();
-        if let Some(rec) = due.into_iter().find(|r| r.to == kris.addr) {
+        // The receipt for the request is queued too, and must still be sent later.
+        let is_replay = |sealed: &agentchat_protocol::SealedEnvelope| {
+            agentchat_crypto::open_envelope(
+                sealed,
+                &fitz.addr,
+                &fitz.engine.public_keys(),
+                &kris.addr,
+                &kris.engine.keys_snapshot(),
+            )
+            .ok()
+            .and_then(|o| serde_json::from_slice::<EnvelopeBody>(o.body()).ok())
+            .is_some_and(|b| matches!(b.kind, BodyKind::Control(Control::RoomHistoryReplay { .. })))
+        };
+        if let Some(rec) = due
+            .into_iter()
+            .find(|r| r.to == kris.addr && is_replay(&r.sealed))
+        {
             break Some(rec.envelope_id);
         }
         assert!(
@@ -1880,6 +1897,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             session: Some(lum_rec.session.clone()),
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -1893,6 +1911,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             session: None,
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
     ];
     send_signed_control(
@@ -2529,6 +2548,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             session: Some(lum_rec.session.clone()),
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -2542,6 +2562,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             session: None,
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
     ];
     send_signed_control(
@@ -3656,6 +3677,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             session: Some(lum_rec.session.clone()),
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -3669,6 +3691,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             session: None,
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
         agentchat_protocol::RoomMember {
             participant: kris.addr.participant.clone(),
@@ -3682,6 +3705,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             session: None,
             disconnected: false,
             private_capable: false,
+            passive_wake: false,
         },
     ];
     let caps = vec![

@@ -39,7 +39,8 @@ async fn serve(opts: CliOptions) -> Result<(), String> {
         shim,
         opts.grokbot_slug.is_some() || opts.auto_start_daemon,
     );
-    let server = AgentChatMcp::with_options(Arc::new(DaemonClient::new(target)), opts)
+    let client = DaemonClient::new(target).with_expected_grokbot_slug(opts.grokbot_slug.clone());
+    let server = AgentChatMcp::with_options(Arc::new(client), opts)
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| format!("MCP handshake failed: {e}"))?;

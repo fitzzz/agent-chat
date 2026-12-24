@@ -551,6 +551,7 @@ async fn announce_link_caps(world: &World, from: &Node, to: &Node, caps: Vec<Str
     let control = Control::PeerCaps {
         grant: link.grant.clone(),
         caps,
+        passive_wake: false,
     };
     inject(
         world,

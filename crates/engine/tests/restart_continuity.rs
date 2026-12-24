@@ -24,8 +24,8 @@ use agentchat_ipc_contract::{
     ShimRestartLevel, WaitParams, WaitResult, WakeNotice,
 };
 use agentchat_platform_api::{IpcConnection, PeerProcess, Pid, ProcessInfo, SecretStore as _};
-use agentchat_policy::DoorbellKind;
-use agentchat_ports::Clock as _;
+use agentchat_policy::{DoorbellKind, guidance};
+use agentchat_ports::{Clock as _, Store as _};
 use agentchat_protocol::{AnsweringMode, Intent, TaskId, TaskState};
 use agentchat_testkit::SeededEntropy;
 use serde_json::{Value, json};
@@ -1290,6 +1290,138 @@ async fn two_queued_live_questions_survive_restart_and_terminal_live_entry_is_dr
         "already-terminal SQLite task row must prevent stale live inbox resurrection on restart"
     );
 
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+}
+
+/// Every reason that keeps an unread message from its agent is named instead of "No messages.".
+#[tokio::test]
+async fn an_empty_read_names_what_keeps_the_waiting_message() {
+    let read = async |node: &Node, conn: u64| {
+        let (res, _) = node
+            .engine
+            .inbox_leased(&node.me_mcp(), ConnId(conn), &InboxParams::default())
+            .await;
+        (res.items.len(), res.withheld_count, res.guidance)
+    };
+    let withheld = |text: &str| (0, 1, Some(text.to_string()));
+
+    for case in ["confinement", "paused", "owner"] {
+        let world = World::new();
+        let (mut alice, alice_dir) = node_with_temp(&world, "Alice", "withheld-alice").await;
+        let (bob, bob_dir) = node_with_temp(&world, "Bob", "withheld-bob").await;
+        let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+        prove_hook(&alice).await;
+        bob.engine
+            .ask(&bob.me_mcp(), ask_params(&share.title, "waiting", 0))
+            .await
+            .unwrap();
+        assert!(
+            eventually(2_000, || !alice
+                .engine
+                .queued_live_tickets(&alice.endpoint)
+                .is_empty())
+            .await
+        );
+        match case {
+            "confinement" => {
+                // The daemon comes back without the record that this harness runs our hooks.
+                alice.secrets.delete("agentchat/hook-proofs").await.unwrap();
+                world.restart(&mut alice).await;
+                assert_eq!(
+                    read(&alice, 1).await,
+                    withheld(guidance::INBOX_WITHHELD_CONFINEMENT_GUIDANCE)
+                );
+                prove_hook(&alice).await;
+                assert_eq!(read(&alice, 1).await.0, 1, "released once proven");
+            }
+            "paused" => {
+                alice.engine.set_paused(true);
+                assert_eq!(
+                    read(&alice, 1).await,
+                    withheld(guidance::INBOX_WITHHELD_PAUSED_GUIDANCE)
+                );
+            }
+            _ => {
+                // The owner turns on "ask me first" in the store before the agent reads.
+                let mut session = alice
+                    .store
+                    .get_shared_session(&share.session)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                session.mode = AnsweringMode::AskMeFirst;
+                alice.store.put_shared_session(&session).await.unwrap();
+                assert_eq!(
+                    read(&alice, 1).await,
+                    withheld(guidance::INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE)
+                );
+                assert_eq!(alice.engine.pending_holds().len(), 1);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&alice_dir);
+        let _ = std::fs::remove_dir_all(&bob_dir);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_being_read_by_another_connection_is_named() {
+    let world = World::new();
+    let (alice, alice_dir) = node_with_temp(&world, "Alice", "leased-alice").await;
+    let (bob, bob_dir) = node_with_temp(&world, "Bob", "leased-bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+    let asked = bob
+        .engine
+        .ask(&bob.me_mcp(), ask_params(&share.title, "ready?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    let read = async |node: &Node, conn: u64| {
+        node.engine
+            .inbox_leased(&node.me_mcp(), ConnId(conn), &InboxParams::default())
+            .await
+            .0
+    };
+    let ticket = read(&alice, 1).await.items[0].ticket.clone();
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket,
+                text: "Yes.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || bob
+            .engine
+            .ticket(&asked.ticket)
+            .is_some_and(|t| t.reply_text.is_some()))
+        .await
+    );
+    assert!(eventually(2_000, || bob.endpoints.ring_count() > 0).await);
+
+    assert_eq!(read(&bob, 1).await.items.len(), 1);
+    let second = read(&bob, 2).await;
+    assert!(second.items.is_empty());
+    assert_eq!((second.withheld_count, second.deferred_count), (1, 0));
+    assert_eq!(
+        second.guidance.as_deref(),
+        Some(guidance::INBOX_WITHHELD_LEASED_GUIDANCE)
+    );
+    // The first connection never confirmed it, so the message comes back.
+    bob.engine.release_leases(ConnId(1));
+    assert_eq!(read(&bob, 2).await.items.len(), 1);
     let _ = std::fs::remove_dir_all(&alice_dir);
     let _ = std::fs::remove_dir_all(&bob_dir);
 }

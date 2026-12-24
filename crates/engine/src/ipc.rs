@@ -820,6 +820,18 @@ impl IpcServer {
                 }
             }
             IpcMethod::McpInbox => {
+                if session.caller.kind == ClientKind::McpShim && session.caller.endpoint.is_none() {
+                    // An empty result would read as "no messages".
+                    return write_json(
+                        writer,
+                        &err_response(
+                            id,
+                            codes::FORBIDDEN,
+                            "session is not bound to an active agent endpoint; restart this MCP server (and verify --grokbot=<name> if multiple bots share this container)",
+                        ),
+                    )
+                    .await;
+                }
                 let p: InboxParams = if req.params.is_null() {
                     InboxParams::default()
                 } else {

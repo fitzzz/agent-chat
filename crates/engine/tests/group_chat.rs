@@ -1626,6 +1626,7 @@ async fn legacy_guest_prefix_and_legacy_own_device_isolation() {
                 grantee_runs_in: "claude".into(),
                 proof: B64(proof),
                 caps: Vec::new(),
+                passive_wake: false,
             }),
         };
         let entropy = agentchat_testkit::SeededEntropy::new(u64::from(seed_byte) + 99);
@@ -4522,6 +4523,7 @@ async fn large_group_exceeding_8_members_admits_up_to_32_and_caps_room_state_for
                 agentchat_ipc_contract::CAP_ROOM_PRESENCE_V1.to_string(),
                 agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string(),
             ],
+            passive_wake: false,
         }),
     };
     let legacy_header = EnvelopeHeader {
@@ -4637,6 +4639,7 @@ async fn large_group_exceeding_8_members_admits_up_to_32_and_caps_room_state_for
                 agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string(),
                 agentchat_ipc_contract::CAP_ROOM_LARGE_V1.to_string(),
             ],
+            passive_wake: false,
         }),
     };
     let upgraded_header = EnvelopeHeader {
@@ -5039,6 +5042,7 @@ async fn legacy_guest_room_history_replay_caps_subset_recipients_to_8() {
                 agentchat_ipc_contract::CAP_ROOM_PRESENCE_V1.to_string(),
                 agentchat_ipc_contract::CAP_ROOM_PRIVATE_V1.to_string(),
             ],
+            passive_wake: false,
         }),
     };
     let connect_hdr = EnvelopeHeader {
@@ -5569,4 +5573,34 @@ async fn active_session_reconnecting_does_not_hijack_sibling_parked_membership()
         1,
         "session-a must keep exactly 1 group membership"
     );
+}
+
+/// Only a managed agent can be shown as unable to wake. An ordinary session that reads messages on
+/// its next turn is not, in any roster, result, or byte on the wire.
+#[tokio::test]
+async fn an_ordinary_next_turn_session_is_never_marked_passive() {
+    let world = World::new();
+    let ((fitz, _), (kris, _), (lum, _), ..) = setup_three_party_group(&world, "Plan").await;
+    for node in [&fitz, &kris, &lum] {
+        *node.endpoints.wake_path_override.lock().unwrap() =
+            Some(agentchat_ipc_contract::WakePath::NextTurn);
+    }
+    for node in [&fitz, &kris, &lum] {
+        node.engine.sync_passive_wake().await;
+        let found = node
+            .engine
+            .find_peer_for(&room_mcp(node), "")
+            .await
+            .unwrap();
+        assert_eq!(found.group_chats[0].members.len(), 3);
+        let json = serde_json::to_string(&found).unwrap();
+        assert!(!json.contains("passive_wake"), "{json}");
+    }
+    let asked = kris
+        .engine
+        .ask(&room_mcp(&kris), ask("Lum", "around?", 0))
+        .await
+        .unwrap();
+    assert!(!asked.recipient_passive_wake);
+    assert_eq!(asked.guidance, None);
 }

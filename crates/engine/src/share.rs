@@ -1818,6 +1818,7 @@ impl Engine {
             &matched_me,
             claimed_keys,
         );
+        let passive_wake = self.current_passive_wake(&session.endpoint).await;
         let accept = EnvelopeBody {
             thread: body.thread.clone(),
             task: body.task.clone(),
@@ -1831,6 +1832,7 @@ impl Engine {
                 session: owner_share.session.clone(),
                 proof: B64(accept_proof.to_vec()),
                 caps: crate::room::local_wire_caps(),
+                passive_wake,
             }),
         };
         match self.send_body(&header.from, &grant.id, accept, false).await {

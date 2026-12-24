@@ -37,6 +37,7 @@ fn sample_member(seed: u8, host: bool) -> RoomMember {
         session: None,
         disconnected: false,
         private_capable: false,
+        passive_wake: false,
     }
 }
 
@@ -474,6 +475,7 @@ fn room_history_controls_validate_inbound_and_outbound_dlp() {
     let ok_caps = body(BodyKind::Control(Control::PeerCaps {
         grant: grant_id(),
         caps: vec!["ttl_7d_v1".to_string()],
+        passive_wake: false,
     }));
     validate_control_envelope(&w.open(&ok_caps), &ok_caps, NOW, &limits).unwrap();
     assert!(matches!(
@@ -483,6 +485,7 @@ fn room_history_controls_validate_inbound_and_outbound_dlp() {
     let bad_caps = body(BodyKind::Control(Control::PeerCaps {
         grant: GrantId::from_timestamp_and_random(NOW.0, [0x99; 10]),
         caps: vec!["ttl_7d_v1".to_string()],
+        passive_wake: false,
     }));
     assert!(validate_control_envelope(&w.open(&bad_caps), &bad_caps, NOW, &limits).is_err());
 

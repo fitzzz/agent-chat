@@ -856,7 +856,7 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
 fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(), CliError> {
     let result: InboxResult = serde_json::from_value(value.clone())
         .map_err(|e| CliError::Daemon(format!("unexpected inbox result: {e}")))?;
-    if result.items.is_empty() && result.deferred_count == 0 {
+    if result.items.is_empty() && result.deferred_count == 0 && result.withheld_count == 0 {
         writeln!(out, "No messages.").map_err(io_err)?;
         return Ok(());
     }
@@ -865,6 +865,13 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
             out,
             "{} teammate message(s) queued for after this turn.",
             result.deferred_count
+        )
+        .map_err(io_err)?;
+    } else if result.withheld_count > 0 {
+        writeln!(
+            out,
+            "{} message(s) are queued but withheld.",
+            result.withheld_count
         )
         .map_err(io_err)?;
     }
@@ -5062,6 +5069,20 @@ mod tests {
         assert_eq!(
             render(json!({}), false),
             format!("Ticket {tk} is submitted.\n")
+        );
+    }
+
+    #[test]
+    fn render_inbox_value_never_calls_a_withheld_inbox_empty() {
+        let mut withheld_out = Vec::new();
+        render_inbox_value(
+            &json!({ "items": [], "withheld_count": 1, "guidance": "Reply to the open request." }),
+            &mut withheld_out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(withheld_out).unwrap(),
+            "1 message(s) are queued but withheld.\nReply to the open request.\n"
         );
     }
 

@@ -86,7 +86,12 @@ disconnected?: boolean,
 /**
  * `true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).
  */
-private_capable?: boolean, };
+private_capable?: boolean, 
+/**
+ * `true` iff this member's session does not wake automatically and reads messages only on
+ * its next turn. Absent for every session that wakes, and from daemons that predate it.
+ */
+passive_wake?: boolean, };
 
 export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, 
 /**
@@ -123,11 +128,19 @@ export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "
 /**
  * Additive owner-advertised wire capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
  */
-caps?: Array<string>, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, 
+caps?: Array<string>, 
+/**
+ * The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).
+ */
+passive_wake?: boolean, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, 
 /**
  * Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
  */
-caps?: Array<string>, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, } | { "control": "room_state", grant: GrantId, session: SharedSessionId, rev: bigint, title: string, members: Array<RoomMember>, 
+caps?: Array<string>, 
+/**
+ * The grantee's session does not wake automatically (see [`RoomMember::passive_wake`]).
+ */
+passive_wake?: boolean, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, } | { "control": "room_state", grant: GrantId, session: SharedSessionId, rev: bigint, title: string, members: Array<RoomMember>, 
 /**
  * Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.
  */
@@ -147,7 +160,11 @@ epoch?: bigint, } | { "control": "room_history_replay", grant: GrantId, session:
 /**
  * Additive room incarnation epoch binding (0 for legacy peers).
  */
-epoch?: bigint, } | { "control": "room_presence", grant: GrantId, session: SharedSessionId, connected: boolean, } | { "control": "peer_caps", grant: GrantId, caps?: Array<string>, };
+epoch?: bigint, } | { "control": "room_presence", grant: GrantId, session: SharedSessionId, connected: boolean, } | { "control": "peer_caps", grant: GrantId, caps?: Array<string>, 
+/**
+ * The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).
+ */
+passive_wake?: boolean, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 

@@ -789,6 +789,13 @@ impl Engine {
                 let send_res = self
                     .send_body(&target_device, &send_grant, body, false)
                     .await;
+                let delivered_live = matches!(
+                    send_res,
+                    Ok(SendOutcome::Sent {
+                        delivered_live: true,
+                        ..
+                    })
+                );
                 if matches!(send_res, Ok(SendOutcome::Sent { .. })) {
                     let advanced = {
                         let mut st = self.state();
@@ -927,6 +934,7 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
+                let recipient_passive_wake = self.recipient_passive_wake_now(&ticket).await;
                 let (resolved_room, to, participants) = self.room_meta_for_ticket(&ticket);
                 let reply_from = ticket
                     .reply_text
@@ -953,7 +961,12 @@ impl Engine {
                         reply_source: PeerOrigin::Peer,
                         reply_from,
                         guidance: legacy_inform_coerced
-                            .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
+                            .then_some(guidance::INTENT_RETIRED_NOTICE)
+                            .or_else(|| {
+                                (recipient_passive_wake && delivered_live)
+                                    .then_some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+                            })
+                            .map(str::to_string),
                         preamble_own,
                         preamble_peer,
                         posted_to: Vec::new(),
@@ -961,6 +974,7 @@ impl Engine {
                         to: to.or(Some(target_label)),
                         participants,
                         private: false,
+                        recipient_passive_wake,
                     },
                     reply_delivery,
                 ))
@@ -1205,6 +1219,11 @@ impl Engine {
                     room: room_meta.clone(),
                 },
             );
+            if let ResolvedRoomTarget::Directed { target, .. } = &resolved
+                && let Some(session) = &target.member_session
+            {
+                st.directed_sessions.insert(task.clone(), session.clone());
+            }
             st.outbound_tickets.insert(
                 task.clone(),
                 StoredOutboundTicket {
@@ -1396,10 +1415,13 @@ impl Engine {
         // `T-35` (`AST-022`): Emit distinct `GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE` for directed
         // offline asks so MCP shims park directed asks waiting for a reply without parking
         // optional offline broadcasts.
+        let recipient_passive_wake = self.recipient_passive_wake_now(&ticket).await;
         let guidance_str = if !delivered_live && ticket.reply_text.is_none() && ticket.is_open() {
             Some(guidance::GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE.to_string())
         } else if legacy_inform_coerced {
             Some(guidance::INTENT_RETIRED_NOTICE.to_string())
+        } else if recipient_passive_wake {
+            Some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE.to_string())
         } else {
             None
         };
@@ -1426,6 +1448,7 @@ impl Engine {
                 to,
                 participants,
                 private: false,
+                recipient_passive_wake,
             },
             reply_delivery,
         ))

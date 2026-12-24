@@ -116,7 +116,19 @@ to: [pt_00000000000000000000000000]   to_sessions: [ss_0000000000000000000000000
 - **Empty `to`:** `v0.128` falls through to its broadcast branch even with `reply_expected: true`.
 - **The real recipient in `to`:** every old hub treats it as a normal directed message and copies all bystanders.
 
-The sender sees `GROUP_PRIVATE_NOT_DELIVERED`. The guest also re-announces its caps so that the host answers with its current ones. It does the same when it refuses a message locally, which restores a capability it had dropped by mistake. Re-checks are at least 60 seconds apart per group. None is sent while the membership is parked, because it would tell the host that a closed session came back; resuming sends one.
+The sender sees `GROUP_PRIVATE_NOT_DELIVERED`. The guest also re-announces its caps so that the host answers with its current ones. Re-checks are at least 60 seconds apart per group. None is sent while the membership is parked, because it would tell the host that a closed session came back; resuming sends one.
+
+### When the guest does not know the host's capability
+
+The host's own `RoomState` and `PeerCaps` are the only authority for `room_private_v1`. The guest never infers it, and never drops it because the host is silent: the live-silence downgrade ([engine.md](../engine.md)) leaves it alone, since a lost receipt is not a rollback and the nil target already protects against a real one.
+
+Without the capability, `ask` seals nothing yet and re-announces the guest to the host:
+
+1. If the host is online, the same call waits up to `PRIVATE_CAPS_WAIT_MS` (2.5 s) for its answer. Any answer ends the wait. If the host confirms the capability and the caller's turn is unchanged, the message goes out in that call.
+2. If the host is offline, there is no wait.
+3. Otherwise the message is refused. `UnsupportedVersion` (`GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE`) means the host has stated capabilities without this one. `Unavailable` (`GROUP_PRIVATE_NOT_DELIVERED`) means it has never stated any.
+
+The guest also re-announces itself once per daemon start while a group's host lacks the capability, and when that host delivers a private message.
 
 ## Rollback-Safe Storage
 
@@ -136,7 +148,7 @@ After a rollback the old hub cannot see private bridges and rebuilds no ticket f
 
 | Who is old | What happens |
 | --- | --- |
-| **Host daemon** (no `room_private_v1`) | The guest refuses before sealing anything: `Rejected` / `UnsupportedVersion` with `GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE`. No packet leaves the machine. |
+| **Host daemon** (no `room_private_v1`) | The guest asks an online host to confirm, then refuses before sealing anything: `Rejected` / `UnsupportedVersion` with `GROUP_PRIVATE_HOST_UNSUPPORTED_GUIDANCE`. The message never leaves the machine. |
 | **Host daemon rolled back** while the guest's caps are stale | The nil target above: `Rejected(NotAuthorized)`, with nothing shown to the host's owner, its agent, or the group. |
 | **Recipient daemon `v0.128..v0.143`** | Delivered privately, and the reply is private too, because the hub enforces it. That agent's banner still says everyone can see the reply, which errs on the careful side. The sender gets `GROUP_PRIVATE_OLD_RECIPIENT_GUIDANCE`. |
 | **Recipient daemon `v0.121..v0.127`** | Same, as a plain v1 request prefixed `[Private in group "<title>" - <author> to <target>]`. |
@@ -176,4 +188,5 @@ Either side may upgrade first. `StoredRooms.host_announced_wire_caps` records wh
 - It also covers owner approval in every session mode, delivery after late hook proof (remote and same-computer), approval while the host is busy, rejoining from a new session, pair threads, turn budgets, and capability re-checks.
 - `crates/engine/tests/room_private_routing.rs` covers exact recipient lookup, ambiguous `private:` selectors, unsynced links, roster refresh, turn scope, the wording and hook refusal for epoch 4 and 5 shims, and a private message that arrives during the user's own turn (ICR HUMAN-TURN-DEFER-001).
 - `room/private.rs` unit tests stop the daemon inside a secret-store call and remove a member meanwhile. `room/persist.rs` covers an unreadable relay store.
+- `room_private.rs` also covers capability loss: a lost receipt, an unanswered `RoomHistoryRequest`, one downgrade per envelope, the wait for an online host, recovery at restart, and both refusal reasons.
 - Gates: `mise run contracts:check`, `mise run compat:check`, `mise run arch:wasm`, and `mise run verify`.

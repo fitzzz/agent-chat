@@ -14,8 +14,8 @@ use agentchat_ipc_contract::{
 use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
 use agentchat_protocol::{
-    AnsweredBy, BodyKind, DeviceId, EnvelopeBody, ParticipantId, Provenance, ReasonCode, Reply,
-    Request, SharedSessionId, TaskState, Timestamp,
+    AnsweredBy, BodyKind, DeviceId, EnvelopeBody, GrantId, ParticipantId, Provenance, ReasonCode,
+    Reply, Request, SharedSessionId, TaskState, Timestamp,
 };
 use agentchat_server_contract::{DeviceRecord, DirectoryParticipant};
 
@@ -447,6 +447,12 @@ impl Engine {
             }
         }
         let has_cached_shares = !received.is_empty();
+        let mut passive_grants: BTreeSet<GrantId> = BTreeSet::new();
+        for s in &received {
+            if self.is_peer_passive_wake(&s.grant).await {
+                passive_grants.insert(s.grant.clone());
+            }
+        }
 
         let mut found = match self.inner.directory.find_participants("").await {
             Ok(list) => list,
@@ -505,6 +511,7 @@ impl Engine {
                         title: s.title.clone(),
                         device: dev,
                         session: s.session.clone(),
+                        passive_wake: passive_grants.contains(&s.grant),
                     }
                 })
                 .collect();
@@ -575,6 +582,7 @@ impl Engine {
                     title: s.title.clone(),
                     device: dev_label.clone(),
                     session: s.session.clone(),
+                    passive_wake: passive_grants.contains(&s.grant),
                 });
                 if let Some(dev_name) = dev_label
                     && !entry.devices.iter().any(|d| d.name == dev_name)
@@ -1126,6 +1134,7 @@ impl Engine {
                     to: None,
                     participants: Vec::new(),
                     private: false,
+                    recipient_passive_wake: false,
                 },
                 None,
             ));
@@ -1228,6 +1237,13 @@ impl Engine {
         let outcome = self
             .send_body(&share.owner, &share.grant, body, false)
             .await;
+        let delivered_live = matches!(
+            outcome,
+            Ok(SendOutcome::Sent {
+                delivered_live: true,
+                ..
+            })
+        );
         match outcome {
             Ok(SendOutcome::Sent { .. }) => {
                 self.persist_rate_state().await;
@@ -1297,6 +1313,7 @@ impl Engine {
                         to: None,
                         participants: Vec::new(),
                         private: false,
+                        recipient_passive_wake: false,
                     },
                     None,
                 ));
@@ -1340,6 +1357,7 @@ impl Engine {
                         to: None,
                         participants: Vec::new(),
                         private: false,
+                        recipient_passive_wake: false,
                     },
                     None,
                 ));
@@ -1377,6 +1395,7 @@ impl Engine {
             self.ticket(&task)
         }
         .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
+        let recipient_passive_wake = self.recipient_passive_wake_now(&ticket).await;
         // Inline `ask(wait_s > 0)` leases (on IPC) or consumes (on direct calls) the reply copy
         // we durably persisted in `inbox` (ES-36, T-20 / AST-024).
         let reply_delivery = if wait_s > 0 && ticket.reply_text.is_some() {
@@ -1430,7 +1449,12 @@ impl Engine {
                 reply_source,
                 reply_from,
                 guidance: legacy_inform_coerced
-                    .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
+                    .then_some(guidance::INTENT_RETIRED_NOTICE)
+                    .or_else(|| {
+                        (recipient_passive_wake && delivered_live)
+                            .then_some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+                    })
+                    .map(str::to_string),
                 preamble_own,
                 preamble_peer,
                 posted_to: Vec::new(),
@@ -1438,6 +1462,7 @@ impl Engine {
                 to: None,
                 participants: Vec::new(),
                 private: false,
+                recipient_passive_wake,
             },
             reply_delivery,
         ))
@@ -2060,13 +2085,26 @@ impl Engine {
         self.arm_peer_widening_fence_for_items(caller, &items);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
-        let guidance =
-            if scoped_drain && caller.endpoint.is_none() && caller.kind == ClientKind::Cli {
-                Some(guidance::UNBOUND_INBOX_GUIDANCE)
-            } else {
-                human_turn_guidance(deferred_count, opened_in_human_turn)
+        let withheld = match caller.endpoint.as_ref() {
+            Some(ep) if scoped_drain && items.is_empty() && deferred_count == 0 => {
+                self.state().withheld_inbox(
+                    ep,
+                    now,
+                    guard_admits_live,
+                    params.include_notes,
+                    params.ticket.as_ref(),
+                    None,
+                )
             }
-            .map(str::to_string);
+            _ => Withheld::default(),
+        };
+        let guidance = match caller.endpoint.as_ref() {
+            None if scoped_drain => unbound_inbox_guidance(caller),
+            None => human_turn_guidance(deferred_count, opened_in_human_turn),
+            Some(ep) => human_turn_guidance(deferred_count, opened_in_human_turn)
+                .or_else(|| self.withheld_guidance(ep, scoped_drain && items.is_empty(), withheld)),
+        }
+        .map(str::to_string);
         InboxResult {
             items,
             wake: WakePath::NextTurn,
@@ -2075,7 +2113,17 @@ impl Engine {
             preamble_own,
             preamble_peer,
             deferred_count,
+            withheld_count: withheld.count,
         }
+    }
+}
+
+/// `InboxResult.guidance` for a caller that is not bound to any session.
+const fn unbound_inbox_guidance(caller: &Caller) -> Option<&'static str> {
+    match caller.kind {
+        ClientKind::Cli => Some(guidance::UNBOUND_INBOX_GUIDANCE),
+        ClientKind::McpShim => Some(guidance::INBOX_UNBOUND_SHIM_GUIDANCE),
+        _ => None,
     }
 }
 
@@ -2110,6 +2158,149 @@ impl HumanTurnGate {
     }
 }
 
+/// Why unread entries of a session stayed in the inbox. Ordered by how much it explains: the
+/// first reason that applies to any entry is the one the agent is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WithheldReason {
+    ActiveTurn,
+    AwaitingConfinement,
+    Paused,
+    LeasedElsewhere,
+    HeldForOwner,
+}
+
+impl WithheldReason {
+    const fn guidance(self) -> &'static str {
+        match self {
+            Self::ActiveTurn => guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            Self::AwaitingConfinement => guidance::INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
+            Self::Paused => guidance::INBOX_WITHHELD_PAUSED_GUIDANCE,
+            Self::LeasedElsewhere => guidance::INBOX_WITHHELD_LEASED_GUIDANCE,
+            Self::HeldForOwner => guidance::INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE,
+        }
+    }
+}
+
+/// Unread entries a read could not release: how many, and the dominant reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Withheld {
+    pub count: u32,
+    pub reason: Option<WithheldReason>,
+}
+
+impl Withheld {
+    fn add(&mut self, reason: WithheldReason) {
+        self.count = self.count.saturating_add(1);
+        self.reason = Some(self.reason.map_or(reason, |r| r.min(reason)));
+    }
+}
+
+impl State {
+    /// Classifies the unread entries still waiting for `ep` after a read that released nothing.
+    /// `own` is that read's delivery, whose reservation does not count as another turn. Quiet
+    /// group messages count only next to a message from the same group that would wake.
+    pub(crate) fn withheld_inbox(
+        &self,
+        ep: &EndpointId,
+        now: Timestamp,
+        guard_admits_live: bool,
+        include_notes: bool,
+        ticket_filter: Option<&agentchat_protocol::TaskId>,
+        own: Option<&DeliveryId>,
+    ) -> Withheld {
+        let turn_open = self.peer_turn_open(ep, now, own);
+        let matching = || {
+            self.inbox.iter().filter(|e| {
+                e.endpoint.as_ref() == Some(ep)
+                    && (include_notes || !e.is_note)
+                    && ticket_filter.is_none_or(|tk| e.item.ticket == *tk)
+            })
+        };
+        let waking_rooms: BTreeSet<_> = matching()
+            .filter(|e| !e.quiet_ride_along && !e.human_only)
+            .filter_map(|e| Some((e.room_host.as_ref()?, e.room_session.as_ref()?)))
+            .collect();
+        let mut out = Withheld::default();
+        for e in matching() {
+            let quiet = e.quiet_ride_along
+                && !matches!(
+                    (&e.room_host, &e.room_session),
+                    (Some(h), Some(s)) if waking_rooms.contains(&(h, s))
+                );
+            if quiet {
+                continue;
+            }
+            // Without a reason the entry became unreadable between lease and release, and an
+            // immediate retry works.
+            out.add(
+                self.withheld_reason(e, turn_open, guard_admits_live)
+                    .unwrap_or(WithheldReason::LeasedElsewhere),
+            );
+        }
+        out
+    }
+
+    fn peer_turn_open(&self, ep: &EndpointId, now: Timestamp, own: Option<&DeliveryId>) -> bool {
+        self.turns.contains_key(ep)
+            || self
+                .live_turn_reservations
+                .get(ep)
+                .is_some_and(|(d, _)| Some(d) != own)
+            || self
+                .leases
+                .get(ep)
+                .is_some_and(|l| l.expires_at > now && l.turns_left > 0)
+    }
+
+    fn withheld_reason(
+        &self,
+        e: &InboxEntry,
+        turn_open: bool,
+        guard_admits_live: bool,
+    ) -> Option<WithheldReason> {
+        let needs_guard =
+            e.awaiting_hook_proof || (e.live_capability.is_some() && !e.owner_approved);
+        if e.human_only {
+            Some(WithheldReason::HeldForOwner)
+        } else if e.lease.is_some() {
+            Some(WithheldReason::LeasedElsewhere)
+        } else if turn_open {
+            Some(WithheldReason::ActiveTurn)
+        } else if needs_guard && !guard_admits_live {
+            Some(WithheldReason::AwaitingConfinement)
+        } else if self.paused {
+            Some(WithheldReason::Paused)
+        } else {
+            None
+        }
+    }
+
+    /// Unread messages for `ep` that a read by its agent could not release right now. Leaves out
+    /// quiet group messages and copies that only the owner can see.
+    pub(crate) fn blocked_inbox_count(
+        &self,
+        ep: &EndpointId,
+        now: Timestamp,
+        guard_admits_live: bool,
+    ) -> u32 {
+        let turn_open = self.peer_turn_open(ep, now, None);
+        let n = self
+            .inbox
+            .iter()
+            .filter(|e| {
+                e.endpoint.as_ref() == Some(ep)
+                    && !e.is_note
+                    && !e.quiet_ride_along
+                    && !e.human_only
+                    && self
+                        .withheld_reason(e, turn_open, guard_admits_live)
+                        .is_some()
+            })
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+}
+
 /// Entries leased for one response.
 #[derive(Debug, Default)]
 pub(crate) struct LeasedBatch {
@@ -2120,6 +2311,8 @@ pub(crate) struct LeasedBatch {
     pub deferred_count: u32,
     /// Peer requests were opened inside the user's own turn, on request.
     pub opened_in_human_turn: bool,
+    /// Set only when nothing was released and nothing waits for a human turn.
+    pub withheld: Withheld,
 }
 
 /// `true` for a 1:1 request the owner approved: a `TaintedTurnLease` is its only fence.
@@ -2588,6 +2781,8 @@ impl Engine {
         let mut lease_fenced: Option<agentchat_protocol::TaskId> = None;
         let mut unlease_overflow: Vec<agentchat_protocol::TaskId> = Vec::new();
         let mut inbox_mutated = false;
+        // Entries this pass moved from the inbox to the owner's review.
+        let mut moved_to_owner = Withheld::default();
 
         for (idx, entry) in matched_entries.iter().enumerate() {
             let effective_cap = match self.revalidate_queued_request_entry(ep, entry).await {
@@ -2713,6 +2908,11 @@ impl Engine {
                     continue;
                 }
                 RevalidateOutcome::Hold(reason) => {
+                    moved_to_owner.add(if reason == agentchat_policy::HoldReason::Paused {
+                        WithheldReason::Paused
+                    } else {
+                        WithheldReason::HeldForOwner
+                    });
                     let live_delivery = {
                         let mut st = self.state();
                         st.inbox.retain(|e| {
@@ -2874,6 +3074,7 @@ impl Engine {
                     kept_items.retain(|i| !failed_tickets.contains(&i.ticket));
                     drop(live_guard);
                     for tk in &failed_tickets {
+                        moved_to_owner.add(WithheldReason::HeldForOwner);
                         self.escalate_live_with_reason(
                             tk,
                             agentchat_policy::HoldReason::LiveConfinementUnavailable,
@@ -2906,12 +3107,30 @@ impl Engine {
             self.state().last_wake_ring_at.remove(ep);
         }
 
+        let mut withheld = Withheld::default();
+        if kept_items.is_empty() && deferred_count == 0 {
+            withheld = self.state().withheld_inbox(
+                ep,
+                self.now(),
+                guard_admits_live,
+                include_notes,
+                ticket_filter,
+                Some(delivery),
+            );
+            withheld.count = withheld.count.saturating_add(moved_to_owner.count);
+            withheld.reason = [withheld.reason, moved_to_owner.reason]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+
         LeasedBatch {
             entries: kept_entries,
             items: kept_items,
             confine_rollback,
             deferred_count,
             opened_in_human_turn,
+            withheld,
         }
     }
 
@@ -3050,6 +3269,7 @@ impl Engine {
                     preamble_own,
                     preamble_peer,
                     deferred_count: 0,
+                    withheld_count: 0,
                 },
                 None,
                 None,
@@ -3062,16 +3282,20 @@ impl Engine {
                     items: Vec::new(),
                     wake,
                     has_active_interest,
-                    guidance: (caller.kind == ClientKind::Cli)
-                        .then(|| guidance::UNBOUND_INBOX_GUIDANCE.to_string()),
+                    guidance: unbound_inbox_guidance(caller).map(str::to_string),
                     preamble_own: None,
                     preamble_peer: None,
                     deferred_count: 0,
+                    withheld_count: 0,
                 },
                 None,
                 None,
             );
         };
+        if self.inbox_recovery_degraded() {
+            // Unread messages may be missing since startup; the save retries loading them.
+            self.persist_inbox().await;
+        }
         let delivery = self.next_delivery_id();
         // `T-19` (`NEON-006`): Pass `scoped_drain` so non-TTY CLI callers obey `TaintedTurnLease` isolation!
         let LeasedBatch {
@@ -3079,6 +3303,7 @@ impl Engine {
             confine_rollback,
             deferred_count,
             opened_in_human_turn,
+            withheld,
             ..
         } = self
             .collect_leased_inbox_batch(
@@ -3100,6 +3325,8 @@ impl Engine {
         let human_turn_note = human_turn_guidance(deferred_count, opened_in_human_turn);
         let guidance = if human_turn_note.is_some() {
             human_turn_note.map(str::to_string)
+        } else if let Some(note) = self.withheld_guidance(ep, items.is_empty(), withheld) {
+            Some(note.to_string())
         } else if items.is_empty() && !has_active_interest {
             let was_disconnected = self.state().disconnected_endpoints.remove(ep);
             Some(
@@ -3125,10 +3352,36 @@ impl Engine {
                 preamble_own,
                 preamble_peer,
                 deferred_count,
+                withheld_count: withheld.count,
             },
             delivery_opt,
             confine_rollback,
         )
+    }
+
+    /// Explains an empty read that is not an empty inbox. `None` when there is nothing to explain.
+    fn withheld_guidance(
+        &self,
+        ep: &EndpointId,
+        empty: bool,
+        withheld: Withheld,
+    ) -> Option<&'static str> {
+        if !empty {
+            return None;
+        }
+        if let Some(reason) = withheld.reason {
+            tracing::info!(
+                target: "agentchat::inbox",
+                endpoint = %ep.0,
+                withheld_count = withheld.count,
+                withheld_reason = ?reason,
+                "inbox returned empty with withheld entries"
+            );
+        }
+        if self.inbox_recovery_degraded() {
+            return Some(guidance::INBOX_RECOVERY_DEGRADED_GUIDANCE);
+        }
+        withheld.reason.map(WithheldReason::guidance)
     }
 
     /// `mcp.status`: ticket state (`McpShim` and non-TTY `Cli` only see their own tickets).
@@ -3145,10 +3398,8 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
         let (room, to, participants) = self.room_meta_for_ticket(&t);
         let private = t.room.is_private();
-        let guidance = (private && t.reply_text.is_none())
-            .then(|| private_failure_guidance(t.state, t.reason))
-            .flatten()
-            .map(str::to_string);
+        let recipient_passive_wake = self.ticket_recipient_passive_wake(&t);
+        let guidance = self.ticket_status_guidance(&t, recipient_passive_wake);
         let (reply_source, reply_from) = if t.reply_text.is_some() {
             let live_origin = self.classify_origin_cached(&t.peer, t.origin_evidence.as_ref());
             let effective = t.reply_source.min(live_origin);
@@ -3192,6 +3443,24 @@ impl Engine {
             to,
             participants,
             private,
+            recipient_passive_wake,
         })
+    }
+
+    /// `TicketStatusResult.guidance`: why a private message failed, else that its recipient has
+    /// the message but does not wake automatically.
+    pub(crate) fn ticket_status_guidance(
+        &self,
+        t: &Ticket,
+        recipient_passive_wake: bool,
+    ) -> Option<String> {
+        if t.room.is_private()
+            && t.reply_text.is_none()
+            && let Some(text) = private_failure_guidance(t.state, t.reason)
+        {
+            return Some(text.to_string());
+        }
+        (recipient_passive_wake && !self.awaits_receipt(&t.task))
+            .then(|| guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE.to_string())
     }
 }

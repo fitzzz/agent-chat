@@ -161,6 +161,7 @@ impl Engine {
             .own_device_name_cache
             .clone()
             .unwrap_or_else(|| sanitize_label(&self.display_name(), MAX_LABEL_CHARS, ""));
+        let host_passive = self.state().local_passive_wake.contains(&room.endpoint);
         let mut out = Vec::with_capacity(room.members.len() + 1);
         out.push(RoomMember {
             participant: me.participant,
@@ -174,6 +175,7 @@ impl Engine {
             session: Some(room.session.clone()),
             disconnected: false,
             private_capable: true,
+            passive_wake: host_passive,
         });
         let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
         ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
@@ -181,6 +183,7 @@ impl Engine {
         for m in ordered {
             out.push(RoomMember {
                 private_capable: member_private_capable(&st, m),
+                passive_wake: m.is_passive_wake(&st),
                 ..m.to_room_member()
             });
         }
@@ -207,6 +210,19 @@ impl Engine {
         map
     }
 
+    /// Re-reads whether this computer's own sessions in `room` wake automatically, for the
+    /// synchronous roster builder.
+    async fn refresh_room_passive_wake(&self, room: &HostRoom) {
+        let local = room
+            .members
+            .values()
+            .filter(|m| m.local_pair)
+            .filter_map(|m| m.local_endpoint.as_ref());
+        for ep in std::iter::once(&room.endpoint).chain(local) {
+            self.is_endpoint_passive_wake(ep).await;
+        }
+    }
+
     pub(crate) async fn host_room_member_summaries(
         &self,
         room: &HostRoom,
@@ -220,6 +236,7 @@ impl Engine {
                 &fetched
             }
         };
+        self.refresh_room_passive_wake(room).await;
         let roster = self.host_room_roster_members(room);
         let me = self.me();
         roster
@@ -248,6 +265,7 @@ impl Engine {
                     online,
                     legacy: m.legacy,
                     private_capable: m.private_capable,
+                    passive_wake: m.passive_wake,
                 }
             })
             .collect()
@@ -294,6 +312,7 @@ impl Engine {
                     online,
                     legacy: m.legacy,
                     private_capable: m.private_capable,
+                    passive_wake: m.passive_wake,
                 }
             })
             .collect()
@@ -686,6 +705,10 @@ impl Engine {
         let safe_title = SafeLabel::new(reg.session_title).as_str().to_string();
         let epoch = self.next_room_epoch();
         let me = self.me();
+        self.current_passive_wake(&reg.owner_session.endpoint).await;
+        if let Some(ep) = &reg.local_endpoint {
+            self.current_passive_wake(ep).await;
+        }
 
         let (
             became_active,
@@ -697,6 +720,7 @@ impl Engine {
             history_env_changed,
         ) = {
             let mut st = self.state();
+            let passive_wake = st.peer_passive_wake.contains(reg.grant);
             // `FIX-C6` (`ASTRA-04`): If this exact `(participant, device, session)` is already a
             // member under an older grant (e.g., guest reconnected via a second invite link),
             // cleanly rebind that existing member entry onto `reg.grant` instead of inserting a
@@ -801,11 +825,13 @@ impl Engine {
                 share: Some(reg.share.clone()),
                 // A (re)connect proves the member's session is live again.
                 disconnected_since: None,
+                passive_wake,
             };
             let metadata_changed = prev_member.as_ref().is_some_and(|old| {
                 reg.private_caps_changed
                     || old.disconnected_since.is_some()
                     || old.legacy != member.legacy
+                    || old.passive_wake != member.passive_wake
                     || old.session_title != member.session_title
                     || old.device_name != member.device_name
                     || old.display_name != member.display_name
@@ -1362,6 +1388,7 @@ impl Engine {
                 session: m.session,
                 disconnected: m.disconnected,
                 private_capable: m.private_capable,
+                passive_wake: m.passive_wake,
             })
             .collect();
 
@@ -1408,7 +1435,7 @@ impl Engine {
         enum RoomStateApply {
             SameRevResync {
                 last_seen_history_seq: u64,
-                private_capable_changed: bool,
+                roster_changed: bool,
             },
             Updated {
                 notice: Option<String>,
@@ -1450,10 +1477,12 @@ impl Engine {
                             for incoming in &clean_members {
                                 let key = member_identity_key(incoming);
                                 for stored in room.members.iter_mut().filter(|m| {
-                                    m.private_capable != incoming.private_capable
+                                    (m.private_capable != incoming.private_capable
+                                        || m.passive_wake != incoming.passive_wake)
                                         && member_identity_key(m) == key
                                 }) {
                                     stored.private_capable = incoming.private_capable;
+                                    stored.passive_wake = incoming.passive_wake;
                                     roster_changed = true;
                                 }
                             }
@@ -1461,7 +1490,7 @@ impl Engine {
                     }
                     RoomStateApply::SameRevResync {
                         last_seen_history_seq,
-                        private_capable_changed: roster_changed,
+                        roster_changed,
                     }
                 } else {
                     let prev = Some(existing.clone());
@@ -1605,16 +1634,18 @@ impl Engine {
                 .iter()
                 .any(|c| prev.is_none_or(|p| !p.contains(c)))
         };
+        let host_passive = clean_members.iter().any(|m| m.host && m.passive_wake);
+        self.record_peer_passive_wake(grant, host_passive).await;
         let is_existing_room =
             matches!(apply, RoomStateApply::SameRevResync { .. }) || late_arrival;
 
         match apply {
             RoomStateApply::SameRevResync {
                 last_seen_history_seq,
-                private_capable_changed,
+                roster_changed,
             } => {
                 self.record_peer_grant_caps(grant, &effective_caps).await;
-                if private_capable_changed {
+                if roster_changed {
                     self.persist_rooms().await;
                     self.bump();
                 }
@@ -2089,6 +2120,7 @@ mod tests {
             session: Some(sid(s)),
             disconnected: false,
             private_capable: true,
+            passive_wake: false,
         };
         // Host (1) + legacy recipient (2) + 8 bots on shared device (3) + 2 standalone guests (4, 5).
         let mut roster = vec![

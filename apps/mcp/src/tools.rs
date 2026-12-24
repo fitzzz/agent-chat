@@ -1546,8 +1546,13 @@ fn format_ask_complete(
         },
         None => match result.wake {
             WakePath::Native | WakePath::Listening => format!(
-                "Ticket {} is {state}. This session will wake automatically when the reply arrives.",
-                result.ticket
+                "Ticket {} is {state}. {}",
+                result.ticket,
+                if result.recipient_passive_wake {
+                    "Your session will wake if and when a reply arrives."
+                } else {
+                    "Your session will wake automatically when the reply arrives."
+                }
             ),
             WakePath::NextTurn if park == ParkMode::Background => format!(
                 "Ticket {} is {state}. Call `listen` once now (runs silently in the background) so the reply wakes this open session.",
@@ -2684,6 +2689,11 @@ impl AgentChatMcp {
                 "{} teammate message(s) queued for after this turn.",
                 result.deferred_count
             )
+        } else if result.withheld_count > 0 {
+            format!(
+                "{} message(s) are queued but withheld.",
+                result.withheld_count
+            )
         } else {
             "No messages.".to_string()
         };
@@ -2729,6 +2739,7 @@ impl AgentChatMcp {
             && result.wake == WakePath::NextTurn
             && result.has_active_interest
             && result.deferred_count == 0
+            && result.withheld_count == 0
             && !has_open_request
         {
             append_dual_channel_listen_hint(&mut value, &mut text, &bundle.listen_hint);
@@ -3837,8 +3848,7 @@ mod tests {
                     room_title: None,
                     to: None,
                     participants: Vec::new(),
-private: false,
-})
+private: false, recipient_passive_wake: false, })
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
                     items: vec![InboxItem {
@@ -3863,8 +3873,7 @@ private: false,
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
-                    deferred_count: 0,
-                })
+                    deferred_count: 0, withheld_count: 0, })
                 .unwrap(),
                 other => panic!("unexpected daemon method {other}"),
             };
@@ -4189,6 +4198,7 @@ private: false,
                                         to: None,
                                         participants: Vec::new(),
                                         private: false,
+                                        recipient_passive_wake: false,
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -4211,6 +4221,7 @@ private: false,
                                         to: None,
                                         participants: Vec::new(),
                                         private: false,
+                                        recipient_passive_wake: false,
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -4233,6 +4244,7 @@ private: false,
                                         to: None,
                                         participants: Vec::new(),
                                         private: false,
+                                        recipient_passive_wake: false,
                                     })
                                     .unwrap(),
                                 }
@@ -4261,8 +4273,7 @@ private: false,
                                             room: None,
                                             to: None,
                                             participants: Vec::new(),
-private: false,
-})),
+private: false, recipient_passive_wake: false, })),
                                         has_active_interest: false,
                                         guidance: None,
                                         preamble_own: None,
@@ -5157,6 +5168,7 @@ private: false,
             preamble_own: None,
             preamble_peer: Some("Custom daemon peer preamble.".into()),
             deferred_count: 0,
+            withheld_count: 0,
         })
         .unwrap();
 
@@ -6061,6 +6073,7 @@ private: false,
                                 preamble_own: None,
                                 preamble_peer: None,
                                 deferred_count: 0,
+                                withheld_count: 0,
                             })
                             .unwrap(),
                             other => panic!("unexpected {other}"),
@@ -6709,6 +6722,7 @@ private: false,
                     to: None,
                     participants: Vec::new(),
                     private: false,
+                    recipient_passive_wake: false,
                 })
                 .unwrap(),
             )],
@@ -7962,11 +7976,25 @@ private: false,
         });
         // An epoch-4 daemon omits `deferred_count`.
         let empty = json!({ "items": [] });
+        let withheld = json!({
+            "items": [],
+            "wake": "next_turn",
+            "has_active_interest": true,
+            "guidance": guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            "withheld_count": 3
+        });
+        // What a shim that predates `withheld_count` makes of the same answer.
+        let withheld_old_shape = json!({
+            "items": [],
+            "guidance": guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE
+        });
         let mut results = Vec::new();
         for (tag, now, answer) in [
             ("inbox-deferred", false, deferred),
             ("inbox-opened", true, opened),
             ("inbox-empty", false, empty),
+            ("inbox-withheld", false, withheld),
+            ("inbox-withheld-old", false, withheld_old_shape),
         ] {
             let (dir, endpoint, cookie_path) = temp_sock(tag);
             let listener = PortableIpc.bind(&endpoint).await.unwrap();
@@ -8008,6 +8036,50 @@ private: false,
             guidance::INBOX_NOW_CONFINED_GUIDANCE
         );
         assert_eq!(text(2), "No messages.");
+
+        assert_eq!(
+            text(3),
+            format!(
+                "3 message(s) are queued but withheld.\n\n{}",
+                guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE
+            )
+        );
+        assert_eq!(results[3]["structuredContent"]["withheld_count"], 3);
+        assert!(results[3]["structuredContent"]["listen_hint"].is_null());
+        assert!(text(4).contains(guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE));
+    }
+
+    #[test]
+    fn an_open_ask_never_promises_that_a_passive_recipient_wakes() {
+        let ask = |passive: bool| -> AskResult {
+            serde_json::from_value(json!({
+                "ticket": TaskId::from_timestamp_and_random(1, [3; 10]),
+                "thread": ThreadId::from_timestamp_and_random(1, [4; 10]),
+                "state": "submitted",
+                "wake": "native",
+                "recipient_passive_wake": passive,
+                "guidance": passive.then_some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+            }))
+            .unwrap()
+        };
+        let text = |result: &AskResult| {
+            let raw = serde_json::to_value(result).unwrap();
+            let res = format_ask_complete(result, "Kris", ParkMode::Inline, raw, None);
+            res.content[0].as_text().unwrap().text.clone()
+        };
+        let waking = text(&ask(false));
+        assert!(
+            waking.contains("Your session will wake automatically when the reply arrives."),
+            "{waking}"
+        );
+        assert!(!waking.contains(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE));
+        let passive = text(&ask(true));
+        assert!(
+            passive.contains("Your session will wake if and when a reply arrives."),
+            "{passive}"
+        );
+        assert!(passive.contains(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE));
+        assert!(!passive.contains("wake automatically when"));
     }
 
     #[tokio::test]
@@ -8333,6 +8405,7 @@ private: false,
                 "@lum (Lum)".into(),
             ],
             private: false,
+            recipient_passive_wake: false,
         };
         let offline_res = format_ask_complete(
             &offline,
@@ -8447,6 +8520,7 @@ private: false,
                 "@lum (Lum)".into(),
             ],
             private: false,
+            recipient_passive_wake: false,
         };
         let ask_val = serde_json::to_value(&ask_result).unwrap();
         let ask_out =
@@ -8486,6 +8560,7 @@ private: false,
                 "@lum (Lum)".into(),
             ],
             private: false,
+            recipient_passive_wake: false,
         };
         let status_out = format_ticket_status(&status, None, Some(&bundle));
         let status_text = status_out.content[0].as_text().unwrap().text.as_str();
@@ -8568,6 +8643,7 @@ private: false,
             to: None,
             participants: Vec::new(),
             private: false,
+            recipient_passive_wake: false,
         };
         let fallback_value = serde_json::to_value(&fallback).unwrap();
         let bundle = fallback_copy::fallback_guidance_bundle();

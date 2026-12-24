@@ -306,6 +306,10 @@
         }
       ]
     },
+    "recipient_passive_wake": {
+      "description": "`true` iff the one addressed session does not wake automatically and reads this message\nonly on its next turn. Never set on group broadcasts.",
+      "type": "boolean"
+    },
     "reply_from": {
       "description": "Daemon-authored sender label for `reply_text`.",
       "type": [

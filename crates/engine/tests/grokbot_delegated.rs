@@ -23,13 +23,13 @@ use agentchat_engine::{
 use agentchat_ipc_contract::{
     AckParams, AskParams, CAP_MESSAGE_V1, CAP_ROOM_V1, ClientKind, CloseParams, HookEventParams,
     IPC_VERSION, InboxItem, InboxParams, ListenerKind, ReplyParams, ShareSessionParams,
-    ShareSessionResult, WaitParams, WaitResult,
+    ShareSessionResult, TicketStatusParams, WaitParams, WaitResult,
 };
 use agentchat_platform_api::{
     IpcConnection, PeerProcess, Pid, ProcessInfo, RuntimeProfile, SecretStore,
 };
 use agentchat_policy::confine::ConfinePhase;
-use agentchat_policy::{DoorbellKind, GuardStatus, HoldReason, OwnerDecision};
+use agentchat_policy::{DoorbellKind, GuardStatus, HoldReason, OwnerDecision, guidance};
 use agentchat_ports::{Clock as _, EndpointId, EndpointSummary, ReceivedShareRecord, Store as _};
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskId, TaskState,
@@ -1643,4 +1643,328 @@ async fn multiple_grokbots_on_one_container_share_one_group_link_with_isolated_r
     assert_ne!(c_portal.session, c_it.session);
     assert_ne!(c_portal.session, c_lead.session);
     assert_ne!(c_portal.session, c_courts.session);
+}
+
+/// An empty read while another peer's message waits must say so, also after a restart and to a
+/// shim that is older than the daemon.
+#[tokio::test]
+async fn a_message_waiting_behind_an_open_request_is_never_reported_as_no_messages() {
+    let world = World::new();
+    let mut bot = Bot::grokbot(&world, "Busy").await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let bob_share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let carol_share = direct_share(&bot, &carol).await;
+    let empty = |bot: &Bot| {
+        let engine = bot.node.engine.clone();
+        // A v0.144 shim: it renders `guidance` but does not know `withheld_count`.
+        let caller = room_mcp(&bot.node);
+        async move {
+            engine
+                .inbox_leased(&caller, ConnId(7), &InboxParams::default())
+                .await
+                .0
+        }
+    };
+    let nothing = empty(&bot).await;
+    assert_eq!((nothing.withheld_count, nothing.guidance), (0, None));
+
+    let first = send(&bob, &bob_share, "one").await;
+    assert!(bot.queued(1).await);
+    assert_eq!(bot.pull().await.len(), 1);
+    send(&carol, &carol_share, "two").await;
+    assert!(bot.queued(1).await);
+    for restarted in [false, true] {
+        if restarted {
+            bot.rebuild(&world).await;
+        }
+        let res = empty(&bot).await;
+        assert!(res.items.is_empty(), "restarted={restarted}");
+        assert_eq!((res.withheld_count, res.deferred_count), (1, 0));
+        assert_eq!(
+            res.guidance.as_deref(),
+            Some(guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE)
+        );
+        assert_eq!(bot.node.engine.doctor().await.withheld_inbox_count, 1);
+    }
+
+    bot.reply(&first).await;
+    world
+        .clock
+        .advance_ms(u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000);
+    assert_eq!(bot.pull().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unbound_shim_is_told_so_instead_of_reading_an_empty_inbox() {
+    let world = World::new();
+    let node = world.node("Alice").await;
+    // A shim whose process matches no session.
+    node.endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(Pid(1), node.endpoint.clone());
+    let mut shim = Ipc::connect(&node.engine, ClientKind::McpShim, false).await;
+    let resp = shim.call("mcp.inbox", json!({})).await;
+    assert_eq!(resp["error"]["code"], -32001, "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart this MCP server"),
+        "{resp}"
+    );
+    assert_eq!(node.engine.doctor().await.unbound_shims, 1);
+
+    let unbound = Caller {
+        kind: ClientKind::McpShim,
+        ..cli(false)
+    };
+    let (res, _) = node
+        .engine
+        .inbox_leased(&unbound, ConnId(1), &InboxParams::default())
+        .await;
+    assert_eq!(
+        res.guidance.as_deref(),
+        Some(guidance::INBOX_UNBOUND_SHIM_GUIDANCE)
+    );
+}
+
+impl Bot {
+    /// Turns the bot's own wake (its webhook) on or off.
+    fn set_wakes(&self, wakes_by_itself: bool) {
+        self.fake.set_endpoints(vec![EndpointSummary {
+            wakes_by_itself,
+            ..summary(&self.node.endpoint.0)
+        }]);
+    }
+}
+
+async fn shared_session_is_passive(from: &Node) -> bool {
+    let found = from
+        .engine
+        .find_peer_for(&room_mcp(from), "")
+        .await
+        .unwrap();
+    let sessions: Vec<_> = found
+        .peers
+        .iter()
+        .flat_map(|p| &p.shared_sessions)
+        .collect();
+    assert_eq!(sessions.len(), 1, "{found:?}");
+    sessions[0].passive_wake
+}
+
+async fn until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    for _ in 0..300 {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn a_peer_learns_whether_a_bot_wakes_and_when_that_changes() {
+    let world = World::new();
+    let mut bot = Bot::grokbot(&world, "Passive").await;
+    bot.set_wakes(false);
+    let bob = world.node("Bob").await;
+    let share = share_between(&bot.node, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    assert!(
+        shared_session_is_passive(&bob).await,
+        "announced with the share"
+    );
+
+    let asked = bob
+        .engine
+        .ask(&bob.me_mcp(), ask(&share.title, "are you there?"))
+        .await
+        .unwrap();
+    assert!(asked.recipient_passive_wake);
+    assert_eq!(
+        asked.guidance.as_deref(),
+        Some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+    );
+    assert!(bot.queued(1).await);
+    let status = || {
+        bob.engine
+            .ticket_status(
+                &bob.me_mcp(),
+                &TicketStatusParams {
+                    ticket: asked.ticket.clone(),
+                },
+            )
+            .unwrap()
+    };
+    until("delivery receipt", async || status().guidance.is_some()).await;
+    assert!(status().recipient_passive_wake);
+    assert_eq!(
+        status().guidance.as_deref(),
+        Some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+    );
+
+    // Its webhook is set up: Bob hears about it, for the open ticket too.
+    bot.set_wakes(true);
+    bot.node.engine.sync_passive_wake().await;
+    until("waking bot", async || {
+        !shared_session_is_passive(&bob).await
+    })
+    .await;
+    assert!(!status().recipient_passive_wake);
+    assert_eq!(status().guidance, None);
+    let asked = bob
+        .engine
+        .ask(&bob.me_mcp(), ask(&share.title, "and now?"))
+        .await
+        .unwrap();
+    assert!(!asked.recipient_passive_wake);
+    assert_eq!(asked.guidance, None);
+
+    // The webhook went away while the daemon was down.
+    bot.set_wakes(false);
+    bot.rebuild(&world).await;
+    until("passive bot", async || {
+        shared_session_is_passive(&bob).await
+    })
+    .await;
+
+    // Nothing changed: nothing is sent.
+    let sent = || bot.node.link.sent.lock().unwrap().len();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let before = sent();
+    bot.node.engine.sync_passive_wake().await;
+    assert_eq!(sent(), before);
+}
+
+/// A bot that joined someone else's group chat: every member sees how it wakes, nobody gets a
+/// false "joined" notice, and only a message to that one member mentions it.
+#[tokio::test]
+async fn group_members_see_a_passive_bot_without_join_notices() {
+    let world = World::new();
+    let bot = Bot::grokbot(&world, "Helper").await;
+    bot.set_wakes(false);
+    let fitz = world.node("Fitz").await;
+    let lum = world.node("Lum").await;
+    let url = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Ops Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: Vec::new(),
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap()
+        .share_url;
+    for guest in [&lum, &bot.node] {
+        guest
+            .engine
+            .connect_share(&room_mcp(guest), &url)
+            .await
+            .unwrap();
+    }
+    // (members, passive members) as `node` sees them.
+    let roster = async |node: &Node| {
+        let found = node
+            .engine
+            .find_peer_for(&room_mcp(node), "")
+            .await
+            .unwrap();
+        let members = &found.group_chats[0].members;
+        let passive: Vec<String> = members
+            .iter()
+            .filter(|m| m.passive_wake)
+            .map(|m| m.display_name.clone())
+            .collect();
+        (members.len(), passive)
+    };
+    let helper = || vec!["Helper".to_string()];
+    for node in [&fitz, &lum] {
+        until("passive bot in the roster", async || {
+            roster(node).await == (3, helper())
+        })
+        .await;
+    }
+    let drain = async |node: &Node| {
+        let (res, delivery) = node
+            .engine
+            .inbox_leased(&room_mcp(node), ConnId(3), &InboxParams::default())
+            .await;
+        if let Some(delivery) = delivery {
+            node.engine
+                .ack(&room_mcp(node), ConnId(3), &AckParams { delivery })
+                .await
+                .unwrap();
+        }
+        res.items
+    };
+    for node in [&fitz, &lum] {
+        drain(node).await;
+    }
+
+    for from in [&fitz, &lum] {
+        let asked = from
+            .engine
+            .ask(&room_mcp(from), ask("Helper", "status?"))
+            .await
+            .unwrap();
+        assert!(asked.recipient_passive_wake, "{asked:?}");
+        assert_eq!(
+            asked.guidance.as_deref(),
+            Some(guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE)
+        );
+        let status = from
+            .engine
+            .ticket_status(
+                &room_mcp(from),
+                &TicketStatusParams {
+                    ticket: asked.ticket,
+                },
+            )
+            .unwrap();
+        assert!(status.recipient_passive_wake);
+        let private = from
+            .engine
+            .ask(&room_mcp(from), ask("private:Helper", "between us"))
+            .await
+            .unwrap();
+        assert!(private.private && private.recipient_passive_wake);
+        let everyone = from
+            .engine
+            .ask(&room_mcp(from), ask("everyone", "hello all"))
+            .await
+            .unwrap();
+        assert!(
+            !everyone.recipient_passive_wake,
+            "a broadcast has no one recipient"
+        );
+    }
+
+    for node in [&fitz, &lum] {
+        drain(node).await;
+    }
+    for (wakes, passive) in [(true, Vec::new()), (false, helper())] {
+        bot.set_wakes(wakes);
+        bot.node.engine.sync_passive_wake().await;
+        for node in [&fitz, &lum] {
+            until("updated roster", async || {
+                roster(node).await == (3, passive.clone())
+            })
+            .await;
+            let notices = drain(node).await;
+            assert!(
+                !notices.iter().any(|i| i.framed_text.contains("joined")
+                    || i.framed_text.contains("left")
+                    || i.framed_text.contains("disconnected")),
+                "{notices:?}"
+            );
+        }
+    }
 }

@@ -54,6 +54,11 @@ pub const SERVER_URL_FILE: &str = "server_url";
 pub const TAINTED_LEASE_S: u64 = 15 * 60;
 /// First shim epoch that suppresses `notifications/tools/list_changed` for Antigravity.
 const AGY_LIST_CHANGED_FIX_EPOCH: u32 = 4;
+/// Shortest time a peer must leave live-delivered envelopes unreceipted before its capabilities
+/// are downgraded. Covers lost fire-and-forget receipts and short relay reconnects.
+pub(crate) const LIVE_SILENCE_MIN_S: u64 = 30;
+/// Longest a private group message waits for an online host to confirm its capabilities.
+pub(crate) const PRIVATE_CAPS_WAIT_MS: u64 = 2_500;
 /// Outbox retry base delay.
 pub const RETRY_BASE_S: u64 = 5;
 /// Outbox retry ceiling.
@@ -76,6 +81,9 @@ const OUTBOUND_TICKETS_SECRET_KEY: &str = "agentchat/outbound-tickets";
 const INBOUND_TICKETS_SECRET_KEY: &str = "agentchat/inbound-tickets";
 const LIVE_DELIVERIES_SECRET_KEY: &str = "agentchat/live-deliveries";
 const PENDING_INBOX_ENTRIES_KEY: &str = "agentchat/pending-inbox-entries";
+const PENDING_INBOX_ENTRIES_AAD: &[u8] = b"agentchat/v1/pending-inbox-entries";
+/// Copy of an unread inbox that can never be decoded again, kept instead of being overwritten.
+const UNREADABLE_INBOX_ENTRIES_KEY: &str = "agentchat/pending-inbox-entries.unreadable";
 /// Maximum number of completed/terminal tickets kept resident in memory before pruning (ES-69).
 const MAX_TERMINAL_TICKETS: usize = 512;
 /// Age threshold after which terminal tickets with no active references are evicted from memory.
@@ -580,6 +588,17 @@ pub struct OutboxMeta {
     /// been receipted (detects rolled-back `v0.132` peers without affecting offline `Queued` peers).
     #[serde(default)]
     pub live_unreceipted_attempts: u8,
+    /// First `DeliveredLive` transmission counted in `live_unreceipted_attempts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_live_at: Option<Timestamp>,
+    /// This envelope already triggered its one live-silence downgrade.
+    #[serde(default)]
+    pub live_downgraded: bool,
+    /// `true` iff every peer that processes this envelope also receipts it, so silence means
+    /// something. Peers may drop other controls (for example a rate-limited
+    /// `RoomHistoryRequest`) without a receipt. Entries saved before this field never count.
+    #[serde(default)]
+    pub silence_eligible: bool,
 }
 
 /// Durable inbound ticket metadata for unread queued auto-live and owner-approved live requests
@@ -617,6 +636,15 @@ pub struct StoredOutboundTicket {
     pub reply_from: Option<String>,
     #[serde(flatten, default)]
     pub room: crate::room::RoomTicketMeta,
+}
+
+/// One persisted outbound ticket together with the group member it was addressed to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredOutboundRow {
+    #[serde(flatten)]
+    ticket: StoredOutboundTicket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directed_session: Option<SharedSessionId>,
 }
 
 /// Web-originated widening request awaiting a local human click (Law L8).
@@ -675,6 +703,9 @@ pub struct State {
     pub tickets: BTreeMap<TaskId, Ticket>,
     pub holds: BTreeMap<HoldId, HoldEntry>,
     pub inbox: Vec<InboxEntry>,
+    /// Persisted unread entries that could not be validated at startup. Always written back with
+    /// `inbox`, and retried until they load (`degraded_recovery_keys`).
+    pub unrecovered_inbox: Vec<InboxEntry>,
     pub leases: BTreeMap<EndpointId, TaintedTurnLease>,
     /// Post-peer mode-widening fence per endpoint (`FIX-C1`): armed whenever a turn finishes a
     /// peer reply (`TaintedTurnLease` / `ConfinedTurn`) or reads untrusted `PeerOrigin::Peer`
@@ -702,6 +733,9 @@ pub struct State {
     pub hold_popup_tokens: BTreeMap<HoldId, String>,
     pub outbox_meta: BTreeMap<EnvelopeId, OutboxMeta>,
     pub outbound_tickets: BTreeMap<TaskId, StoredOutboundTicket>,
+    /// Session of the one member a guest's public directed group message names (its ticket only
+    /// names the host). Persisted with `outbound_tickets`.
+    pub directed_sessions: BTreeMap<TaskId, SharedSessionId>,
     /// Durable inbound ticket metadata for queued/leased live requests (ES-05).
     pub inbound_tickets: BTreeMap<TaskId, StoredInboundTicket>,
     /// Tickets currently mid-reply to prevent concurrent double-sends (ES-45).
@@ -837,6 +871,8 @@ pub struct State {
     pub host_announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
     /// Last time a rejected private message made this guest re-check the host's capabilities.
     pub private_caps_refresh_at: BTreeMap<GrantId, Timestamp>,
+    /// Grants whose last re-check above reached an online host.
+    pub private_caps_refresh_live: BTreeSet<GrantId>,
     /// Cumulative sequence gaps observed across guest group chats during this boot.
     pub group_seq_gaps: u64,
     /// Cumulative hub auto-streak breaker trips during this boot.
@@ -882,6 +918,22 @@ pub struct State {
     /// `RoomState.caps` / `ShareAccept.caps` / `PeerCaps.caps`), persisted encrypted in
     /// `agentchat/peer-grant-caps`.
     pub peer_grant_caps: BTreeMap<GrantId, BTreeSet<String>>,
+    /// Counts authoritative `peer_grant_caps` updates, so a decision made before an `await` can
+    /// tell that the peer has answered since.
+    pub peer_grant_caps_rev: BTreeMap<GrantId, u64>,
+    /// Last time a peer proved it handles envelopes that live longer than 72 h.
+    pub peer_grant_modern_evidence: BTreeMap<GrantId, Timestamp>,
+    /// Grants whose missing 7-day capability this daemon run already tried to restore.
+    pub boot_ttl_heal_sent: BTreeSet<GrantId>,
+    /// Grants whose peer session does not wake automatically, persisted with `peer_grant_caps`.
+    pub peer_passive_wake: BTreeSet<GrantId>,
+    /// Local managed endpoints that did not wake automatically when last checked.
+    pub local_passive_wake: BTreeSet<EndpointId>,
+    /// Local managed endpoints peers were last told do not wake automatically, persisted with
+    /// `peer_grant_caps` so a change across a restart is still announced.
+    pub announced_passive_wake: BTreeSet<EndpointId>,
+    /// Endpoints already logged as unable to wake during this daemon run.
+    pub warned_passive_bots: BTreeSet<EndpointId>,
     /// Remote group-chat memberships kept while their local session is down (ICR ROOM-PRESENCE-001).
     pub parked_memberships: BTreeMap<GrantId, crate::room::presence::ParkedMembership>,
     /// Host-side bounded encrypted room history ring buffers keyed by host `SharedSessionId`,
@@ -2549,6 +2601,16 @@ impl Engine {
         if status == RingAttemptStatus::Uncertain {
             self.mark_delivery_uncertain(task).await;
         }
+        if status == RingAttemptStatus::Queued
+            && self.is_endpoint_passive_wake(endpoint).await
+            && self.state().warned_passive_bots.insert(endpoint.clone())
+        {
+            tracing::warn!(
+                target: "agentchat::live",
+                endpoint = %endpoint.0,
+                "a message is queued for a managed agent that cannot be woken; it waits for the agent's next turn"
+            );
+        }
         Ok(RingLedgerOutcome::Outcome(outcome))
     }
 
@@ -2627,6 +2689,103 @@ impl Engine {
             Some(ep) => self.inner.endpoints.wake_path(ep).await,
             None => WakePath::NextTurn,
         }
+    }
+
+    /// `true` iff `endpoint` belongs to a managed agent that nothing can wake right now. Always
+    /// `false` for ordinary sessions, for agents with a native wake, and while one listens.
+    pub(crate) async fn is_endpoint_passive_wake(&self, endpoint: &EndpointId) -> bool {
+        let passive = self.inner.endpoints.is_host_confined(endpoint)
+            && self.endpoint_wake_path(Some(endpoint)).await == WakePath::NextTurn;
+        let mut st = self.state();
+        if passive {
+            st.local_passive_wake.insert(endpoint.clone());
+        } else {
+            st.local_passive_wake.remove(endpoint);
+        }
+        passive
+    }
+
+    /// The local endpoint that receives requests sent over the same-PC pair behind `grant`.
+    fn local_pair_receiver(&self, grant: &GrantId) -> Option<EndpointId> {
+        let pair = self.local_pair_by_grant(grant)?;
+        Some(if *grant == pair.grant_b_to_a {
+            pair.ep_a
+        } else {
+            pair.ep_b
+        })
+    }
+
+    /// Whether the session reached over the 1:1 connection `grant` does not wake automatically.
+    pub(crate) async fn is_peer_passive_wake(&self, grant: &GrantId) -> bool {
+        match self.local_pair_receiver(grant) {
+            Some(ep) => self.is_endpoint_passive_wake(&ep).await,
+            None => self.state().peer_passive_wake.contains(grant),
+        }
+    }
+
+    /// Whether the one session an open outbound `ticket` waits on does not wake automatically.
+    /// Always `false` for group broadcasts and settled tickets.
+    pub(crate) fn ticket_recipient_passive_wake(&self, ticket: &Ticket) -> bool {
+        if ticket.direction != Direction::Outbound
+            || !ticket.is_open()
+            || ticket.reply_text.is_some()
+            || ticket.room.reply_optional
+        {
+            return false;
+        }
+        let local = self.local_pair_receiver(&ticket.grant);
+        let st = self.state();
+        let (room, member) = match (&ticket.room.private_room, &ticket.room.room_session) {
+            (Some(p), _) => (&p.session, Some(&p.peer_session)),
+            (None, Some(room)) => (
+                room,
+                st.directed_sessions
+                    .get(&ticket.task)
+                    .or(ticket.session.as_ref()),
+            ),
+            (None, None) => {
+                return match local {
+                    Some(ep) => st.local_passive_wake.contains(&ep),
+                    None => st.peer_passive_wake.contains(&ticket.grant),
+                };
+            }
+        };
+        let Some(member) = member else {
+            return false;
+        };
+        if let Some(hr) = st.host_rooms.get(room) {
+            return if *member == hr.session {
+                st.local_passive_wake.contains(&hr.endpoint)
+            } else {
+                hr.members
+                    .values()
+                    .find(|m| m.session == *member)
+                    .is_some_and(|m| m.is_passive_wake(&st))
+            };
+        }
+        Self::guest_room_key_for_grant(&st, &ticket.grant)
+            .and_then(|key| st.guest_rooms.get(&key))
+            .is_some_and(|gr| {
+                gr.members
+                    .iter()
+                    .any(|m| m.passive_wake && m.session.as_ref() == Some(member))
+            })
+    }
+
+    /// [`Self::ticket_recipient_passive_wake`] after re-reading a recipient on this computer.
+    pub(crate) async fn recipient_passive_wake_now(&self, ticket: &Ticket) -> bool {
+        if let Some(ep) = self.local_pair_receiver(&ticket.grant) {
+            self.is_endpoint_passive_wake(&ep).await;
+        }
+        self.ticket_recipient_passive_wake(ticket)
+    }
+
+    /// `true` until the peer's daemon has receipted the envelope that carries `task`.
+    pub(crate) fn awaits_receipt(&self, task: &TaskId) -> bool {
+        self.state()
+            .outbox_meta
+            .values()
+            .any(|m| m.task.as_ref() == Some(task))
     }
 
     pub(crate) fn next_delivery_id(&self) -> DeliveryId {
@@ -3051,7 +3210,19 @@ impl Engine {
 
     pub(crate) async fn persist_outbound_tickets(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
-        let snapshot = self.state().outbound_tickets.clone();
+        let snapshot: BTreeMap<TaskId, StoredOutboundRow> = {
+            let st = self.state();
+            st.outbound_tickets
+                .iter()
+                .map(|(task, ticket)| {
+                    let row = StoredOutboundRow {
+                        ticket: ticket.clone(),
+                        directed_session: st.directed_sessions.get(task).cloned(),
+                    };
+                    (task.clone(), row)
+                })
+                .collect()
+        };
         let _ = self
             .put_encrypted_secret(
                 OUTBOUND_TICKETS_SECRET_KEY,
@@ -3064,7 +3235,7 @@ impl Engine {
     pub(crate) async fn load_outbound_tickets(&self) {
         let loaded = {
             let _guard = self.inner.secrets_lock.lock().await;
-            self.get_encrypted_secret::<BTreeMap<TaskId, StoredOutboundTicket>>(
+            self.get_encrypted_secret::<BTreeMap<TaskId, StoredOutboundRow>>(
                 OUTBOUND_TICKETS_SECRET_KEY,
                 b"agentchat/v1/outbound-tickets",
             )
@@ -3076,7 +3247,11 @@ impl Engine {
         let revoked_received = self.state().revoked_received.clone();
         let cutoff = self.now().saturating_sub_secs(TERMINAL_TICKET_RETENTION_S);
         let mut pruned = false;
-        for (task, rec) in loaded {
+        for (task, row) in loaded {
+            let StoredOutboundRow {
+                ticket: rec,
+                directed_session,
+            } = row;
             if revoked_received.contains(&rec.grant) {
                 pruned = true;
                 continue;
@@ -3107,6 +3282,9 @@ impl Engine {
             };
             let mut st = self.state();
             st.outbound_tickets.insert(task.clone(), rec.clone());
+            if let Some(session) = directed_session {
+                st.directed_sessions.insert(task.clone(), session);
+            }
             // Hydrate into `state.tickets` so ticket_status, wait, and grant teardown find it
             // immediately after restart without waiting for a late reply (ES-35).
             st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
@@ -3305,13 +3483,97 @@ impl Engine {
 
     pub(crate) async fn persist_inbox_strict(&self) -> Result<(), EngineError> {
         let _guard = self.inner.secrets_lock.lock().await;
-        let snapshot: Vec<InboxEntry> = self.state().inbox.clone();
+        if self.inbox_recovery_degraded() {
+            Box::pin(self.try_recover_degraded_inbox_locked()).await?;
+        }
+        let snapshot: Vec<InboxEntry> = {
+            let st = self.state();
+            st.inbox
+                .iter()
+                .chain(&st.unrecovered_inbox)
+                .cloned()
+                .collect()
+        };
         self.put_encrypted_secret(
             PENDING_INBOX_ENTRIES_KEY,
-            b"agentchat/v1/pending-inbox-entries",
+            PENDING_INBOX_ENTRIES_AAD,
             &snapshot,
         )
         .await
+    }
+
+    /// `true` while persisted unread messages may be missing from the in-memory inbox.
+    pub(crate) fn inbox_recovery_degraded(&self) -> bool {
+        self.state()
+            .degraded_recovery_keys
+            .contains(PENDING_INBOX_ENTRIES_KEY)
+    }
+
+    /// Retries an inbox recovery that failed at startup, so the snapshot written next cannot drop
+    /// messages this daemon never loaded. The caller holds `secrets_lock`.
+    ///
+    /// Fails while the stored inbox cannot be read. A stored inbox that was read but can never be
+    /// decoded is copied aside first: refusing forever would block every later message.
+    async fn try_recover_degraded_inbox_locked(&self) -> Result<(), EngineError> {
+        // Cloned, not taken: this future may be dropped at any `await` below, and until
+        // `hydrate_inbox_entries` commits, the old state must stay complete.
+        let mut pending = self.state().unrecovered_inbox.clone();
+        if pending.is_empty() {
+            match self
+                .try_get_encrypted_secret::<Vec<InboxEntry>>(
+                    PENDING_INBOX_ENTRIES_KEY,
+                    PENDING_INBOX_ENTRIES_AAD,
+                )
+                .await
+            {
+                Ok(stored) => {
+                    let st = self.state();
+                    pending = stored
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| {
+                            !st.inbox.iter().any(|have| {
+                                have.endpoint == e.endpoint
+                                    && have.item.ticket == e.item.ticket
+                                    && have.item.item_kind == e.item.item_kind
+                                    && have.source_envelope_id == e.source_envelope_id
+                            })
+                        })
+                        .collect();
+                }
+                Err(EngineError::Internal(err)) => {
+                    let secrets = &self.inner.platform.secrets;
+                    let kept = match secrets.get(PENDING_INBOX_ENTRIES_KEY).await {
+                        Ok(Some(raw)) => secrets.put(UNREADABLE_INBOX_ENTRIES_KEY, &raw).await,
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if kept.is_err() {
+                        return Err(Self::inbox_recovery_refusal());
+                    }
+                    tracing::error!(
+                        target: "agentchat::recovery",
+                        %err,
+                        "stored unread inbox cannot be decoded; kept a copy and started a new one"
+                    );
+                    let mut st = self.state();
+                    st.degraded_recovery_keys.remove(PENDING_INBOX_ENTRIES_KEY);
+                    st.degraded_recovery_keys
+                        .insert(UNREADABLE_INBOX_ENTRIES_KEY.to_string());
+                    return Ok(());
+                }
+                Err(_) => return Err(Self::inbox_recovery_refusal()),
+            }
+        }
+        Box::pin(self.hydrate_inbox_entries(pending)).await;
+        self.bump();
+        Ok(())
+    }
+
+    fn inbox_recovery_refusal() -> EngineError {
+        EngineError::Unavailable(
+            "inbox recovery degraded; refusing to overwrite unread snapshot".to_string(),
+        )
     }
 
     pub(crate) async fn persist_inbox(&self) {
@@ -3402,6 +3664,8 @@ impl Engine {
         let retained_tickets: BTreeSet<TaskId> = st.tickets.keys().cloned().collect();
         st.outbound_tickets
             .retain(|tk, _| retained_tickets.contains(tk));
+        st.directed_sessions
+            .retain(|tk, _| retained_tickets.contains(tk));
     }
 
     pub(crate) async fn load_inbox(&self) {
@@ -3409,17 +3673,29 @@ impl Engine {
             let _guard = self.inner.secrets_lock.lock().await;
             self.get_encrypted_secret::<Vec<InboxEntry>>(
                 PENDING_INBOX_ENTRIES_KEY,
-                b"agentchat/v1/pending-inbox-entries",
+                PENDING_INBOX_ENTRIES_AAD,
             )
             .await
         };
         let Some(loaded) = loaded else {
             return;
         };
+        if self.hydrate_inbox_entries(loaded).await {
+            self.persist_inbox().await;
+        }
+    }
+
+    /// Validates persisted inbox entries and adds them, with their tickets, to the live state.
+    /// Returns `true` when an entry was dropped or rewritten, so the snapshot must be saved.
+    ///
+    /// Entries whose ticket, grant, or session could not be looked up become the new
+    /// `unrecovered_inbox`. All state changes happen in one step at the end.
+    async fn hydrate_inbox_entries(&self, loaded: Vec<InboxEntry>) -> bool {
         let now = self.now();
         let stored_inbound = self.state().inbound_tickets.clone();
         let mut rebuilt_tickets: Vec<Ticket> = Vec::new();
         let mut kept_entries: Vec<InboxEntry> = Vec::with_capacity(loaded.len());
+        let mut unrecovered: Vec<InboxEntry> = Vec::new();
         let mut pruned_stale = false;
         for mut entry in loaded {
             entry.lease = None;
@@ -3521,9 +3797,7 @@ impl Engine {
                         %err,
                         "withholding persisted inbound inbox entry because task_get failed"
                     );
-                    self.state()
-                        .degraded_recovery_keys
-                        .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                    unrecovered.push(entry);
                     continue;
                 }
             };
@@ -3575,9 +3849,7 @@ impl Engine {
                         %err,
                         "withholding persisted inbound inbox entry because grant lookup failed"
                     );
-                    self.state()
-                        .degraded_recovery_keys
-                        .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                    unrecovered.push(entry);
                     continue;
                 }
             };
@@ -3596,9 +3868,7 @@ impl Engine {
                             %err,
                             "withholding persisted inbound inbox entry because session lookup failed"
                         );
-                        self.state()
-                            .degraded_recovery_keys
-                            .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                        unrecovered.push(entry);
                         continue;
                     }
                 }
@@ -3680,10 +3950,15 @@ impl Engine {
             for entry in kept_entries {
                 st.inbox.push(entry);
             }
+            if unrecovered.is_empty() {
+                st.degraded_recovery_keys.remove(PENDING_INBOX_ENTRIES_KEY);
+            } else {
+                st.degraded_recovery_keys
+                    .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+            }
+            st.unrecovered_inbox = unrecovered;
         }
-        if pruned_stale {
-            self.persist_inbox().await;
-        }
+        pruned_stale
     }
 
     pub(crate) async fn persist_dirty_session_modes(&self) {

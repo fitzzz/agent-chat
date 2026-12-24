@@ -150,6 +150,31 @@ pub const INBOX_DISCONNECTED_GUIDANCE: &str = "Warning: this session is no longe
 /// group room, or pending ticket.
 pub const INBOX_NOT_CONNECTED_GUIDANCE: &str = "This session is not currently connected to any Agent Chat share or group room. Call `connect` with a share link or `share_session` to connect, or `find_peer` to check available peers.";
 
+/// `InboxResult.guidance` when unread messages wait behind an open peer turn.
+pub const INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE: &str = "Message(s) are waiting behind a request you are still answering. Reply to the open request (or check `status`), then call `inbox` again.";
+
+/// `InboxResult.guidance` when unread messages wait for verified live confinement.
+pub const INBOX_WITHHELD_CONFINEMENT_GUIDANCE: &str = "Message(s) are waiting, but live session confinement is not verified yet. Wait for session/hook initialization or run `agentchat doctor`, then call `inbox` again.";
+
+/// `InboxResult.guidance` when unread messages wait because the owner paused Agent Chat.
+pub const INBOX_WITHHELD_PAUSED_GUIDANCE: &str = "Message(s) are waiting, but Agent Chat is currently paused on this computer. Unpause Agent Chat, then call `inbox` again.";
+
+/// `InboxResult.guidance` when another connection of the same session is reading the messages.
+pub const INBOX_WITHHELD_LEASED_GUIDANCE: &str = "Message(s) are currently being read by another connection for this session. Retry `inbox` shortly.";
+
+/// `InboxResult.guidance` when unread messages need the owner first.
+pub const INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE: &str = "Message(s) for this session are waiting for your user's review or approval before they can be released.";
+
+/// `InboxResult.guidance` when the unread inbox could not be fully read at daemon startup.
+pub const INBOX_RECOVERY_DEGRADED_GUIDANCE: &str = "Warning: unread inbox recovery hit a storage error at startup, so some queued messages may be temporarily withheld. Check `agentchat doctor` and daemon logs.";
+
+/// `InboxResult.guidance` for an MCP connection that is not bound to any session.
+pub const INBOX_UNBOUND_SHIM_GUIDANCE: &str = "This MCP connection is not bound to an active agent session. Restart the Agent Chat MCP server and verify its configuration.";
+
+/// `AskResult.guidance` / `TicketStatusResult.guidance` while the one addressed session does not
+/// wake automatically. Failure, offline-host, and recipient-away guidance take precedence.
+pub const RECIPIENT_PASSIVE_WAKE_GUIDANCE: &str = "Delivered to the recipient's inbox. That session does not wake automatically and will read this on its next turn. Do not wait indefinitely; let your user know if this is urgent.";
+
 /// Prompt-hook notice shown during the user's own turn when a teammate's request is waiting (ICR
 /// HUMAN-TURN-DEFER-001). It names no peer: peer text must never enter an unconfined turn.
 pub const HUMAN_TURN_HOOK_DEFER_NOTICE: &str = "[agent-chat] A teammate sent a message; it will open automatically in its own turn after you finish your user's current request. Do not call inbox now unless your user explicitly asked to read it in this turn.";
@@ -180,7 +205,7 @@ pub const TOOL_DESC_CLOSE_SESSION: &str = "Close THIS session's active Agent Cha
 
 pub const TOOL_DESC_CONNECT: &str = "Open a share link from another connected agent session (your user's own session or a teammate's) and connect THIS session back to theirs, so both sides can message each other directly with no second link. When multiple people open the same link, everyone joins one shared group chat and `connect` returns the connected owner roster. Messages default to everyone in the group; `ask` can also message one member privately. Pass the full `https://.../s/...#v=1&k=...` URL.";
 
-pub const TOOL_DESC_FIND_PEER: &str = "Find connected agent sessions (your user's own sessions or teammates'), active group chats with their connected member rosters, linked computers, and accepted shared sessions by name, handle, computer name, or session title. Pass an empty query \"\" to list all known sessions, group chats, and devices. Group rosters report whether private 1-member messages are available.";
+pub const TOOL_DESC_FIND_PEER: &str = "Find connected agent sessions (your user's own sessions or teammates'), active group chats with their connected member rosters, linked computers, and accepted shared sessions by name, handle, computer name, or session title. Pass an empty query \"\" to list all known sessions, group chats, and devices. Group rosters report whether private 1-member messages are available. Note: `online: true` means the computer is reachable; `passive_wake: true` on a session or member means that session does not wake automatically and reads messages on its next turn.";
 
 /// Calm one-time `DaemonNotice` body emitted when a connected MCP shim is below
 /// `min_required_shim_epoch` (Invariant U7, behind human gate H-011).
@@ -392,6 +417,14 @@ pub fn guidance_rev() -> String {
         UNBOUND_INBOX_GUIDANCE,
         INBOX_DISCONNECTED_GUIDANCE,
         INBOX_NOT_CONNECTED_GUIDANCE,
+        INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+        INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
+        INBOX_WITHHELD_PAUSED_GUIDANCE,
+        INBOX_WITHHELD_LEASED_GUIDANCE,
+        INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE,
+        INBOX_RECOVERY_DEGRADED_GUIDANCE,
+        INBOX_UNBOUND_SHIM_GUIDANCE,
+        RECIPIENT_PASSIVE_WAKE_GUIDANCE,
         HUMAN_TURN_HOOK_DEFER_NOTICE,
         INBOX_DEFERRED_HUMAN_TURN_GUIDANCE,
         INBOX_NOW_CONFINED_GUIDANCE,
@@ -517,6 +550,35 @@ mod tests {
             ("UNBOUND_INBOX_GUIDANCE", UNBOUND_INBOX_GUIDANCE),
             ("INBOX_DISCONNECTED_GUIDANCE", INBOX_DISCONNECTED_GUIDANCE),
             ("INBOX_NOT_CONNECTED_GUIDANCE", INBOX_NOT_CONNECTED_GUIDANCE),
+            (
+                "INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE",
+                INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            ),
+            (
+                "INBOX_WITHHELD_CONFINEMENT_GUIDANCE",
+                INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
+            ),
+            (
+                "INBOX_WITHHELD_PAUSED_GUIDANCE",
+                INBOX_WITHHELD_PAUSED_GUIDANCE,
+            ),
+            (
+                "INBOX_WITHHELD_LEASED_GUIDANCE",
+                INBOX_WITHHELD_LEASED_GUIDANCE,
+            ),
+            (
+                "INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE",
+                INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE,
+            ),
+            (
+                "INBOX_RECOVERY_DEGRADED_GUIDANCE",
+                INBOX_RECOVERY_DEGRADED_GUIDANCE,
+            ),
+            ("INBOX_UNBOUND_SHIM_GUIDANCE", INBOX_UNBOUND_SHIM_GUIDANCE),
+            (
+                "RECIPIENT_PASSIVE_WAKE_GUIDANCE",
+                RECIPIENT_PASSIVE_WAKE_GUIDANCE,
+            ),
             ("HUMAN_TURN_HOOK_DEFER_NOTICE", HUMAN_TURN_HOOK_DEFER_NOTICE),
             (
                 "INBOX_DEFERRED_HUMAN_TURN_GUIDANCE",
@@ -645,6 +707,27 @@ mod tests {
         assert!(TOOL_DESC_INBOX.starts_with(TOOL_DESC_INBOX_LEGACY));
         assert!(TOOL_DESC_INBOX.contains("now=true"));
         assert!(!TOOL_DESC_INBOX_LEGACY.contains("now=true"));
+    }
+
+    #[test]
+    fn withheld_and_passive_wake_guidance_is_harness_neutral() {
+        assert!(TOOL_DESC_FIND_PEER.contains("`passive_wake: true`"));
+        for text in [
+            INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
+            INBOX_WITHHELD_PAUSED_GUIDANCE,
+            INBOX_WITHHELD_LEASED_GUIDANCE,
+            INBOX_WITHHELD_HELD_FOR_OWNER_GUIDANCE,
+            INBOX_RECOVERY_DEGRADED_GUIDANCE,
+            INBOX_UNBOUND_SHIM_GUIDANCE,
+            RECIPIENT_PASSIVE_WAKE_GUIDANCE,
+            TOOL_DESC_FIND_PEER,
+        ] {
+            let lower = text.to_lowercase();
+            for word in ["grok", "webhook", "bot", "container"] {
+                assert!(!lower.contains(word), "{word}: {text}");
+            }
+        }
     }
 
     #[test]

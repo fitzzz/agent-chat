@@ -180,6 +180,10 @@
             "grant": {
               "$ref": "#/$defs/GrantId"
             },
+            "passive_wake": {
+              "description": "The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
+            },
             "proof": {
               "$ref": "#/$defs/B64"
             },
@@ -243,6 +247,10 @@
             },
             "grantee_session_title": {
               "type": "string"
+            },
+            "passive_wake": {
+              "description": "The grantee's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
             },
             "proof": {
               "$ref": "#/$defs/B64"
@@ -471,6 +479,10 @@
             },
             "grant": {
               "$ref": "#/$defs/GrantId"
+            },
+            "passive_wake": {
+              "description": "The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
             }
           },
           "required": [
@@ -790,6 +802,10 @@
         },
         "participant": {
           "$ref": "#/$defs/ParticipantId"
+        },
+        "passive_wake": {
+          "description": "`true` iff this member's session does not wake automatically and reads messages only on\nits next turn. Absent for every session that wakes, and from daemons that predate it.",
+          "type": "boolean"
         },
         "private_capable": {
           "description": "`true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).",

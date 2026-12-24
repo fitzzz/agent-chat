@@ -1,6 +1,8 @@
 //! `doctor` self-check: audit hash-chain integrity, unresolved ring attempts, tampered holds,
 //! secret-store health, sandbox strength, and answerer readiness — content-free.
 
+use std::collections::BTreeSet;
+
 use agentchat_platform_api::{RuntimeProfile, SandboxStrength, SecretStoreStatus};
 use agentchat_ports::{Readiness, StoreError};
 use agentchat_protocol::AnsweringMode;
@@ -41,12 +43,44 @@ pub struct DoctorReport {
     /// Cumulative hub auto-streak breaker trips during this boot.
     #[serde(default)]
     pub group_breaker_trips: u64,
+    /// Unread messages waiting in inboxes that a read by their agent could not release now.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub withheld_inbox_count: u32,
+    /// Connected `agentchat-mcp` processes that are not bound to any session.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unbound_shims: u32,
     /// Present only in a managed container, so ordinary reports keep their exact shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_profile: Option<String>,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 impl Engine {
+    /// Unread messages, across all sessions, that a read by their agent could not release now.
+    fn withheld_inbox_count(&self) -> u32 {
+        let endpoints: BTreeSet<_> = self
+            .state()
+            .inbox
+            .iter()
+            .filter_map(|e| e.endpoint.clone())
+            .collect();
+        let now = self.now();
+        endpoints
+            .iter()
+            .map(|ep| {
+                let guard_admits_live = self.guard_status(ep).admits_live();
+                self.state().blocked_inbox_count(ep, now, guard_admits_live)
+            })
+            .fold(0, u32::saturating_add)
+    }
+
     /// Runs every self-check and returns a content-free report.
     pub async fn doctor(&self) -> DoctorReport {
         let mut problems = Vec::new();
@@ -154,6 +188,15 @@ impl Engine {
             group_legacy_members,
             group_seq_gaps,
             group_breaker_trips,
+            withheld_inbox_count: self.withheld_inbox_count(),
+            unbound_shims: u32::try_from(
+                self.state()
+                    .connected_shims
+                    .values()
+                    .filter(|shim| shim.endpoint.is_none())
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
             runtime_profile: match self.inner.platform.caps.runtime_profile {
                 RuntimeProfile::Standard => None,
                 RuntimeProfile::Grokbot => Some("grokbot".to_string()),

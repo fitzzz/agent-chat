@@ -745,6 +745,7 @@ async fn owner_sends_rate_limited_grant_revoked_on_revoked_session_connect_and_s
             grantee_runs_in: "Claude Code".into(),
             proof: B64(vec![0u8; 32]),
             caps: vec!["room_v1".into()],
+            passive_wake: false,
         }),
     };
     let sealed = seal_for_test(&bob, &alice, &share.grant, &connect_body, w.clock.now());

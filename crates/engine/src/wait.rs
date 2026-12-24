@@ -28,7 +28,6 @@ use crate::ask::{HumanTurnGate, LeasedBatch, WaitGuard, preambles_for_items, pre
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
 use crate::human_turn::is_deferrable;
 use crate::live::{LiveBatchState, live_entry_visible};
-use crate::room::private::private_failure_guidance;
 
 /// Legacy `DoorbellKind` variants known to `v0.116`/`v0.117` shims before `doorbell_fallback_v1`
 /// negotiation (Invariant U3). Any future post-v0.117 variant MUST stay outside this set so
@@ -291,10 +290,8 @@ impl Engine {
                         };
                     let (room, to, participants) = self.room_meta_for_ticket(&t);
                     let private = t.room.is_private();
-                    let guidance = (private && t.reply_text.is_none())
-                        .then(|| private_failure_guidance(t.state, t.reason))
-                        .flatten()
-                        .map(str::to_string);
+                    let recipient_passive_wake = self.ticket_recipient_passive_wake(&t);
+                    let guidance = self.ticket_status_guidance(&t, recipient_passive_wake);
                     // Law L6 (ES-36, ES-63): never leak reply text or peer-authored provenance
                     // to prompt-authority channels/hooks.
                     let reply_text = (params.kind == ListenerKind::ToolResult)
@@ -325,6 +322,7 @@ impl Engine {
                         to,
                         participants,
                         private,
+                        recipient_passive_wake,
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((

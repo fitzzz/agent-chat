@@ -327,6 +327,9 @@ impl Engine {
             let outcome = self
                 .handle_control(&opened, &body, control.clone(), sender_pinned)
                 .await;
+            if outcome == InboundOutcome::Processed && sender_pinned {
+                Box::pin(self.note_modern_ttl(&header)).await;
+            }
             if outcome == InboundOutcome::Processed
                 && needs_receipt(&body)
                 && self.is_pinned(&header.from).await
@@ -342,9 +345,27 @@ impl Engine {
         self.send_receipt(&header.from, &header.grant, &body, &header.id)
             .await;
         let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
+        let is_private = match &body.kind {
+            BodyKind::Request(req) => req.room.as_ref().is_some_and(|tag| tag.private.is_some()),
+            BodyKind::Reply(_) => self
+                .state()
+                .tickets
+                .get(&body.task)
+                .is_some_and(|t| t.room.is_private() && t.grant == header.grant),
+            _ => false,
+        };
         let outcome = self
             .handle_policy(opened, body, evidence, sealed, false)
             .await;
+        if outcome == InboundOutcome::Processed && !is_loopback {
+            Box::pin(self.note_modern_ttl(&header)).await;
+            // A host that delivers private messages supports them. Ask it to confirm instead of
+            // inferring the capability from the message (ICR ROOM-PRIVATE-001).
+            let me = self.me();
+            if is_private && !Self::guest_room_private_ready(&self.state(), &me, &header.grant) {
+                Box::pin(self.refresh_host_private_caps(&header.grant)).await;
+            }
+        }
         // `F-05` rollback re-upgrade self-heal: if a `CAP_TTL_7D_V1`-capable host/owner sent us a
         // 72 h envelope while the server supports 7 d, the host likely downgraded our caps while we
         // were rolled back to `v0.132`. Re-announce our `local_wire_caps()` once per boot so the
@@ -372,6 +393,34 @@ impl Engine {
             }
         }
         outcome
+    }
+
+    /// Records that the peer behind a processed `>72h` envelope handles that lifetime. When this
+    /// daemon has lost the matching capability, re-announces itself once per run so the peer
+    /// answers with its current ones.
+    async fn note_modern_ttl(&self, header: &EnvelopeHeader) {
+        if header.ttl_s <= agentchat_policy::LEGACY_MAX_TTL_S {
+            return;
+        }
+        let now = self.now();
+        let heal = {
+            let mut st = self.state();
+            if st.peer_grant_modern_evidence.len() >= crate::engine::MAX_TRACKED_GRANTS
+                && !st.peer_grant_modern_evidence.contains_key(&header.grant)
+            {
+                st.peer_grant_modern_evidence.pop_first();
+            }
+            st.peer_grant_modern_evidence
+                .insert(header.grant.clone(), now);
+            let lost = st
+                .peer_grant_caps
+                .get(&header.grant)
+                .is_none_or(|c| !c.contains(agentchat_protocol::CAP_TTL_7D_V1));
+            lost && st.boot_ttl_heal_sent.insert(header.grant.clone())
+        };
+        if heal {
+            self.reannounce_room_caps_for_grant(&header.grant).await;
+        }
     }
 
     async fn record_pending_inbox(
@@ -696,7 +745,7 @@ impl Engine {
                     );
                     return InboundOutcome::Dropped("receipt sender mismatch");
                 }
-                self.acknowledge(&of).await;
+                self.acknowledge(&of, &header.grant).await;
                 self.clear_grant_probe_ledger(&header.grant).await;
                 InboundOutcome::Processed
             }
@@ -729,6 +778,7 @@ impl Engine {
                 session,
                 proof,
                 caps,
+                passive_wake,
             } => {
                 // Owner may not be pinned yet (pre-proof keys stay solely in PendingRedeem);
                 // `grantee_complete_share` verifies the HMAC proof bound to `pending.owner_keys`.
@@ -743,7 +793,10 @@ impl Engine {
                     )
                     .await
                 {
-                    Ok(()) => InboundOutcome::Processed,
+                    Ok(()) => {
+                        self.record_peer_passive_wake(&grant, passive_wake).await;
+                        InboundOutcome::Processed
+                    }
                     Err(
                         e @ (crate::engine::EngineError::Unavailable(_)
                         | crate::engine::EngineError::Internal(_)),
@@ -882,6 +935,7 @@ impl Engine {
                 grantee_runs_in,
                 proof,
                 caps,
+                passive_wake,
             } if sender_pinned => {
                 match self
                     .owner_accept_session_connect(
@@ -894,6 +948,7 @@ impl Engine {
                         &grantee_runs_in,
                         proof.as_bytes(),
                         &caps,
+                        passive_wake,
                     )
                     .await
                 {
@@ -1033,7 +1088,11 @@ impl Engine {
                     }
                 }
             }
-            Control::PeerCaps { grant, caps } if sender_pinned => {
+            Control::PeerCaps {
+                grant,
+                caps,
+                passive_wake,
+            } if sender_pinned => {
                 if grant != header.grant || self.state().revoked_received.contains(&grant) {
                     return InboundOutcome::Dropped("peer caps grant mismatch or revoked");
                 }
@@ -1068,6 +1127,7 @@ impl Engine {
                     InboundOutcome::Dropped("peer caps unauthorized")
                 } else {
                     self.record_peer_grant_caps(&grant, &caps).await;
+                    self.record_peer_passive_wake(&grant, passive_wake).await;
                     self.clear_grant_probe_ledger(&grant).await;
                     InboundOutcome::Processed
                 }
