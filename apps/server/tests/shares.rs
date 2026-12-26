@@ -560,3 +560,193 @@ async fn reusable_group_share_grants_distinct_grants_per_device_for_same_user(ap
         .assert_ok()
         .assert_json_count(1);
 }
+
+async fn create_group_share(
+    app: &Application,
+    owner: &support::TestDevice,
+    seed: u8,
+) -> support::TestShare {
+    let (mut body, share) = share_request(
+        owner,
+        &ShareOptions {
+            max_redemptions: 10,
+            ..ShareOptions::default()
+        },
+        seed,
+    );
+    body["group"] = json!(true);
+    app.post("/api/v1/shares")
+        .token(&owner.token)
+        .json(body)
+        .await
+        .assert_created();
+    share
+}
+
+#[laravel::test]
+async fn group_share_redemption_grants_non_expiring_lifetime_while_invite_link_expires(
+    app: Application,
+) {
+    let fitz_user = user("fitz").await;
+    let lum_user = user("lum").await;
+    let kris_user = user("kris").await;
+    let fitz = enroll(&app, &fitz_user, "threadripper", 81).await;
+    let lum = enroll(&app, &lum_user, "office", 82).await;
+    let kris = enroll(&app, &kris_user, "kb-office", 83).await;
+
+    let group_share = create_group_share(&app, &fitz, 84).await;
+    let solo_share = create_share(
+        &app,
+        &fitz,
+        ShareOptions {
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        85,
+    )
+    .await;
+
+    let group_grant_id = redeem(&app, &lum, &group_share).await;
+    let solo_grant_id = redeem(&app, &kris, &solo_share).await;
+
+    let group_grant = app::store::shares::find_grant_by_public_id(group_grant_id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let solo_grant = app::store::shares::find_grant_by_public_id(solo_grant_id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        group_grant.expires_at >= app::store::shares::ROOM_GRANT_NON_EXPIRING_AT,
+        "joined group-room grant must not inherit short invite TTL"
+    );
+    assert!(
+        solo_grant.expires_at < app::store::shares::ROOM_GRANT_NON_EXPIRING_AT,
+        "non-group 1:1 grant keeps standard GRANT_LIFETIME_MS"
+    );
+
+    // Expire the group invite link itself: new unredeemed callers are rejected with 410,
+    // while Lum's already-joined grant remains active in GET /api/v1/grants!
+    let past = i64::try_from(support::now_ms()).unwrap() - 10_000;
+    let group_share_id = group_share.id.to_string();
+    laravel::db::query!("UPDATE shares SET expires_at = {past} WHERE public_id = {group_share_id}")
+        .update()
+        .await
+        .unwrap();
+
+    app.post(format!("/api/v1/shares/{}/redeem", group_share.id))
+        .token(&kris.token)
+        .json(json!({ "redeem_token": B64(group_share.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_status(410);
+
+    let lum_grants_json = app
+        .get("/api/v1/grants")
+        .token(&lum.token)
+        .await
+        .assert_ok()
+        .json();
+    let lum_grants: Vec<agentchat_server_contract::ActiveDeviceGrantDto> =
+        serde_json::from_value(lum_grants_json).unwrap();
+    assert!(
+        lum_grants.iter().any(|g| g.grant == group_grant_id),
+        "joined group member grant stays active after invite link expires"
+    );
+}
+
+#[laravel::test]
+async fn migration_lifts_only_active_non_revoked_group_grants(app: Application) {
+    let fitz_user = user("fitz").await;
+    let lum_user = user("lum").await;
+    let kris_user = user("kris").await;
+    let bot_user = user("bot").await;
+    let fitz = enroll(&app, &fitz_user, "threadripper", 91).await;
+    let lum = enroll(&app, &lum_user, "office", 92).await;
+    let kris = enroll(&app, &kris_user, "kb-office", 93).await;
+    let bot = enroll(&app, &bot_user, "grokbot", 94).await;
+
+    let group_share = create_group_share(&app, &fitz, 95).await;
+    let solo_share = create_share(
+        &app,
+        &fitz,
+        ShareOptions {
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        96,
+    )
+    .await;
+
+    let g_active = redeem(&app, &lum, &group_share).await;
+    let g_expired = redeem(&app, &kris, &group_share).await;
+    let g_revoked = redeem(&app, &bot, &group_share).await;
+    let g_solo = redeem(&app, &lum, &solo_share).await;
+
+    let now = i64::try_from(support::now_ms()).unwrap();
+    let short_future = now + 3 * 86_400_000;
+    let past = now - 60_000;
+    let g_active_s = g_active.to_string();
+    let g_expired_s = g_expired.to_string();
+    let g_revoked_s = g_revoked.to_string();
+    let g_solo_s = g_solo.to_string();
+    laravel::db::query!(
+        "UPDATE grants SET expires_at = {short_future} WHERE public_id IN ({g_active_s}, {g_revoked_s}, {g_solo_s})"
+    )
+    .update()
+    .await
+    .unwrap();
+    laravel::db::query!("UPDATE grants SET expires_at = {past} WHERE public_id = {g_expired_s}")
+        .update()
+        .await
+        .unwrap();
+    laravel::db::query!("UPDATE grants SET revoked_at = {now} WHERE public_id = {g_revoked_s}")
+        .update()
+        .await
+        .unwrap();
+
+    // Run the exact migration SQL against the live test DB.
+    let target = app::store::shares::ROOM_GRANT_NON_EXPIRING_AT;
+    laravel::db::query!(
+        "UPDATE grants SET expires_at = {target} \
+         WHERE revoked_at IS NULL \
+           AND expires_at > {now} \
+           AND expires_at < {target} \
+           AND shared_session_id IN ( \
+               SELECT id FROM shared_sessions WHERE group_chat = TRUE AND stopped_at IS NULL \
+           ) \
+           AND ( \
+               share_id IS NULL \
+               OR share_id IN (SELECT id FROM shares WHERE group_chat = TRUE AND revoked_at IS NULL) \
+           )"
+    )
+    .update()
+    .await
+    .unwrap();
+
+    let after_active = app::store::shares::find_grant_by_public_id(g_active.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let after_expired = app::store::shares::find_grant_by_public_id(g_expired.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let after_revoked = app::store::shares::find_grant_by_public_id(g_revoked.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let after_solo = app::store::shares::find_grant_by_public_id(g_solo.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        after_active.expires_at,
+        app::store::shares::ROOM_GRANT_NON_EXPIRING_AT
+    );
+    assert_eq!(after_expired.expires_at, past);
+    assert_eq!(after_revoked.expires_at, short_future);
+    assert_eq!(after_solo.expires_at, short_future);
+}

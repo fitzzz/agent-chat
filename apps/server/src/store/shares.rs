@@ -13,9 +13,14 @@ use crate::domain::settings::{
 };
 use crate::domain::{now_ms, to_ts};
 
-/// A grant issued by redeeming a share lasts a year unless revoked (the share link itself
-/// expires much sooner; revocation is the normal way a grant ends).
+/// A non-group grant issued by redeeming a share lasts a year unless revoked (the share link
+/// itself expires much sooner; revocation is the normal way a grant ends).
 pub const GRANT_LIFETIME_MS: i64 = 365 * 86_400_000;
+
+/// Far-future sentinel (`2100-01-01T00:00:00Z` in Unix ms) for joined group-chat room grants:
+/// active room memberships stay valid until explicitly revoked, left, or closed, while keeping
+/// `grants.expires_at` non-null and safely below `Number.MAX_SAFE_INTEGER`.
+pub const ROOM_GRANT_NON_EXPIRING_AT: i64 = 4_102_444_800_000;
 
 /// Intents recorded on new grants. Purely informational: the recipient's Policy Guard decides.
 pub const DEFAULT_GRANT_INTENTS: &str = r#"["ask","inform"]"#;
@@ -940,6 +945,7 @@ pub async fn insert_grant(
         grantee_user_id,
         grantee_device_id,
         None,
+        false,
     )
     .await
 }
@@ -951,10 +957,15 @@ pub async fn insert_grant_for_session(
     grantee_user_id: i64,
     grantee_device_id: Option<&str>,
     grantee_shared_session_id: Option<&str>,
+    is_group_chat: bool,
 ) -> laravel::Result<GrantRow> {
     let public = public_id.to_string();
     let now = now_ms();
-    let expires_at = now + GRANT_LIFETIME_MS;
+    let expires_at = if is_group_chat {
+        ROOM_GRANT_NON_EXPIRING_AT.max(now + GRANT_LIFETIME_MS)
+    } else {
+        now + GRANT_LIFETIME_MS
+    };
     let intents = DEFAULT_GRANT_INTENTS;
     db::query!(
         "INSERT INTO grants (public_id, shared_session_id, share_id, grantee_user_id, \

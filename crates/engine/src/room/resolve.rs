@@ -951,6 +951,9 @@ impl Engine {
         caller_ep: Option<&EndpointId>,
         query: &str,
     ) -> (Vec<GroupChatSummary>, Vec<PeerSummary>) {
+        // Prune expired or revoked room members before reporting roster & online liveness so
+        // `find_peer` never advertises an expired grant as `online: true`.
+        self.prune_stale_rooms_and_members().await;
         let me = self.me();
         let online_map = self.directory_device_online_map().await;
         let (host_rooms, guest_rooms) = {

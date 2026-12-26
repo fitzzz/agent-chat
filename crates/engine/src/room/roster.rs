@@ -237,7 +237,23 @@ impl Engine {
             }
         };
         self.refresh_room_passive_wake(room).await;
-        let roster = self.host_room_roster_members(room);
+        let now = self.now();
+        let mut live_room = room.clone();
+        let mut expired_grants = Vec::new();
+        for (g, m) in &live_room.members {
+            if m.local_pair {
+                continue;
+            }
+            if let Ok(rec) = self.inner.store.grant(g).await
+                && rec.is_none_or(|gr| gr.revoked || gr.expires_at.is_some_and(|e| e <= now))
+            {
+                expired_grants.push(g.clone());
+            }
+        }
+        for g in expired_grants {
+            live_room.members.remove(&g);
+        }
+        let roster = self.host_room_roster_members(&live_room);
         let me = self.me();
         roster
             .into_iter()
@@ -685,20 +701,35 @@ impl Engine {
         };
 
         // Re-check session-not-stopped and grant-not-revoked AFTER directory await (`T-17`).
+        let live_grant = self
+            .inner
+            .store
+            .grant(reg.grant)
+            .await
+            .ok()
+            .flatten()
+            .filter(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
         let still_valid = self
             .session_record(&reg.owner_session.id)
             .await
             .is_ok_and(|s| !s.stopped)
-            && self
-                .inner
-                .store
-                .grant(reg.grant)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+            && live_grant.is_some();
         if !still_valid {
             return;
+        }
+        // Decouple joined group-room membership from the invite link's short redemption TTL:
+        // once a member actively joins a group room, their grant stays active until explicitly
+        // revoked, left, or closed, while unredeemed invite links still expire on schedule.
+        if !reg.local_pair
+            && let Some(mut g) = live_grant
+            && g.expires_at.is_some()
+        {
+            g.expires_at = None;
+            let _ = self.inner.store.put_grant(&g).await;
+            let removed = self.state().grant_expiries.remove(reg.grant).is_some();
+            if removed {
+                self.persist_grant_expiries().await;
+            }
         }
 
         let safe_dev = sanitize_label(reg.device_name, MAX_LABEL_CHARS, "");
@@ -1331,7 +1362,7 @@ impl Engine {
         }
         // Verify local mirror grant is active, non-expired, and belongs to a grantee session (`T-01`).
         let now = self.now();
-        let local_grant = self
+        let mut local_grant = self
             .inner
             .store
             .grant(grant)
@@ -1342,6 +1373,14 @@ impl Engine {
                     "room_state grant is missing, revoked, or expired".to_string(),
                 )
             })?;
+        // Decouple active group-room guest membership from the invite link's short redemption TTL.
+        if local_grant.expires_at.is_some() {
+            local_grant.expires_at = None;
+            let _ = self.inner.store.put_grant(&local_grant).await;
+        }
+        if self.state().grant_expiries.remove(grant).is_some() {
+            self.persist_grant_expiries().await;
+        }
         // `T-24` (`AST-046`): allow dual-role endpoints (host of one share, guest of another);
         // the active `ReceivedShare` match below proves `grant` is an inbound guest share from
         // `header.from` for `session`.

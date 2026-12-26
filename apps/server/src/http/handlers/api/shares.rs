@@ -336,6 +336,7 @@ pub async fn redeem(
             grantee_pk,
             Some(&device_public),
             bind_session,
+            is_group_share,
         )
         .await?;
         Ok((grant_id, true, is_group_share))

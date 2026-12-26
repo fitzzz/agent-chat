@@ -518,10 +518,31 @@ impl Engine {
         let mut host_target: Option<HostRoomMember> = None;
 
         let route = if let Some(grant) = room.guest_grant.clone() {
+            let is_local = room.host == me && self.is_local_pair_grant(&grant);
+            if !is_local {
+                let now = self.now();
+                let expired_or_revoked =
+                    self.state().revoked_received.contains(&grant)
+                        || self
+                            .state()
+                            .grant_expiries
+                            .get(&grant)
+                            .is_some_and(|exp| *exp <= now)
+                        || self.inner.store.grant(&grant).await?.is_none_or(|g| {
+                            g.revoked || g.expires_at.is_some_and(|exp| exp <= now)
+                        });
+                if expired_or_revoked {
+                    self.prune_stale_rooms_and_members().await;
+                    return Err(EngineError::Forbidden(
+                        "cannot send private message: your room membership grant has expired or been revoked; reconnect with a fresh invite link"
+                            .to_string(),
+                    ));
+                }
+            }
             // Guest: the host's daemon relays, or receives it when the host is the target.
             PrivateAskRoute {
                 device: room.host.clone(),
-                is_local: room.host == me && self.is_local_pair_grant(&grant),
+                is_local,
                 grant,
                 session: room.session.clone(),
                 target: RoomTag::unroutable_private_session(),
@@ -544,6 +565,22 @@ impl Engine {
                 .ok_or_else(|| {
                     EngineError::NotFound("target member is no longer connected".to_string())
                 })?;
+            if !member.local_pair {
+                let now = self.now();
+                let grant_valid = self
+                    .inner
+                    .store
+                    .grant(&member.grant)
+                    .await?
+                    .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|exp| exp > now));
+                if !grant_valid {
+                    self.prune_stale_rooms_and_members().await;
+                    return Err(EngineError::Forbidden(format!(
+                        "cannot send private message to {}: that member's grant has expired or been revoked; share a fresh invite link to reconnect them",
+                        labels.target
+                    )));
+                }
+            }
             if member.legacy && member.participant == me.participant {
                 return Err(EngineError::Unavailable(
                     "legacy own device cannot receive group messages until updated".to_string(),
@@ -1122,6 +1159,23 @@ impl Engine {
             return self
                 .reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::Unavailable)
                 .await;
+        }
+        if !target.local_pair {
+            let now = self.now();
+            let target_grant_live = self
+                .inner
+                .store
+                .grant(&target.grant)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|exp| exp > now));
+            if !target_grant_live {
+                self.prune_stale_rooms_and_members().await;
+                return self
+                    .reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::NotAuthorized)
+                    .await;
+            }
         }
         let author = sender.to_room_author();
         let (sender_label, target_label) = {

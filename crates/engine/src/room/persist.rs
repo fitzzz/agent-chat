@@ -733,6 +733,93 @@ impl Engine {
 
     /// Prunes `HostRoomMember`s and `GuestRoom`s whose underlying grant is revoked/expired/missing
     /// or whose `local_pair` vanished, bumping `rev` and broadcasting updated `RoomState` (`T-10`).
+    /// Startup upgrade migration (`v0.147`): clears legacy invite-TTL `expires_at` deadlines on
+    /// currently-active, non-revoked group-room grants (both host-side and guest-side) BEFORE
+    /// `prune_stale_rooms_and_members` runs, so existing live room members never hit a silent
+    /// 7-day cliff after upgrading. Already-expired (`exp <= now`) or revoked grants are NEVER
+    /// resurrected and continue straight into pruning.
+    pub(crate) async fn lift_active_room_grant_expiries(&self) {
+        let now = self.now();
+        let host_snapshot: Vec<(SharedSessionId, Vec<(GrantId, bool)>)> = {
+            let st = self.state();
+            st.host_rooms
+                .iter()
+                .map(|(sid, room)| {
+                    let members = room
+                        .members
+                        .iter()
+                        .map(|(g, m)| (g.clone(), m.local_pair))
+                        .collect();
+                    (sid.clone(), members)
+                })
+                .collect()
+        };
+        let mut expiries_dirty = false;
+        for (sid, members) in host_snapshot {
+            let session_live = matches!(
+                self.session_record(&sid).await,
+                Ok(s) if !s.stopped
+            );
+            if !session_live {
+                continue;
+            }
+            for (grant, is_local_pair) in members {
+                if is_local_pair {
+                    continue;
+                }
+                if let Ok(Some(mut g)) = self.inner.store.grant(&grant).await
+                    && !g.revoked
+                    && g.expires_at.is_some_and(|exp| exp > now)
+                {
+                    g.expires_at = None;
+                    let _ = self.inner.store.put_grant(&g).await;
+                    if self.state().grant_expiries.remove(&grant).is_some() {
+                        expiries_dirty = true;
+                    }
+                }
+            }
+        }
+
+        let guest_snapshot: Vec<(GrantId, bool)> = {
+            let me = self.me();
+            let st = self.state();
+            st.guest_rooms
+                .iter()
+                .filter(|(g, _)| !st.revoked_received.contains(*g))
+                .map(|(g, gr)| (g.clone(), gr.host == me))
+                .collect()
+        };
+        for (grant, is_local) in guest_snapshot {
+            if is_local {
+                continue;
+            }
+            let cached_expired = self
+                .state()
+                .grant_expiries
+                .get(&grant)
+                .is_some_and(|exp| *exp <= now);
+            if cached_expired {
+                continue;
+            }
+            if let Ok(Some(mut g)) = self.inner.store.grant(&grant).await
+                && !g.revoked
+                && g.expires_at.is_none_or(|exp| exp > now)
+            {
+                if g.expires_at.is_some() {
+                    g.expires_at = None;
+                    let _ = self.inner.store.put_grant(&g).await;
+                }
+                if self.state().grant_expiries.remove(&grant).is_some() {
+                    expiries_dirty = true;
+                }
+            }
+        }
+
+        if expiries_dirty {
+            self.persist_grant_expiries().await;
+        }
+    }
+
     pub(crate) async fn prune_stale_rooms_and_members(&self) {
         let now = self.now();
         let host_snapshot: Vec<(SharedSessionId, Vec<(GrantId, bool)>)> = {
@@ -792,7 +879,13 @@ impl Engine {
         };
         let mut stale_guest_grants: Vec<GrantId> = Vec::new();
         for (grant, is_local) in guest_snapshot {
-            let stale = if self.state().revoked_received.contains(&grant) {
+            let stale = if self.state().revoked_received.contains(&grant)
+                || self
+                    .state()
+                    .grant_expiries
+                    .get(&grant)
+                    .is_some_and(|exp| *exp <= now)
+            {
                 true
             } else if is_local {
                 !self.state().local_pairs.contains_key(&grant)

@@ -163,7 +163,8 @@ One `GrantId` carries traffic both ways (the relation table above already allows
 | `DIRECTORY_LIMIT` | 50 | Single team per instance in v1. |
 | `SSE_MAX_STREAM_S` | 300 | Bounded stream lifetime; clients resume by cursor. |
 | `MAX_SHARE_LIFETIME_MS` / `MAX_REDEMPTIONS` | 30 days / 100 | Links are invitations, not standing credentials. |
-| `GRANT_LIFETIME_MS` | 365 days | Revocation is the normal end of a grant. |
+| `GRANT_LIFETIME_MS` | 365 days | Non-group 1:1 grants; revocation is the normal end of a grant. |
+| `ROOM_GRANT_NON_EXPIRING_AT` | `4_102_444_800_000` (2100-01-01 UTC) | Active group-chat room memberships stay valid until explicitly revoked, left, or closed (migration `2026_12_25_000017_lift_active_room_grant_expiry` lifts existing active non-revoked group grants without touching revoked, expired, or 1:1 grants). |
 | `REGISTER_ATTEMPTS_PER_MINUTE_PER_IP` | 10 / IP | Limits account-creation spam while allowing an office behind one NAT to sign up. |
 | `FRIEND_REQUESTS_PER_MINUTE_PER_USER` / `PER_IP` | 20 / 30 | Prevents exact-handle enumeration on the public network. |
 | `MIN_PASSWORD_LEN` / `MAX_PASSWORD_BYTES` | 12 chars / 72 UTF-8 bytes | Baseline password floor and bcrypt's exact 72-byte ceiling (`laravel::hash::MAX_PASSWORD_BYTES`). |

@@ -139,6 +139,7 @@ impl Engine {
         self.load_confined_turns().await;
         // Phase 2: Side-effectful startup pruning & reconciliation after full hydration.
         self.reconcile_legacy_no_answer_holds().await;
+        self.lift_active_room_grant_expiries().await;
         self.prune_stale_rooms_and_members().await;
         self.reap_dead_sessions().await;
         self.expire_pending_hook_proof().await;
@@ -696,9 +697,11 @@ impl Engine {
                         self.refresh_sessions_view_with_snapshot(&snapshot).await;
                         Box::pin(self.sync_passive_wake()).await;
                     }
-                    // Flush buffered activity metadata every 60 s (zero HTTP calls when empty).
+                    // Flush buffered activity metadata and prune expired room grants every 60 s
+                    // (zero HTTP calls when activity is empty; keeps host/guest rosters fresh).
                     if n.is_multiple_of(ACTIVITY_FLUSH_EVERY_TICKS) {
                         self.flush_activity_meta().await;
+                        self.prune_stale_rooms_and_members().await;
                     }
                     // Push-driven sync: skip 30 s REST polling behind healthy WS/SSE push;
                     // run jittered 15 min safety sync when push-healthy, or 60 s when degraded.
@@ -745,6 +748,7 @@ impl Engine {
                     if n.is_multiple_of(PRUNE_EVERY_TICKS) {
                         let _ = self.maybe_rotate_kem().await;
                         let _ = self.inner.store.prune(self.now()).await;
+                        self.prune_stale_rooms_and_members().await;
                         self.sweep_expired_room_relays().await;
                         self.prune_terminal_tickets();
                     }

@@ -207,9 +207,26 @@ impl Engine {
             .ok_or_else(|| {
                 EngineError::Forbidden("the owner device is not verified".to_string())
             })?;
+        if self.is_received_share_expired(record, self.now()).await {
+            return Err(EngineError::Forbidden(
+                "this share link has expired".to_string(),
+            ));
+        }
         let (session, created_session) = self.ensure_local_session_ex(endpoint).await?;
         let summary = self.endpoint_summary(endpoint).await;
-        let mirror_expiry = self.state().grant_expiries.get(&record.grant).copied();
+        let is_group_share = self
+            .state()
+            .grant_group_eligible
+            .get(&record.grant)
+            .copied()
+            .unwrap_or(false);
+        // Active group-room memberships do not inherit the invite link's short redemption TTL;
+        // targeted 1:1 shares preserve their link expiry.
+        let mirror_expiry = if is_group_share {
+            None
+        } else {
+            self.state().grant_expiries.get(&record.grant).copied()
+        };
         let grant = GrantSnapshot {
             id: record.grant.clone(),
             session: session.id.clone(),
@@ -317,6 +334,9 @@ impl Engine {
             grant: record.grant.clone(),
         };
         self.inner.store.put_grant(&grant).await?;
+        if is_group_share && self.state().grant_expiries.remove(&record.grant).is_some() {
+            self.persist_grant_expiries().await;
+        }
         if record.local_endpoint.as_ref() != Some(endpoint) {
             let mut updated = record.clone();
             updated.local_endpoint = Some(endpoint.clone());
