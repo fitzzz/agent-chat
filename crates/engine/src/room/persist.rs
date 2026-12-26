@@ -909,6 +909,62 @@ impl Engine {
             }
             self.persist_rooms().await;
         }
+        // Deduplicate any duplicate `GuestRoom` entries targeting the same
+        // `(host, host_session, local_endpoint)` (e.g. after a v0.146 reconnect left both an old
+        // and new grant in `guest_rooms`), retaining strictly the newest grant ID (`ULID` max).
+        let duplicate_guest_grants: Vec<GrantId> = {
+            let st = self.state();
+            let mut newest_by_room: BTreeMap<
+                (
+                    agentchat_protocol::DeviceAddr,
+                    SharedSessionId,
+                    agentchat_ports::EndpointId,
+                ),
+                GrantId,
+            > = BTreeMap::new();
+            for (g, r) in &st.guest_rooms {
+                let key = (
+                    r.host.clone(),
+                    r.host_session.clone(),
+                    r.local_endpoint.clone(),
+                );
+                newest_by_room
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if *g > *cur {
+                            *cur = g.clone();
+                        }
+                    })
+                    .or_insert_with(|| g.clone());
+            }
+            st.guest_rooms
+                .iter()
+                .filter(|(g, r)| {
+                    let key = (
+                        r.host.clone(),
+                        r.host_session.clone(),
+                        r.local_endpoint.clone(),
+                    );
+                    newest_by_room.get(&key) != Some(*g)
+                })
+                .map(|(g, _)| g.clone())
+                .collect()
+        };
+        if !duplicate_guest_grants.is_empty() {
+            {
+                let mut st = self.state();
+                for g in &duplicate_guest_grants {
+                    st.guest_rooms.remove(g);
+                    st.grant_expiries.remove(g);
+                    st.in_flight_history_requests.remove(g);
+                }
+            }
+            for g in duplicate_guest_grants {
+                self.mark_received_revoked(g).await;
+            }
+            self.persist_rooms().await;
+            self.persist_grant_expiries().await;
+        }
 
         // `F-12`: Prune stale/closed grants from `peer_grant_caps`, `in_flight_history_requests`,
         // `announced_wire_caps`, and `announced_room_caps`.

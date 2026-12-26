@@ -1478,6 +1478,7 @@ impl Engine {
             },
             Updated {
                 notice: Option<String>,
+                superseded_grants: Vec<GrantId>,
             },
         }
         let apply = {
@@ -1625,16 +1626,48 @@ impl Engine {
                                 }),
                         },
                     );
-                    RoomStateApply::Updated { notice }
+                    RoomStateApply::Updated {
+                        notice,
+                        superseded_grants: Vec::new(),
+                    }
                 }
             } else {
+                // Guest-side rebind (`v0.147`): when this endpoint reconnects to the SAME
+                // `(host, host_session)` under a new grant (for example via a fresh invite link
+                // after an older grant expired), supersede any stale `GuestRoom` entry for the
+                // same `(host, host_session, local_endpoint)` so outbound `ask` routes never pick
+                // the older (lexicographically first) expired grant in `BTreeMap` order.
+                let superseded_grants: Vec<GrantId> = st
+                    .guest_rooms
+                    .iter()
+                    .filter(|(g, r)| {
+                        *g != grant
+                            && r.host == header.from
+                            && r.host_session == *session
+                            && r.local_endpoint == local_endpoint
+                    })
+                    .map(|(g, _)| g.clone())
+                    .collect();
+                let mut prev_rebound: Option<GuestRoom> = None;
+                for old_grant in &superseded_grants {
+                    if let Some(old_room) = st.guest_rooms.remove(old_grant) {
+                        prev_rebound = Some(old_room);
+                    }
+                    st.grant_expiries.remove(old_grant);
+                    st.in_flight_history_requests.remove(old_grant);
+                    st.pending_room_state_connects.remove(old_grant);
+                }
+                let same_epoch = prev_rebound.as_ref().is_some_and(|p| p.epoch == epoch);
                 let raw_notice = diff_roster_notice(
                     &clean_title,
-                    None,
+                    prev_rebound.as_ref().map(|p| p.members.as_slice()),
                     &clean_members,
                     &me,
                     Some(&local_session.id),
-                    Some(local_session.title.as_str()),
+                    prev_rebound
+                        .as_ref()
+                        .and_then(|p| p.self_session_title.as_deref())
+                        .or(Some(local_session.title.as_str())),
                     late_arrival,
                 );
                 st.guest_rooms.insert(
@@ -1646,21 +1679,52 @@ impl Engine {
                         local_endpoint: local_endpoint.clone(),
                         rev,
                         title: clean_title.clone(),
-                        default_thread: None,
-                        last_seq: 0,
+                        default_thread: prev_rebound
+                            .as_ref()
+                            .and_then(|p| p.default_thread.clone()),
+                        last_seq: if same_epoch {
+                            prev_rebound.as_ref().map_or(0, |p| p.last_seq)
+                        } else {
+                            0
+                        },
                         members: clean_members.clone(),
                         self_session: Some(local_session.id.clone()),
                         self_session_title: Some(local_session.title.clone()),
                         epoch,
-                        muted_members: BTreeSet::new(),
-                        retired_epochs: Vec::new(),
-                        last_pause_notice_epoch: None,
-                        last_seen_history_seq: 0,
-                        seen_envelope_ids: std::collections::VecDeque::new(),
-                        replayed_envelope_ids: std::collections::VecDeque::new(),
+                        muted_members: prev_rebound
+                            .as_ref()
+                            .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                        retired_epochs: prev_rebound
+                            .as_ref()
+                            .map_or_else(Vec::new, |p| p.retired_epochs.clone()),
+                        last_pause_notice_epoch: if same_epoch {
+                            prev_rebound
+                                .as_ref()
+                                .and_then(|p| p.last_pause_notice_epoch)
+                        } else {
+                            None
+                        },
+                        last_seen_history_seq: if same_epoch {
+                            prev_rebound.as_ref().map_or(0, |p| p.last_seen_history_seq)
+                        } else {
+                            0
+                        },
+                        seen_envelope_ids: prev_rebound
+                            .as_ref()
+                            .map_or_else(std::collections::VecDeque::new, |p| {
+                                p.seen_envelope_ids.clone()
+                            }),
+                        replayed_envelope_ids: prev_rebound
+                            .as_ref()
+                            .map_or_else(std::collections::VecDeque::new, |p| {
+                                p.replayed_envelope_ids.clone()
+                            }),
                     },
                 );
-                RoomStateApply::Updated { notice: raw_notice }
+                RoomStateApply::Updated {
+                    notice: raw_notice,
+                    superseded_grants,
+                }
             }
         };
 
@@ -1703,7 +1767,16 @@ impl Engine {
                 }
                 return Ok(());
             }
-            RoomStateApply::Updated { notice } => {
+            RoomStateApply::Updated {
+                notice,
+                superseded_grants,
+            } => {
+                if !superseded_grants.is_empty() {
+                    for old_grant in superseded_grants {
+                        self.mark_received_revoked(old_grant).await;
+                    }
+                    self.persist_grant_expiries().await;
+                }
                 self.record_peer_grant_caps(grant, &effective_caps).await;
                 self.persist_rooms().await;
                 if host_caps_upgraded && is_existing_room {

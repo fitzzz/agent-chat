@@ -1745,10 +1745,14 @@ impl Engine {
                     existing.grantee_devices.push(header.from.clone());
                 }
                 existing.mode = existing.mode.min(session.mode);
-                existing.expires_at = existing
-                    .expires_at
-                    .map(|e| e.min(owner_share.expires_at))
-                    .or(Some(owner_share.expires_at));
+                existing.expires_at = if owner_share.group {
+                    None
+                } else {
+                    existing
+                        .expires_at
+                        .map(|e| e.max(owner_share.expires_at))
+                        .or(Some(owner_share.expires_at))
+                };
                 existing
             }
             None => GrantSnapshot {

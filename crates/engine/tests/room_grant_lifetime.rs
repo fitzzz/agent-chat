@@ -585,3 +585,106 @@ async fn periodic_background_tick_prunes_expired_room_member() {
     let _ = bg.await;
     let _ = bob;
 }
+
+#[tokio::test]
+async fn guest_reconnecting_with_fresh_link_after_expiry_supersedes_old_guest_room_and_sends_on_new_grant()
+ {
+    let w = World::new();
+    let (host, bob, _carol, _share_url, bob_old_grant, _carol_grant) =
+        setup_three_member_room(&w, Some(7 * 86_400)).await;
+
+    // Reproduce exact Dec 25 field bug (tk_01MAQTJE18N7JBPNT4KEWR4KXX):
+    // Bob's old grant expires on BOTH Host and Bob while both daemons stay running, leaving the
+    // old grant sitting lexicographically first in Bob's `guest_rooms`.
+    let past = Timestamp(w.clock.now().as_millis().saturating_sub(5_000));
+    let mut g_host = host.store.grant(&bob_old_grant).await.unwrap().unwrap();
+    g_host.expires_at = Some(past);
+    host.store.put_grant(&g_host).await.unwrap();
+    let mut g_bob = bob.store.grant(&bob_old_grant).await.unwrap().unwrap();
+    g_bob.expires_at = Some(past);
+    bob.store.put_grant(&g_bob).await.unwrap();
+
+    // Advance clock slightly so the new grant ULID sorts strictly AFTER `bob_old_grant`.
+    w.clock.advance_ms(10_000);
+
+    // Host mints a fresh share link on the SAME room; Bob reconnects on the same endpoint.
+    let fresh = host
+        .engine
+        .share_session(
+            &mcp_caller(&host),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::LiveReadOnly),
+                title: Some("Acme Room".into()),
+                shared_paths: vec![],
+                ttl_s: Some(29 * 86_400),
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    bob.engine
+        .connect_share(&mcp_caller(&bob), &fresh.share_url)
+        .await
+        .unwrap();
+
+    // Wait for RoomState on the new grant to land on Bob.
+    until(3_000, "Bob receives RoomState on fresh grant", || async {
+        let fp = bob
+            .engine
+            .find_peer_for(&mcp_caller(&bob), "")
+            .await
+            .unwrap();
+        fp.group_chats.len() == 1 && fp.group_chats[0].members.len() == 3
+    })
+    .await;
+
+    // Immediately after reconnecting, Bob sends a private message to Host — must route on the NEW
+    // grant and be accepted by Host (NOT rejected `not_authorized` via the old expired grant!).
+    let ask_res = bob
+        .engine
+        .ask(
+            &mcp_caller(&bob),
+            AskParams {
+                peer: "private:Host".into(),
+                text: "Reconnected cleanly on new grant!".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(0),
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let inbox = host.engine.inbox(
+            &mcp_caller(&host),
+            &InboxParams {
+                include_notes: false,
+                now: true,
+                ..Default::default()
+            },
+        );
+        if inbox
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Reconnected cleanly on new grant!"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Host must receive Bob's message on the new grant, status={:?}",
+            bob.engine.ticket_status(
+                &mcp_caller(&bob),
+                &TicketStatusParams {
+                    ticket: ask_res.ticket.clone(),
+                },
+            )
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
