@@ -262,14 +262,7 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
         )
         .await;
     let tr = world
-        .node_device(
-            fitz,
-            "fitz",
-            "Fitz",
-            "workstation",
-            Timestamp(T0),
-            None,
-        )
+        .node_device(fitz, "fitz", "Fitz", "workstation", Timestamp(T0), None)
         .await;
     let share = share_between(&office, &tr, Some(AnsweringMode::LiveReadOnly)).await;
     prove_hook_for(&office.engine, &office.endpoint).await;
@@ -395,9 +388,7 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
     assert_eq!(res_own.items.len(), 1);
     assert_eq!(res_own.items[0].source, PeerOrigin::OwnComputer);
     assert!(
-        res_own.items[0]
-            .from_display
-            .contains("workstation"),
+        res_own.items[0].from_display.contains("workstation"),
         "expected confirmed device name in label, got {}",
         res_own.items[0].from_display
     );

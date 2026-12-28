@@ -3972,10 +3972,7 @@ private: false,
             )
             .await;
         let text = serde_json::to_value(&connected).unwrap().to_string();
-        assert!(
-            text.contains("Connected with Fitz on office-pc"),
-            "{text}"
-        );
+        assert!(text.contains("Connected with Fitz on office-pc"), "{text}");
         assert!(!text.contains('\u{2014}'));
         let read = mcp
             .call_read_shared(

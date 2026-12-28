@@ -4521,9 +4521,11 @@ mod tests {
         let who_text = String::from_utf8(who_out).unwrap();
         assert!(who_text.contains("Group chats"));
         assert!(who_text.contains("Business Automation Plan (host: @fitz (Fitz), 3 people)"));
-        assert!(who_text.contains(
-            "@fitz (Fitz) [host] (you) · office-pc · Business Automation Plan · ONLINE"
-        ));
+        assert!(
+            who_text.contains(
+                "@fitz (Fitz) [host] (you) · office-pc · Business Automation Plan · ONLINE"
+            )
+        );
         assert!(who_text.contains("@kb (Kris) · kris-laptop · crm-sync · ONLINE"));
         assert!(who_text.contains("@lum (Lum) · lum-xps · OFFLINE (needs update)"));
         assert!(who_text.contains("1:1 sessions"));

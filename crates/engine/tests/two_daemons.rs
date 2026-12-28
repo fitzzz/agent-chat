@@ -3855,11 +3855,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
 
     // 3. `ask` routes to `office-pc` by computer name or `fitz/office-pc` even though
     //    `travel-laptop`'s share was redeemed more recently!
-    for target in [
-        "office-pc",
-        "fitz/office-pc",
-        "office-pc/agent-chat",
-    ] {
+    for target in ["office-pc", "fitz/office-pc", "office-pc/agent-chat"] {
         let res = threadripper
             .engine
             .ask(

@@ -650,14 +650,7 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
         )
         .await;
     let threadripper = world
-        .node_device(
-            fitz,
-            "fitz",
-            "Fitz",
-            "workstation",
-            Timestamp(T0),
-            None,
-        )
+        .node_device(fitz, "fitz", "Fitz", "workstation", Timestamp(T0), None)
         .await;
     let share = share_between(&office, &threadripper, Some(AnsweringMode::LiveReadOnly)).await;
     prove_hook(&office).await;
