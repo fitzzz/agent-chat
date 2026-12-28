@@ -4,9 +4,9 @@
 //!
 //! Composes `platform-portable` with macOS-specific socket placement, capability flags, and
 //! Unix owner-only filesystem confinement (`0700` directories, `0600` secret/runtime/socket files):
-//! - the daemon endpoint is placed in per-user private space (`$TMPDIR/ac/d.sock`, falling back to
-//!   `<state_dir>/d.sock` or `$HOME/.ac/d.sock`) within Darwin's 104-byte `sun_path` limit, and
-//!   never in world-writable `/tmp` or `/var/tmp`;
+//! - the daemon endpoint is placed in durable per-user private space (`<state_dir>/d.sock`,
+//!   falling back to `$HOME/.ac/d<suffix>.sock` or `$TMPDIR/ac<suffix>/d.sock`) within Darwin's
+//!   104-byte `sun_path` limit, and never in world-writable `/tmp` or `/var/tmp`;
 //! - `FileSecretStore` writes and `write_private_file` enforce `0700` directories and atomic
 //!   `0600` files on Unix;
 //! - capability flags: no daemon-held Claude token, Codex control socket supported.
@@ -15,6 +15,7 @@
 //! `UNUserNotificationCenter`, Keychain secret store, `SMAppService` login item, Touch ID user
 //! presence.
 
+pub mod inspector;
 #[cfg(unix)]
 pub mod uds;
 
@@ -106,14 +107,101 @@ fn fits_darwin_sun_path(path: &Path) -> Option<String> {
     Some(s.to_string())
 }
 
-/// Selects a per-user private daemon socket path within Darwin's 104-byte `sun_path` limit.
+fn short_suffix_digest(raw: &str) -> String {
+    let hash = raw.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{hash:08x}")
+}
+
+fn safe_inline_suffix(suffix: &str) -> bool {
+    !suffix.is_empty() && !suffix.contains(['/', '\\', '\0'])
+}
+
+/// Selects a per-user private daemon socket path within Darwin's 104-byte `sun_path` limit,
+/// incorporating `instance_suffix` when falling back to shared per-user fallback directories.
 ///
 /// Preference order:
-/// 1. Per-user `$TMPDIR` (launchd's private `/var/folders/.../T/` on macOS): `<tmpdir>/ac/d.sock`
-/// 2. Per-user `state_dir`: `<state_dir>/d.sock`
-/// 3. Per-user `home` directory: `<home>/.ac/d.sock`
+/// 1. Durable per-user `state_dir` (already incorporates `AGENTCHAT_HOME` / `AGENTCHAT_PROFILE`):
+///    `<state_dir>/d.sock`
+/// 2. Durable per-user `home` directory: `<home>/.ac/d<short_suffix>.sock` (hashing long suffixes
+///    to `d-h<8hex>.sock` when needed to stay within [`SOCKET_PATH_BUDGET`])
+/// 3. Per-user `$TMPDIR` (launchd's private `/var/folders/.../T/` on macOS):
+///    `<tmpdir>/ac<short_suffix>/d.sock` (or `ac-h<8hex>/d.sock` when needed)
 ///
 /// World-writable `/tmp`, `/private/tmp`, `/var/tmp`, and `/private/var/tmp` are always rejected.
+///
+/// # Errors
+/// Fails when no per-user private location fits within [`SOCKET_PATH_BUDGET`].
+pub fn socket_path_for_instance(
+    tmpdir: Option<&Path>,
+    state_dir: &Path,
+    home: Option<&Path>,
+    instance_suffix: Option<&str>,
+) -> Result<String, PlatformError> {
+    let suffix = instance_suffix.filter(|s| !s.is_empty());
+
+    // 1. Prefer durable `<state_dir>/d.sock` (immune to macOS dirhelper 3-day cleanup and
+    //    Aqua-vs-SSH TMPDIR divergence; already namespaced by AGENTCHAT_HOME / AGENTCHAT_PROFILE).
+    if !is_shared_tmp_root(state_dir)
+        && let Some(candidate) = fits_darwin_sun_path(&state_dir.join("d.sock"))
+    {
+        return Ok(candidate);
+    }
+
+    // 2. Durable `<home>/.ac/d<short_suffix>.sock` fallback.
+    if let Some(dir) = home.filter(|p| p.is_absolute() && !is_world_writable_tmp(p)) {
+        let base = dir.join(".ac");
+        match suffix {
+            None => {
+                if let Some(candidate) = fits_darwin_sun_path(&base.join("d.sock")) {
+                    return Ok(candidate);
+                }
+            }
+            Some(s) => {
+                if safe_inline_suffix(s)
+                    && let Some(candidate) = fits_darwin_sun_path(&base.join(format!("d{s}.sock")))
+                {
+                    return Ok(candidate);
+                }
+                let hashed = format!("d-h{}.sock", short_suffix_digest(s));
+                if let Some(candidate) = fits_darwin_sun_path(&base.join(hashed)) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    // 3. Per-user private `$TMPDIR/ac<short_suffix>/d.sock` last resort (never world-writable tmp).
+    if let Some(dir) = tmpdir.filter(|p| p.is_absolute() && !is_world_writable_tmp(p)) {
+        match suffix {
+            None => {
+                if let Some(candidate) = fits_darwin_sun_path(&dir.join("ac").join("d.sock")) {
+                    return Ok(candidate);
+                }
+            }
+            Some(s) => {
+                if safe_inline_suffix(s)
+                    && let Some(candidate) =
+                        fits_darwin_sun_path(&dir.join(format!("ac{s}")).join("d.sock"))
+                {
+                    return Ok(candidate);
+                }
+                let hashed = format!("ac-h{}", short_suffix_digest(s));
+                if let Some(candidate) = fits_darwin_sun_path(&dir.join(hashed).join("d.sock")) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err(PlatformError::Io(format!(
+        "no per-user private socket directory fits within Darwin's {SUN_PATH_MAX}-byte sun_path limit"
+    )))
+}
+
+/// Selects a per-user private daemon socket path within Darwin's 104-byte `sun_path` limit
+/// without an instance suffix. Equivalent to [`socket_path_for_instance`] with `None`.
 ///
 /// # Errors
 /// Fails when no per-user private location fits within [`SOCKET_PATH_BUDGET`].
@@ -122,24 +210,7 @@ pub fn socket_path(
     state_dir: &Path,
     home: Option<&Path>,
 ) -> Result<String, PlatformError> {
-    if let Some(dir) = tmpdir.filter(|p| p.is_absolute() && !is_world_writable_tmp(p))
-        && let Some(candidate) = fits_darwin_sun_path(&dir.join("ac").join("d.sock"))
-    {
-        return Ok(candidate);
-    }
-    if !is_shared_tmp_root(state_dir)
-        && let Some(candidate) = fits_darwin_sun_path(&state_dir.join("d.sock"))
-    {
-        return Ok(candidate);
-    }
-    if let Some(dir) = home.filter(|p| p.is_absolute() && !is_world_writable_tmp(p))
-        && let Some(candidate) = fits_darwin_sun_path(&dir.join(".ac").join("d.sock"))
-    {
-        return Ok(candidate);
-    }
-    Err(PlatformError::Io(format!(
-        "no per-user private socket directory fits within Darwin's {SUN_PATH_MAX}-byte sun_path limit"
-    )))
+    socket_path_for_instance(tmpdir, state_dir, home, None)
 }
 
 fn io(context: &str, path: &Path, e: &std::io::Error) -> PlatformError {
@@ -239,7 +310,12 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
     let paths = PortablePaths::for_brand(brand)?;
     let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let socket = socket_path(tmpdir.as_deref(), &paths.state_dir(), home.as_deref())?;
+    let socket = socket_path_for_instance(
+        tmpdir.as_deref(),
+        &paths.state_dir(),
+        home.as_deref(),
+        paths.instance_suffix(),
+    )?;
     let paths = paths.with_socket_name(socket);
     Ok(HeadlessPlatform::from_parts(capabilities(), paths)
         .with_secret_writer(Arc::new(write_private_file))
@@ -250,6 +326,7 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
 /// Fails when the home directory cannot be determined or no private socket path fits in `sun_path`.
 pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
     let mut daemon = platform(brand)?.daemon();
+    daemon.processes = Arc::new(inspector::MacosProcessInspector::new());
     #[cfg(unix)]
     {
         daemon.ipc = Arc::new(uds::MacosUdsIpc::new()?);
@@ -312,14 +389,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn socket_path_prefers_private_darwin_tmpdir_and_rejects_world_writable_tmp() {
+    fn socket_path_prefers_durable_state_dir_and_rejects_world_writable_tmp() {
         let darwin_tmp = Path::new("/var/folders/24/8k48jl6d249_n_qfxwsl6xvm0000gn/T/");
-        let state = Path::new("/Users/alice/Library/Application Support/dev.agentchat/state");
+        let state = Path::new("/Users/alice/.local/state/agent-chat");
         let home = Path::new("/Users/alice");
 
-        let from_tmp = socket_path(Some(darwin_tmp), state, Some(home)).unwrap();
-        assert!(from_tmp.starts_with("/var/folders/"));
-        assert!(from_tmp.ends_with("/ac/d.sock"));
+        let preferred = socket_path(Some(darwin_tmp), state, Some(home)).unwrap();
+        assert_eq!(preferred, "/Users/alice/.local/state/agent-chat/d.sock");
+        assert!(preferred.len() <= SOCKET_PATH_BUDGET);
+        assert!(preferred.len() < SUN_PATH_MAX);
+
+        // When state_dir and home are both too long, falls back to private Darwin $TMPDIR.
+        let huge_home = PathBuf::from(format!("/Users/{}", "a".repeat(90)));
+        let huge_state = huge_home.join(".local/state/agent-chat");
+        let from_tmp = socket_path(Some(darwin_tmp), &huge_state, Some(&huge_home)).unwrap();
+        assert!(from_tmp.starts_with("/var/folders/"), "{from_tmp}");
+        assert!(from_tmp.ends_with("/ac/d.sock"), "{from_tmp}");
         assert!(from_tmp.len() <= SOCKET_PATH_BUDGET);
         assert!(from_tmp.len() < SUN_PATH_MAX);
 
@@ -332,6 +417,10 @@ mod tests {
             "/var/tmp",
             "/private/var/tmp",
         ] {
+            assert!(
+                socket_path(Some(Path::new(bad_tmp)), &huge_state, Some(&huge_home)).is_err(),
+                "must reject world-writable {bad_tmp}"
+            );
             let p = socket_path(Some(Path::new(bad_tmp)), state, Some(home)).unwrap();
             assert!(!p.starts_with("/tmp"), "must not place socket in /tmp: {p}");
             assert!(
@@ -348,19 +437,56 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_falls_back_to_home_when_state_dir_exceeds_darwin_budget() {
+    fn socket_path_falls_back_to_home_and_isolates_instance_suffixes() {
         let long_state = Path::new(
-            "/Users/alice/Library/Application Support/dev.agentchat.very.long.nested.state.directory/state",
+            "/Users/alice/.local/state/agent-chat/very/deeply/nested/workspace/profile/extra/directory/state",
         );
+        assert!(long_state.join("d.sock").to_string_lossy().len() > SOCKET_PATH_BUDGET);
         let home = Path::new("/Users/alice");
         let p = socket_path(None, long_state, Some(home)).unwrap();
         assert_eq!(p, "/Users/alice/.ac/d.sock");
         assert!(p.len() <= SOCKET_PATH_BUDGET);
         assert!(p.len() < SUN_PATH_MAX);
 
-        // If every private location exceeds Darwin's sun_path budget, fail rather than using /tmp.
+        // Short instance suffix stays inline under <home>/.ac/.
+        let profiled =
+            socket_path_for_instance(None, long_state, Some(home), Some("-p-work")).unwrap();
+        assert_eq!(profiled, "/Users/alice/.ac/d-p-work.sock");
+        assert_ne!(profiled, p);
+
+        // Long instance suffix that would overflow SOCKET_PATH_BUDGET hashes to d-h<8hex>.sock.
+        let long_home = PathBuf::from(format!("/Users/{}", "b".repeat(65)));
+        let long_suffix = "-p-very_long_profile_name_here.h-deadbeef";
+        let hashed =
+            socket_path_for_instance(None, long_state, Some(&long_home), Some(long_suffix))
+                .unwrap();
+        assert!(hashed.len() <= SOCKET_PATH_BUDGET, "{hashed}");
+        assert!(hashed.contains("/.ac/d-h"), "{hashed}");
+        assert!(hashed.ends_with(".sock"), "{hashed}");
+        let other_hashed = socket_path_for_instance(
+            None,
+            long_state,
+            Some(&long_home),
+            Some("-p-different_profile_name.h-cafebabe"),
+        )
+        .unwrap();
+        assert_ne!(hashed, other_hashed);
+
+        // $TMPDIR fallback also isolates instance suffixes.
+        let darwin_tmp = Path::new("/var/folders/24/8k48jl6d249_n_qfxwsl6xvm0000gn/T/");
         let huge_home = PathBuf::from(format!("/Users/{}", "a".repeat(100)));
         let huge_state = huge_home.join("state");
+        let tmp_prof = socket_path_for_instance(
+            Some(darwin_tmp),
+            &huge_state,
+            Some(&huge_home),
+            Some("-p-a"),
+        )
+        .unwrap();
+        assert!(tmp_prof.ends_with("/ac-p-a/d.sock"), "{tmp_prof}");
+        assert!(tmp_prof.len() <= SOCKET_PATH_BUDGET);
+
+        // If every private location exceeds Darwin's sun_path budget, fail rather than using /tmp.
         assert!(socket_path(Some(Path::new("/tmp")), &huge_state, Some(&huge_home)).is_err());
     }
 

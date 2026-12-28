@@ -51,6 +51,10 @@ pub const BASE_ENV: &[&str] = &[
     "LANG",
     "TERM",
     "USER",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
     "SystemRoot",
     "TEMP",
     "TMP",
@@ -68,6 +72,17 @@ impl SpawnPort for ScrubbedSpawner {
         for base in BASE_ENV {
             if !request.env_allowlist.iter().any(|n| n == base) {
                 request.env_allowlist.push((*base).to_string());
+            }
+        }
+        if !request.extra_env.iter().any(|(k, _)| k == "PATH") {
+            let current_path = std::env::var_os("PATH");
+            if let Some(augmented) = platform_select::augment_spawn_path(current_path.clone())
+                && Some(&augmented) != current_path.as_ref()
+                && let Some(path_str) = augmented.to_str()
+            {
+                request
+                    .extra_env
+                    .push(("PATH".to_string(), path_str.to_string()));
             }
         }
         HostScrubbedSpawner.run(request).await
@@ -220,5 +235,20 @@ mod tests {
             UnconfiguredRuntime.run(job, None).await,
             Err(AnswerError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn base_env_includes_tmpdir_and_xdg_dirs() {
+        for required in [
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            assert!(
+                BASE_ENV.contains(&required),
+                "BASE_ENV must include {required}"
+            );
+        }
     }
 }

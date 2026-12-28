@@ -61,14 +61,26 @@ impl MacosUdsIpc {
     }
 }
 
+fn validate_endpoint(endpoint: &str) -> Result<(), PlatformError> {
+    if endpoint.is_empty() || endpoint.contains('\0') {
+        return Err(PlatformError::PermissionDenied(
+            "abstract namespace or empty socket paths are forbidden".to_string(),
+        ));
+    }
+    if endpoint.len() >= crate::SUN_PATH_MAX {
+        return Err(PlatformError::Io(format!(
+            "socket path exceeds Darwin's {}-byte sun_path limit ({} bytes): {endpoint}",
+            crate::SUN_PATH_MAX,
+            endpoint.len()
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl LocalIpc for MacosUdsIpc {
     async fn bind(&self, endpoint: &str) -> Result<Box<dyn IpcListener>, PlatformError> {
-        if endpoint.is_empty() || endpoint.contains('\0') {
-            return Err(PlatformError::PermissionDenied(
-                "abstract namespace or empty socket paths are forbidden".to_string(),
-            ));
-        }
+        validate_endpoint(endpoint)?;
         let path = PathBuf::from(endpoint);
         let parent = path
             .parent()
@@ -120,6 +132,7 @@ impl LocalIpc for MacosUdsIpc {
     }
 
     async fn connect(&self, endpoint: &str) -> Result<Box<dyn IpcStream>, PlatformError> {
+        validate_endpoint(endpoint)?;
         let stream = UnixStream::connect(Path::new(endpoint))
             .await
             .map_err(|e| io("connect", &e))?;
@@ -221,6 +234,53 @@ mod tests {
         assert!(
             accepted.is_err(),
             "peer with another uid must never be accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_endpoints_exceeding_darwin_sun_path_max() {
+        let root = tempfile::tempdir().unwrap();
+        let ipc = MacosUdsIpc::new().unwrap();
+
+        // Exact 104-byte ASCII path (SUN_PATH_MAX includes NUL, so 104 bytes is too long).
+        let base = format!("{}/", root.path().display());
+        let pad_len = crate::SUN_PATH_MAX.saturating_sub(base.len());
+        let ascii_long = format!("{base}{}", "a".repeat(pad_len));
+        assert_eq!(ascii_long.len(), crate::SUN_PATH_MAX);
+        let bind_err = ipc.bind(&ascii_long).await.err().unwrap();
+        assert!(
+            bind_err.to_string().contains("sun_path limit"),
+            "unexpected bind error: {bind_err}"
+        );
+        assert!(
+            !Path::new(&format!("{ascii_long}.lock")).exists(),
+            "bind must reject oversized endpoints before creating lockfiles"
+        );
+        let connect_err = ipc.connect(&ascii_long).await.err().unwrap();
+        assert!(
+            connect_err.to_string().contains("sun_path limit"),
+            "unexpected connect error: {connect_err}"
+        );
+
+        // Multibyte UTF-8 path: fewer than 104 chars, but > 104 UTF-8 bytes.
+        let utf8_long = format!("{base}{}", "é".repeat(55));
+        assert!(utf8_long.chars().count() < crate::SUN_PATH_MAX);
+        assert!(utf8_long.len() >= crate::SUN_PATH_MAX);
+        assert!(
+            ipc.bind(&utf8_long)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sun_path limit")
+        );
+        assert!(
+            ipc.connect(&utf8_long)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sun_path limit")
         );
     }
 }

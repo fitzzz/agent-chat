@@ -56,18 +56,41 @@ enum Command {
     Paths,
 }
 
-async fn conformance(brand: Brand, desktop: bool) -> Result<String, String> {
-    let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
-    let probe = if platform.caps.os == agentchat_platform_api::Os::Windows {
-        format!("agentchat-conformance-{}", std::process::id())
-    } else {
-        platform
-            .paths
-            .runtime_dir()
-            .join(format!("conformance-{}.sock", std::process::id()))
+fn conformance_probe_endpoint(
+    os: agentchat_platform_api::Os,
+    daemon_socket_name: &str,
+    runtime_dir: &std::path::Path,
+    max_socket_path_bytes: usize,
+    pid: u32,
+) -> String {
+    if os == agentchat_platform_api::Os::Windows {
+        return format!("agentchat-conformance-{pid}");
+    }
+    let probe_dir = std::path::Path::new(daemon_socket_name)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| runtime_dir.to_path_buf(), std::path::Path::to_path_buf);
+    let full = probe_dir.join(format!("conformance-{pid}.sock"));
+    if max_socket_path_bytes > 0 && full.to_string_lossy().len() >= max_socket_path_bytes {
+        probe_dir
+            .join(format!("c-{pid}.sock"))
             .to_string_lossy()
             .into_owned()
-    };
+    } else {
+        full.to_string_lossy().into_owned()
+    }
+}
+
+async fn conformance(brand: Brand, desktop: bool) -> Result<String, String> {
+    let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
+    let socket_name = platform.paths.daemon_socket_name();
+    let probe = conformance_probe_endpoint(
+        platform.caps.os,
+        &socket_name,
+        &platform.paths.runtime_dir(),
+        platform.caps.max_local_socket_path_bytes,
+        std::process::id(),
+    );
     let exp = Expectations::headless(probe);
     daemon_platform_conforms(&platform, &exp).await?;
     let mut report = format!(
@@ -107,6 +130,12 @@ async fn run(args: Args) -> Result<(), String> {
             if args.daemonize {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("resolve current executable for --daemonize: {e}"))?;
+                if args.server.is_none()
+                    && !args.allow_insecure_http
+                    && let Some(res) = platform_select::try_kickstart_macos_launchd(&brand, &exe)
+                {
+                    return res.map_err(|e| e.to_string());
+                }
                 let mut fwd_args = Vec::new();
                 if let Some(ref server) = args.server {
                     fwd_args.push("--server".to_string());
@@ -218,5 +247,41 @@ mod tests {
                 .command,
             Some(Command::Conformance { desktop: true })
         ));
+    }
+
+    #[test]
+    fn conformance_probe_uses_socket_parent_and_respects_darwin_sun_path_limit() {
+        let runtime = std::path::Path::new(
+            "/Users/alice/very/long/runtime/directory/that/would/exceed/darwin/sun/path/limit/run",
+        );
+        let probe = conformance_probe_endpoint(
+            agentchat_platform_api::Os::Macos,
+            "/Users/alice/.ac/d.sock",
+            runtime,
+            104,
+            4242,
+        );
+        assert_eq!(probe, "/Users/alice/.ac/conformance-4242.sock");
+        assert!(probe.len() < 104);
+
+        // Falls back to runtime_dir when socket_name has no parent.
+        let fallback = conformance_probe_endpoint(
+            agentchat_platform_api::Os::Linux,
+            "daemon.sock",
+            std::path::Path::new("/run/user/1000"),
+            108,
+            7,
+        );
+        assert_eq!(fallback, "/run/user/1000/conformance-7.sock");
+
+        // Windows keeps named-pipe probe naming.
+        let win = conformance_probe_endpoint(
+            agentchat_platform_api::Os::Windows,
+            "agentchat-daemon-pipe",
+            std::path::Path::new("C:/run"),
+            256,
+            99,
+        );
+        assert_eq!(win, "agentchat-conformance-99");
     }
 }

@@ -553,9 +553,11 @@ dependencies = [
  "agentchat-platform-api",
  "agentchat-platform-portable",
  "async-trait",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

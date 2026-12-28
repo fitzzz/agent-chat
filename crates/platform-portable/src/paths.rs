@@ -69,9 +69,10 @@ fn validate_home_override(raw: &str, product: &str) -> Result<PathBuf, PlatformE
 }
 
 impl PortablePaths {
-    /// Native per-user directories for `brand` (XDG on Linux, Apple and Windows conventions
-    /// elsewhere), honoring the optional `<PREFIX>HOME` and `<PREFIX>PROFILE` overrides.
-    /// Platforms without a runtime directory use `state_dir/run`.
+    /// Native per-user directories for `brand` (XDG on Linux and macOS via
+    /// `etcetera::choose_app_strategy`, and Windows Known Folders on Windows), honoring the
+    /// optional `<PREFIX>HOME` and `<PREFIX>PROFILE` overrides. Platforms without a runtime
+    /// directory use `state_dir/run`.
     ///
     /// # Errors
     /// Fails when the home directory cannot be determined or an override is invalid.

@@ -1,7 +1,8 @@
 //! The ONLY place `agentchatd` chooses an operating system (`daemon` feature crates; zero tray or
 //! notification crates are linked into the daemon).
 
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::daemon_env::{CLEAN_ENV_REQUEST, RUNTIME_DIR_HANDOFF, daemon_env};
@@ -26,76 +27,157 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformEr
     os::write_private_file(path, contents)
 }
 
-/// Reads the OS-native hostname file when available on Unix/Linux.
-#[must_use]
-pub fn os_hostname() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    let paths: &[&str] = &["/proc/sys/kernel/hostname", "/etc/hostname"];
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let paths: &[&str] = &["/etc/hostname"];
-    #[cfg(not(unix))]
-    let paths: &[&str] = &[];
+/// Normalizes a hostname returned by macOS `scutil` or `hostname -s`, trimming whitespace and
+/// any trailing `.local` mDNS suffix.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "unit-tested on all platforms; invoked at runtime on macOS"
+    )
+)]
+fn clean_macos_hostname(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let stripped = if line.len() >= 6 && line[line.len() - 6..].eq_ignore_ascii_case(".local") {
+        line[..line.len() - 6].trim()
+    } else {
+        line
+    };
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
 
-    for path in paths {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+#[cfg(target_os = "macos")]
+fn run_bounded_output(
+    program: &str,
+    args: &[&str],
+    max_wait_ms: u64,
+) -> Option<std::process::Output> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let step_ms = 10_u64;
+    let steps = (max_wait_ms / step_ms).max(1);
+    for _ in 0..steps {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(step_ms)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
     None
+}
+
+/// Reads the OS-native hostname when available on Unix (Linux `/proc`/`/etc/hostname`, macOS
+/// `scutil` / `hostname -s`).
+#[must_use]
+pub fn os_hostname() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        const PROBES: &[(&str, &[&str])] = &[
+            ("/usr/sbin/scutil", &["--get", "ComputerName"]),
+            ("/usr/sbin/scutil", &["--get", "LocalHostName"]),
+            ("/bin/hostname", &["-s"]),
+        ];
+        for (program, args) in PROBES {
+            if let Some(out) = run_bounded_output(program, args, 1_500)
+                && out.status.success()
+                && let Some(name) = clean_macos_hostname(&String::from_utf8_lossy(&out.stdout))
+            {
+                return Some(name);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let paths: &[&str] = &["/proc/sys/kernel/hostname", "/etc/hostname"];
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let paths: &[&str] = &["/etc/hostname"];
+        #[cfg(not(unix))]
+        let paths: &[&str] = &[];
+
+        for path in paths {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Creates `dir` (and parents) with owner-only (`0700` on Unix) permissions, refusing symlinks
 /// or directories owned by another user.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir)
-        && (meta.file_type().is_symlink() || !meta.is_dir())
+    #[cfg(target_os = "macos")]
     {
-        return Err(PlatformError::PermissionDenied(format!(
-            "{} must be a real directory, not a symlink",
-            dir.display()
-        )));
+        agentchat_platform_macos::ensure_private_dir(dir)
     }
-    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
     {
-        use std::fs::{DirBuilder, Permissions};
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| PlatformError::Io(format!("create private dir {}: {e}", dir.display())))?;
-        let meta = std::fs::symlink_metadata(dir)
-            .map_err(|e| PlatformError::Io(format!("lstat {}: {e}", dir.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
             return Err(PlatformError::PermissionDenied(format!(
                 "{} must be a real directory, not a symlink",
                 dir.display()
             )));
         }
-        #[cfg(target_os = "linux")]
-        if let Some(uid) = agentchat_platform_linux::files::current_euid()
-            && meta.uid() != uid
+        #[cfg(unix)]
         {
-            return Err(PlatformError::PermissionDenied(format!(
-                "{} is owned by uid {}, not {uid}",
-                dir.display(),
-                meta.uid()
-            )));
+            use std::fs::{DirBuilder, Permissions};
+            use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| {
+                    PlatformError::Io(format!("create private dir {}: {e}", dir.display()))
+                })?;
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| PlatformError::Io(format!("lstat {}: {e}", dir.display())))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} must be a real directory, not a symlink",
+                    dir.display()
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(uid) = agentchat_platform_linux::files::current_euid()
+                && meta.uid() != uid
+            {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} is owned by uid {}, not {uid}",
+                    dir.display(),
+                    meta.uid()
+                )));
+            }
+            if meta.permissions().mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+                    .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", dir.display())))?;
+            }
+            Ok(())
         }
-        if meta.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(dir, Permissions::from_mode(0o700))
-                .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", dir.display())))?;
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                PlatformError::Io(format!("create private dir {}: {e}", dir.display()))
+            })
         }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| PlatformError::Io(format!("create private dir {}: {e}", dir.display())))
     }
 }
 
@@ -200,20 +282,206 @@ pub fn polkit_policy(brand: &Brand) -> Option<String> {
 }
 
 /// Resolves when the service manager asks the daemon to stop (SIGTERM on Unix, Ctrl-C everywhere).
+///
+/// On Unix, `SIGHUP` is registered and silently drained so detached/on-demand daemons without
+/// `/usr/bin/setsid` survive terminal or tab closure.
 pub async fn terminate_requested() {
     #[cfg(unix)]
     {
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         if let Ok(mut term) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+            loop {
+                tokio::select! {
+                    _ = term.recv() => return,
+                    _ = tokio::signal::ctrl_c() => return,
+                    res = async {
+                        if let Some(sig) = hup.as_mut() {
+                            sig.recv().await
+                        } else {
+                            None
+                        }
+                    }, if hup.is_some() => {
+                        if res.is_none() {
+                            hup = None;
+                        } else {
+                            tracing::debug!("ignoring SIGHUP in daemon");
+                        }
+                    }
+                }
             }
-            return;
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "unit-tested on all platforms; invoked at runtime on macOS"
+    )
+)]
+fn canonicalize_path_best_effort(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Verifies whether `launchctl print` output points to `expected_bin` via structured `program =`
+/// or the first entry of `arguments = { ... }`.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "unit-tested on all platforms; invoked at runtime on macOS"
+    )
+)]
+fn launchd_print_owns_binary(print_stdout: &str, expected_bin: &Path) -> bool {
+    let expected_canon = canonicalize_path_best_effort(expected_bin);
+    let mut in_arguments = false;
+    for line in print_stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("program =") {
+            let candidate = rest.trim().trim_matches('"');
+            if !candidate.is_empty()
+                && canonicalize_path_best_effort(Path::new(candidate)) == expected_canon
+            {
+                return true;
+            }
+        }
+        if trimmed.starts_with("arguments = {") {
+            in_arguments = true;
+            continue;
+        }
+        if in_arguments {
+            if trimmed == "}" {
+                in_arguments = false;
+                continue;
+            }
+            let candidate = trimmed.trim_matches('"');
+            if !candidate.is_empty()
+                && canonicalize_path_best_effort(Path::new(candidate)) == expected_canon
+            {
+                return true;
+            }
+            // Only the first entry in `arguments = { ... }` is argv[0] (the executable).
+            in_arguments = false;
+        }
+    }
+    false
+}
+
+/// On macOS, if the user's `launchd` LaunchAgent is loaded and owns `daemon_exe`, kickstarts it
+/// instead of spawning a detached child that would inherit the caller's Seatbelt sandbox or
+/// minimal environment.
+///
+/// Returns `None` on non-macOS or when no matching LaunchAgent is loaded. Returns `Some(Err(...))`
+/// if a matching LaunchAgent is loaded but `launchctl kickstart` fails, preventing a rival
+/// sandboxed daemon from being spawned.
+#[must_use]
+pub fn try_kickstart_macos_launchd(
+    brand: &Brand,
+    daemon_exe: &Path,
+) -> Option<Result<(), PlatformError>> {
+    #[cfg(target_os = "macos")]
+    {
+        let uid_out = run_bounded_output("/usr/bin/id", &["-u"], 2_000)?;
+        if !uid_out.status.success() {
+            return None;
+        }
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let target_spec = format!("gui/{uid}/{}.daemon", brand.reverse_dns);
+        let print_out = run_bounded_output("/bin/launchctl", &["print", &target_spec], 3_000)?;
+        if !print_out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&print_out.stdout);
+        if !launchd_print_owns_binary(&stdout, daemon_exe) {
+            return None;
+        }
+        let Some(kick_out) =
+            run_bounded_output("/bin/launchctl", &["kickstart", &target_spec], 5_000)
+        else {
+            return Some(Err(PlatformError::Io(format!(
+                "launchctl kickstart {target_spec} timed out or failed to execute"
+            ))));
+        };
+        if kick_out.status.success() {
+            Some(Ok(()))
+        } else {
+            let detail = String::from_utf8_lossy(&kick_out.stderr).trim().to_string();
+            Some(Err(PlatformError::Io(format!(
+                "launchctl kickstart {target_spec} failed{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ))))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (brand, daemon_exe);
+        None
+    }
+}
+
+/// Appends standard macOS user and Homebrew directories missing from `existing`, preserving
+/// existing `PATH` entry order without duplicates.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "unit-tested on all platforms; invoked at runtime on macOS"
+    )
+)]
+fn merge_macos_path_entries(existing: Option<&OsStr>, home: Option<&Path>) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = existing
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut extras: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
+        extras.push(home_dir.join(".local/bin"));
+        extras.push(home_dir.join(".local/share/mise/shims"));
+        extras.push(home_dir.join(".cargo/bin"));
+    }
+    let mut added = false;
+    for extra in extras {
+        if !entries.iter().any(|p| p == &extra) {
+            entries.push(extra);
+            added = true;
+        }
+    }
+    if !added {
+        return existing.map(OsStr::to_os_string);
+    }
+    std::env::join_paths(&entries).ok()
+}
+
+/// Augments `PATH` for spawned connector helpers under macOS `launchd`'s minimal environment.
+/// On non-macOS platforms, returns `existing` unchanged.
+#[must_use]
+pub fn augment_spawn_path(existing: Option<OsString>) -> Option<OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        merge_macos_path_entries(existing.as_deref(), home.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        existing
+    }
 }
 
 /// Per-user runtime directory; the platform layer reads the socket location and systemd from it.
@@ -500,13 +768,17 @@ mod tests {
 
     #[cfg(unix)]
     fn ids_script(file: &Path) -> Vec<String> {
-        vec![
-            "-c".to_string(),
+        // BSD/macOS `ps -o sess=` prints a hex kernel pointer instead of a numeric SID;
+        // only request `sess=` on Linux where it is a decimal session ID.
+        let cmd = if cfg!(target_os = "linux") {
             format!(
                 "echo $$ $(ps -o pgid= -p $$) $(ps -o sess= -p $$) > '{}'",
                 file.display()
-            ),
-        ]
+            )
+        } else {
+            format!("echo $$ $(ps -o pgid= -p $$) > '{}'", file.display())
+        };
+        vec!["-c".to_string(), cmd]
     }
 
     #[cfg(unix)]
@@ -624,6 +896,103 @@ mod tests {
         assert_eq!(meta.len(), MAX_DETACHED_LOG_BYTES + 1);
         assert_eq!(meta.permissions().mode() & 0o777, 0o644);
         assert!(log.exists());
+    }
+
+    #[test]
+    fn clean_macos_hostname_trims_and_strips_dot_local() {
+        assert_eq!(
+            clean_macos_hostname("  Fitz's MacBook Pro \n"),
+            Some("Fitz's MacBook Pro".to_string())
+        );
+        assert_eq!(
+            clean_macos_hostname("Andress-MacBook-Pro.local\n"),
+            Some("Andress-MacBook-Pro".to_string())
+        );
+        assert_eq!(
+            clean_macos_hostname("studio.LOCAL"),
+            Some("studio".to_string())
+        );
+        assert_eq!(clean_macos_hostname("   \n\t "), None);
+        assert_eq!(clean_macos_hostname(".local"), None);
+    }
+
+    #[test]
+    fn launchd_print_owns_binary_matches_program_and_first_argument_only() {
+        let exe = Path::new("/Users/alice/.local/bin/agentchatd");
+
+        let by_program = r#"
+gui/501/dev.agentchat.daemon = {
+    state = running
+    program = /Users/alice/.local/bin/agentchatd
+}
+"#;
+        assert!(launchd_print_owns_binary(by_program, exe));
+
+        let by_arguments = r#"
+gui/501/dev.agentchat.daemon = {
+    arguments = {
+        "/Users/alice/.local/bin/agentchatd"
+        "--server"
+        "https://chat.example.com"
+    }
+}
+"#;
+        assert!(launchd_print_owns_binary(by_arguments, exe));
+
+        // Second argument mentioning the binary must NOT be treated as argv[0].
+        let wrong_argv0 = r#"
+gui/501/dev.agentchat.daemon = {
+    arguments = {
+        /bin/sh
+        /Users/alice/.local/bin/agentchatd
+    }
+}
+"#;
+        assert!(!launchd_print_owns_binary(wrong_argv0, exe));
+
+        // Different install path (split install) must not match.
+        let split_install = r#"
+gui/501/dev.agentchat.daemon = {
+    program = /opt/other/bin/agentchatd
+}
+"#;
+        assert!(!launchd_print_owns_binary(split_install, exe));
+        assert!(!launchd_print_owns_binary("", exe));
+    }
+
+    #[test]
+    fn merge_macos_path_entries_appends_missing_dirs_in_order_and_dedupes() {
+        let home = Path::new("/Users/alice");
+        let existing = OsString::from("/usr/bin:/bin:/opt/homebrew/bin:/usr/sbin");
+        let merged = merge_macos_path_entries(Some(&existing), Some(home)).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/opt/homebrew/sbin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/Users/alice/.local/bin"),
+                PathBuf::from("/Users/alice/.local/share/mise/shims"),
+                PathBuf::from("/Users/alice/.cargo/bin"),
+            ]
+        );
+
+        // When all entries are already present, existing value is returned unchanged.
+        let unchanged = merge_macos_path_entries(Some(&merged), Some(home)).unwrap();
+        assert_eq!(unchanged, merged);
+
+        // Works when PATH is unset.
+        let from_none = merge_macos_path_entries(None, Some(home)).unwrap();
+        let none_parts: Vec<PathBuf> = std::env::split_paths(&from_none).collect();
+        assert_eq!(
+            none_parts.first(),
+            Some(&PathBuf::from("/opt/homebrew/bin"))
+        );
+        assert!(none_parts.contains(&PathBuf::from("/Users/alice/.local/bin")));
     }
 
     /// A child holds copies of our open files from fork until exec. Forking next to the
