@@ -71,8 +71,8 @@ func TestManagedServerSelectionBothDirectionsAndValidation(t *testing.T) {
 		s.SignedIn, s.Running, s.Server = true, true, "https://self.acme.test"
 	})
 	m := newTestModel(t, f.be, 120, 38, options{server: fakeDefaultServer})
-	if m.signPhase != signChoose || m.signChoice != choiceCloud {
-		t.Fatalf("wantServer=default must select choiceCloud, got phase=%d choice=%d", m.signPhase, m.signChoice)
+	if m.signPhase != signChoose {
+		t.Fatalf("wantServer=default must open signChoose, got phase=%d", m.signPhase)
 	}
 	srv, ok := m.signInServer()
 	if !ok || srv != fakeDefaultServer {
@@ -658,16 +658,13 @@ func TestFailedServerSwitchInvalidatesStaleStatusAndUpdatesReceipt(t *testing.T)
 		s.Server = "https://server-a.example.test"
 		s.Setup = "error"
 	})
-	m := newTestModel(t, f.be, 120, 38, options{})
+	m := newTestModel(t, f.be, 120, 38, options{server: "https://server-b.example.test"})
 	staleSeq := m.statusSeq
 
-	press(m, "enter") // Welcome -> Sign in (signDone on Server A)
-	if m.signPhase != signDone || m.signServer != "https://server-a.example.test" {
-		t.Fatalf("expected initial signDone on Server A, phase=%d server=%q", m.signPhase, m.signServer)
+	press(m, "enter") // Welcome -> Sign in (signChoose targeting Server B)
+	if m.signPhase != signChoose {
+		t.Fatalf("expected signChoose when targeting Server B, phase=%d", m.signPhase)
 	}
-	press(m, "s") // Switch server -> signChoose (Self-hosted already focused with Server A URL)
-	// Clear existing URL and type Server B.
-	m.urlInput.SetValue("https://server-b.example.test")
 	press(m, "enter") // startSignIn -> fails with "sign-in was declined"
 	if m.signPhase != signError {
 		t.Fatalf("expected signError after failed switch, got phase=%d", m.signPhase)

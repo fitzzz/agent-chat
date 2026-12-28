@@ -10,7 +10,6 @@ import (
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
@@ -32,16 +31,10 @@ var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Safety", "Appl
 // Sign-in phases.
 const (
 	signLoading    = iota // still asking the CLI whether this PC is signed in
-	signChoose            // pick Agent Chat or Self-hosted
+	signChoose            // ready to open browser and sign in
 	signConnecting        // agentchat setup is running
 	signDone              // signed in
 	signError             // sign-in (or the first look at this PC) failed
-)
-
-// The two sign-in choices. They are peers: same level, same weight.
-const (
-	choiceCloud = iota
-	choiceSelf
 )
 
 const (
@@ -170,7 +163,6 @@ type model struct {
 
 	// sign in
 	signPhase          int
-	signChoice         int
 	signRun            int // bumps on every attempt, so late messages are ignored
 	signCancel         context.CancelFunc
 	signAttempted      bool   // a non-demo sign-in attempt was started
@@ -183,10 +175,7 @@ type model struct {
 	signErr            string
 	signServer         string // the server this PC is signed in to
 	signAccount        string
-	signGreetFrame     int // types out the signed-in singularity greeting
-	urlInput           textinput.Model
-	urlErr             string
-	selfOpen           spring // the URL field unfolding under Self-hosted
+	signGreetFrame     int    // types out the signed-in singularity greeting
 	wireOpen           spring // the track unfolding into view
 	wire               spring // the travelling dot
 	wireFill           spring // the line filling in once signed in
@@ -251,7 +240,6 @@ func newModel(be Backend, o options) *model {
 	m.tabX, m.tabW = newSpring(7.5, 0.55), newSpring(7.5, 0.55)
 	m.shake = newSpring(22, 0.22)
 	m.progress = newSpring(6.5, 0.48)
-	m.selfOpen = newSpring(9, 0.7)
 	m.wireOpen = newSpring(6.5, 0.6)
 	m.wire = newSpring(4.2, 0.62)
 	m.wireFill = newSpring(5, 0.9)
@@ -297,12 +285,6 @@ func newModel(be Backend, o options) *model {
 		m.bursts.conn[i] = 100
 	}
 
-	ti := textinput.New()
-	ti.Prompt = ""
-	ti.Placeholder = selfHostedExample
-	ti.CharLimit = 300
-	m.urlInput = ti
-
 	m.help = help.New()
 	m.applyTheme()
 	m.shown, m.from, m.xfade = m.activeStyle(), m.activeStyle(), 1
@@ -337,16 +319,6 @@ func (m *model) applyTheme() {
 		FullSeparator:  th.dim,
 	}
 	m.help.ShortSeparator = "  ·  "
-	st := textinput.DefaultStyles(th.dark)
-	// The field is a filled strip, so it reads as somewhere to type.
-	field := lipgloss.NewStyle().Background(th.surface)
-	st.Focused.Text = field.Foreground(th.text).Bold(true)
-	st.Blurred.Text = field.Foreground(th.muted)
-	st.Focused.Placeholder = field.Foreground(th.muted)
-	st.Blurred.Placeholder = field.Foreground(th.faint)
-	st.Cursor.Color = th.violet
-	st.Cursor.Blink = false // a steady cursor: calm, and the same every frame
-	m.urlInput.SetStyles(st)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -674,20 +646,8 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 			m.apply.result = &msg
 		}
 
-	case tea.PasteMsg:
-		if m.editingURL() {
-			m.urlErr = ""
-			m.urlInput, cmd = m.urlInput.Update(msg)
-		}
-
 	case tea.KeyPressMsg:
 		cmd = m.handleKey(msg)
-
-	default:
-		// Cursor blink and clipboard replies belong to the URL field.
-		if m.editingURL() {
-			m.urlInput, cmd = m.urlInput.Update(msg)
-		}
 	}
 
 	m.syncStyle()
@@ -747,7 +707,7 @@ func (m *model) needsFrames() bool {
 }
 
 func (m *model) allSprings() []*spring {
-	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.selfOpen, &m.wireOpen, &m.wire, &m.wireFill,
+	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.wireOpen, &m.wire, &m.wireFill,
 		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock, &m.holeSpin, &m.nsSlide}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
@@ -877,7 +837,6 @@ func (m *model) goTo(s step) {
 			m.signGreetFrame = 0
 			m.flareWave()
 		}
-		m.focusURL()
 	case stepApply:
 		m.startApply()
 	case stepReady:
@@ -937,11 +896,6 @@ func (m *model) onStatus(msg statusMsg) {
 		if who := oneLine(m.status.Account); who != "" {
 			m.signAccount = who
 		}
-		m.signChoice = choiceCloud
-		if !m.isDefaultServer(m.signServer) {
-			m.signChoice = choiceSelf
-			m.urlInput.SetValue(m.signServer)
-		}
 		wants := m.wantServer != "" && !sameServerOrigin(m.wantServer, m.signServer)
 		if !wants {
 			m.signPhase = signDone
@@ -954,17 +908,6 @@ func (m *model) onStatus(msg statusMsg) {
 		}
 	}
 	m.signPhase = signChoose
-	if m.wantServer != "" {
-		if m.isDefaultServer(m.wantServer) {
-			m.signChoice = choiceCloud
-		} else {
-			m.signChoice = choiceSelf
-			m.urlInput.SetValue(m.wantServer)
-			m.urlInput.CursorEnd()
-		}
-	}
-	m.selfOpen.set(b2f(m.signChoice == choiceSelf))
-	m.focusURL()
 }
 
 func (m *model) onSettings(msg settingsMsg) {
@@ -1026,62 +969,6 @@ func (m *model) onClients(msg clientsMsg) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Sign in
 // ─────────────────────────────────────────────────────────────────────────────
-
-// editingURL reports whether keys belong to the Self-hosted URL field.
-func (m *model) editingURL() bool {
-	return m.step == stepSignIn && m.signPhase == signChoose && m.signChoice == choiceSelf
-}
-
-func (m *model) focusURL() {
-	if m.editingURL() {
-		if !m.urlInput.Focused() {
-			m.pending = append(m.pending, m.urlInput.Focus())
-		}
-	} else {
-		m.urlInput.Blur()
-	}
-}
-
-func (m *model) setChoice(c int) {
-	m.signChoice = c
-	m.urlErr = ""
-	m.selfOpen.target = b2f(c == choiceSelf)
-	if m.noMotion {
-		m.selfOpen.snap()
-	}
-	m.focusURL()
-}
-
-// checkServerURL accepts https anywhere and plain http only on this machine.
-// It exists so a typo gets a kind message before a browser opens; the CLI
-// and the server stay the authority on what they accept.
-func checkServerURL(raw string) (string, string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", "Type your server's address, like " + selfHostedExample
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || strings.ContainsAny(raw, " \t") {
-		return "", "That does not look like a web address."
-	}
-	host := strings.ToLower(u.Hostname())
-	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
-	switch {
-	case u.Scheme == "https":
-	case u.Scheme == "http" && loopback:
-	case u.Scheme == "http":
-		return "", "Use https:// for a server on another machine."
-	default:
-		return "", "The address must start with https://"
-	}
-	if u.User != nil {
-		return "", "Leave the user name and password out of the address."
-	}
-	return strings.TrimRight(raw, "/"), ""
-}
 
 // normalizedAuthority returns a canonical "scheme://host[:port]" authority
 // with lowercased scheme and hostname and default ports (:443 for https, :80
@@ -1158,19 +1045,12 @@ func validSignURL(raw, expectedServer string) bool {
 	return true
 }
 
-// signInServer works out the --server argument for the focused choice. Passing
-// the managed default_server_url explicitly ensures a stopped daemon with a
-// prior self-hosted setting cannot silently resume the wrong server.
+// signInServer works out the --server argument for sign-in. Passing the
+// managed default_server_url explicitly ensures a stopped daemon with a prior
+// server setting cannot silently resume the wrong server.
 func (m *model) signInServer() (server string, ok bool) {
-	if m.signChoice == choiceSelf {
-		u, problem := checkServerURL(m.urlInput.Value())
-		if problem != "" {
-			m.urlErr = problem
-			m.nudge()
-			return "", false
-		}
-		m.urlErr = ""
-		return u, true
+	if m.wantServer != "" {
+		return m.wantServer, true
 	}
 	if m.status.DefaultServerURL != "" {
 		return m.status.DefaultServerURL, true
@@ -1210,7 +1090,6 @@ func (m *model) startSignIn() tea.Cmd {
 	m.signStatus = "Starting " + brandName + "…"
 	m.signURL, m.signCode, m.signManual, m.signErr = "", "", false, ""
 	m.stepFrame = 0
-	m.urlInput.Blur()
 	m.wireOpen.set(0)
 	m.wireOpen.target = 1
 	m.wire.set(0)
@@ -1301,13 +1180,9 @@ type signMismatchError struct{ msg string }
 
 func (e *signMismatchError) Error() string { return e.msg }
 
-// signLabel is what sits at the far end of the track: Agent Chat, or the
-// host of a self-hosted server.
+// signLabel is what sits at the far end of the track.
 func (m *model) signLabel() string {
 	s := m.signServer
-	if m.signPhase == signConnecting && m.signChoice == choiceSelf && s == "" {
-		s, _ = checkServerURL(m.urlInput.Value())
-	}
 	if m.isDefaultServer(s) {
 		return brandName
 	}
@@ -1346,8 +1221,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	if k == "ctrl+c" {
 		return m.requestQuit(true)
 	}
-	// While the URL field has focus, letters are text: q types a q.
-	if k == "q" && !m.editingURL() {
+	if k == "q" {
 		return m.requestQuit(false)
 	}
 	if m.width < minWidth || m.height < minHeight {
@@ -1371,18 +1245,18 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
-	// b cycles the backdrop on every page, except while typing an address.
-	if k == "b" && !m.editingURL() {
+	// b cycles the backdrop on every page.
+	if k == "b" {
 		m.cycleBackdrop()
 		return nil
 	}
 	// f switches how the ribbons give way to the page.
-	if k == "f" && !m.editingURL() {
+	if k == "f" {
 		m.cycleHalo()
 		return nil
 	}
 	// v switches the picture itself.
-	if k == "v" && !m.editingURL() {
+	if k == "v" {
 		m.cycleStyle()
 		return nil
 	}
@@ -1458,35 +1332,15 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 
 	case signChoose:
 		switch k {
-		case "down", "tab":
-			m.setChoice(choiceSelf)
-		case "up", "shift+tab":
-			m.setChoice(choiceCloud)
-		case "enter":
+		case "enter", "space":
 			return m.startSignIn()
-		case "esc":
+		case "esc", "backspace":
 			if m.canReturnToSignDone() {
-				m.signPhase = signDone // back out of "switch server"
+				m.signPhase = signDone
 				m.signGreetFrame = 0
-				m.focusURL()
 				return nil
 			}
 			m.goTo(stepWelcome)
-		default:
-			if m.signChoice == choiceSelf {
-				m.urlErr = ""
-				var cmd tea.Cmd
-				m.urlInput, cmd = m.urlInput.Update(msg)
-				return cmd
-			}
-			switch k {
-			case "j":
-				m.setChoice(choiceSelf)
-			case "k":
-				m.setChoice(choiceCloud)
-			case "backspace":
-				m.goTo(stepWelcome)
-			}
 		}
 
 	case signConnecting:
@@ -1495,7 +1349,6 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.cancelSignIn()
 			m.signRun++ // whatever the stopped attempt still says is ignored
 			m.signPhase = signChoose
-			m.focusURL()
 			return m.loadStatus()
 		case "c", "y":
 			if m.signURL != "" {
@@ -1512,7 +1365,6 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 				return m.preflight()
 			}
 			m.signPhase = signChoose
-			m.focusURL()
 			return m.startSignIn()
 		case "esc", "backspace":
 			if !m.statusKnown {
@@ -1520,7 +1372,6 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 				return nil
 			}
 			m.signPhase = signChoose
-			m.focusURL()
 		}
 
 	case signDone:
@@ -1530,10 +1381,6 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 		case "r":
 			m.signGreetFrame = 0 // the greeting types again, and the flare rolls out
 			m.flareWave()
-		case "s":
-			m.signPhase = signChoose
-			m.selfOpen.set(b2f(m.signChoice == choiceSelf))
-			m.focusURL()
 		case "esc", "backspace":
 			m.goTo(stepWelcome)
 		}
@@ -1680,14 +1527,11 @@ func (m *model) bindings() []key.Binding {
 			}
 			return []key.Binding{kb("esc", "cancel"), quit}
 		case signDone:
-			return []key.Binding{kb("enter", "continue"), kb("s", "switch server"), kb("esc", "back"), quit}
+			return []key.Binding{kb("enter", "continue"), kb("esc", "back"), quit}
 		case signError:
 			return []key.Binding{kb("enter", "try again"), kb("esc", "back"), quit}
 		}
-		if m.signChoice == choiceSelf {
-			return []key.Binding{kb("enter", "sign in"), kb("↑", brandName), kb("esc", "back"), kb("ctrl+c", "quit")}
-		}
-		return []key.Binding{kb("enter", "sign in"), kb("↓", "self-hosted"), kb("esc", "back"), quit}
+		return []key.Binding{kb("enter", "sign in"), kb("esc", "back"), quit}
 	case stepTools:
 		if !m.clientsKnown {
 			if m.clientsErr != "" {

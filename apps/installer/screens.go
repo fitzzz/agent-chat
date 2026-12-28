@@ -164,16 +164,7 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 
 	case signChoose:
 		out = m.heading("Sign in", "Your browser opens to sign in or create an account.", bw)
-		out = append(out, m.viewChoice(choiceCloud, bw)...)
-		out = append(out, m.viewChoice(choiceSelf, bw)...)
-		last := center(m.cta("Press enter to open your browser"), bw)
-		if m.urlErr != "" {
-			last = center(th.warn.Render(clip(m.urlErr, bw)), bw)
-		}
-		for len(out) < signInRows-1 {
-			out = append(out, "")
-		}
-		return block{lines: append(out, last), w: bw}
+		out = append(out, "", center(m.cta("Press enter to open your browser"), bw))
 
 	case signConnecting:
 		out = []string{
@@ -233,43 +224,6 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 		page = append(page, "")
 	}
 	return block{lines: page, w: bw}
-}
-
-// viewChoice draws one sign-in choice as a card. The two are peers: same
-// indent, same weight, and the one in focus wears the brand gradient. Under
-// Self-hosted, focus unfolds a real text field for the server address.
-func (m *model) viewChoice(choice, bw int) []string {
-	th := m.th
-	focused := m.signChoice == choice
-	name, tag := brandName, "Default"
-	if choice == choiceSelf {
-		name, tag = "Self-hosted", "Your own server"
-	}
-	inner := bw - 4
-	n := th.mute.Render(name)
-	if focused {
-		n = th.strong.Render(name)
-	}
-	t := th.dim.Render(tag)
-	gap := max(1, inner-2-lipgloss.Width(n)-lipgloss.Width(t))
-	rows := []string{m.arrow(focused) + n + strings.Repeat(" ", gap) + t}
-
-	if choice == choiceSelf {
-		open := m.selfOpen.pos
-		if m.noMotion {
-			open = b2f(focused)
-		}
-		if open > 0.5 {
-			m.urlInput.SetWidth(max(8, inner-5))
-			pad := lipgloss.NewStyle().Background(th.surface).Render(" ")
-			field := pad + m.urlInput.View()
-			rows = append(rows, "", shiftLine("  "+field, int(math.Round(m.shake.pos)), inner))
-		}
-	}
-	if focused {
-		return gradBox(th, rows, bw)
-	}
-	return box("", rows, bw, th.line)
 }
 
 // signGreetingLines builds the two-line signed-in welcome copy, clipping each

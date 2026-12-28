@@ -322,94 +322,22 @@ func TestDisconnectingAHarness(t *testing.T) {
 	}
 }
 
-func TestSelfHostedTypingAndEnter(t *testing.T) {
+func TestSignInUsesDefaultRelayWithoutServerPicker(t *testing.T) {
 	f := newFake(t, nil)
 	m := newTestModel(t, f.be, 120, 38, options{})
 	press(m, "enter")
 	s := screen(m)
-	// Both choices are on screen from the start, at the same indent.
-	cloud, self := -1, -1
-	for _, l := range strings.Split(s, "\n") {
-		if strings.Contains(l, "Agent Chat") && strings.Contains(l, "Default") {
-			cloud = ansi.StringWidth(l[:strings.Index(l, "Agent Chat")])
-		}
-		if strings.Contains(l, "Self-hosted") {
-			self = ansi.StringWidth(l[:strings.Index(l, "Self-hosted")])
-		}
+	if strings.Contains(s, "Self-hosted") || strings.Contains(s, "Your own server") {
+		t.Fatalf("Sign in must not offer a relay server picker:\n%s", s)
 	}
-	if cloud < 0 || self < 0 || cloud != self {
-		t.Fatalf("Agent Chat and Self-hosted must be peers at one indent (%d vs %d):\n%s", cloud, self, s)
+	if !strings.Contains(s, "Press enter to open your browser") {
+		t.Fatalf("Sign in should show the browser sign-in prompt:\n%s", s)
 	}
-
-	press(m, "down")
-	frames(m, 40)
-	if !m.editingURL() || !m.urlInput.Focused() {
-		t.Fatal("down should focus the Self-hosted URL field")
-	}
-	if s := screen(m); !strings.Contains(s, selfHostedExample) {
-		t.Fatalf("the URL field should show its placeholder:\n%s", s)
-	}
-
-	// Typing works at once, including letters that are keys elsewhere.
-	typeText(m, "https://chat.jqs-acme.tesst")
-	if got := m.urlInput.Value(); got != "https://chat.jqs-acme.tesst" {
-		t.Fatalf("typed text was not taken as written: %q", got)
-	}
-	if m.step != stepSignIn {
-		t.Fatal("typing q, j, k or s must not leave the field")
-	}
-	press(m, "backspace", "backspace", "backspace")
-	typeText(m, "st")
-	press(m, "left", "left", "left", "left", "left") // arrows move inside the field
-	if got := m.urlInput.Value(); got != "https://chat.jqs-acme.test" {
-		t.Fatalf("backspace and retyping: %q", got)
-	}
-	pump(m, m.handle(tea.PasteMsg{Content: "/"})) // paste works too
-	if got := m.urlInput.Value(); got != "https://chat.jqs-acme/.test" {
-		t.Fatalf("paste should insert at the cursor: %q", got)
-	}
-	press(m, "backspace")
-	if s := screen(m); !strings.Contains(s, "https://chat.jqs-acme.test") {
-		t.Fatalf("the typed address should be on screen:\n%s", s)
-	}
-
 	press(m, "enter")
 	if m.signPhase != signDone {
-		t.Fatalf("enter should sign in to the typed server (phase %d, %s)", m.signPhase, m.signErr)
+		t.Fatalf("enter should sign in to the default relay (phase %d, %s)", m.signPhase, m.signErr)
 	}
-	wantCall(t, f, "setup --server https://chat.jqs-acme.test --json\tstdin=handle")
-	frames(m, 80)
-	if m.signServer != "https://chat.jqs-acme.test" || strings.Contains(screen(m), "This PC ›") {
-		t.Fatalf("signed in to the typed server, with the track put away (server %q):\n%s", m.signServer, screen(m))
-	}
-}
-
-func TestSelfHostedRejectsBadAddresses(t *testing.T) {
-	f := newFake(t, nil)
-	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "down")
-	press(m, "enter") // empty
-	if m.signPhase != signChoose || m.urlErr == "" {
-		t.Fatal("an empty address must be refused with a message")
-	}
-	typeText(m, "http://chat.acme.test")
-	press(m, "enter")
-	if m.signPhase != signChoose || !strings.Contains(m.urlErr, "https://") {
-		t.Fatalf("plain http to another machine must be refused: %q", m.urlErr)
-	}
-	if f.called("setup") {
-		t.Fatal("a refused address must never reach the CLI")
-	}
-	for _, ok := range []string{"https://chat.acme.test", "chat.acme.test", "http://127.0.0.1:8080", "http://localhost:3000/"} {
-		if _, problem := checkServerURL(ok); problem != "" {
-			t.Errorf("%q should be accepted: %s", ok, problem)
-		}
-	}
-	for _, bad := range []string{"", "ftp://x.test", "https://", "http://10.0.0.5", "https://user:pw@chat.acme.test", "not a url"} {
-		if _, problem := checkServerURL(bad); problem == "" {
-			t.Errorf("%q should be refused", bad)
-		}
-	}
+	wantCall(t, f, "setup --server "+fakeDefaultServer+" --json\tstdin=handle")
 }
 
 func TestSignInErrorAndRetry(t *testing.T) {
@@ -476,28 +404,17 @@ func TestEscWhileWaitingStopsSignIn(t *testing.T) {
 	}
 }
 
-func TestAlreadySignedInOffersSwitchServer(t *testing.T) {
+func TestAlreadySignedInContinuesWithoutSwitchServer(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 120, 38, options{})
 	press(m, "enter")
 	s := screen(m)
-	if !strings.Contains(s, "✓ Signed in") || !strings.Contains(s, "switch server") {
-		t.Fatalf("a signed-in PC should say so and offer to switch:\n%s", s)
+	if !strings.Contains(s, "✓ Signed in") || strings.Contains(s, "switch server") {
+		t.Fatalf("a signed-in PC should say so without offering switch server:\n%s", s)
 	}
-	press(m, "s")
-	if m.signPhase != signChoose {
-		t.Fatal("s should open the choice")
-	}
-	press(m, "esc")
-	if m.signPhase != signDone || m.step != stepSignIn {
-		t.Fatal("esc should back out of switching, still signed in")
-	}
-	press(m, "s", "down")
-	typeText(m, "https://chat.acme.test")
 	press(m, "enter")
-	wantCall(t, f, "setup --server https://chat.acme.test --json\tstdin=handle")
-	if f.state().Server != "https://chat.acme.test" {
-		t.Fatal("switching should sign in to the new server")
+	if m.step != stepTools {
+		t.Fatalf("enter on signed-in should advance to Tools, got step %d", m.step)
 	}
 }
 

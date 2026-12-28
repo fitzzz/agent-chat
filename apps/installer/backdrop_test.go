@@ -328,16 +328,6 @@ func TestBackdropKeysCycle(t *testing.T) {
 		}
 		checkFrame(t, m, "after v")
 	}
-
-	press(m, "enter", "down")
-	frames(m, 30)
-	typeText(m, "bfv")
-	if m.backdrop != backdropSubtle || m.halo != haloFeathered || m.style != styleAuto {
-		t.Fatal("typing b, f or v in the Self-hosted field must not change the backdrop")
-	}
-	if !strings.Contains(m.urlInput.Value(), "bfv") {
-		t.Fatalf("the letters should be typed into the field, got %q", m.urlInput.Value())
-	}
 }
 
 // --backdrop names each style.
