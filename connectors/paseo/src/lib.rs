@@ -51,14 +51,21 @@ const CLI_ENV: [&str; 7] = [
     "PASEO_HOME",
 ];
 
-/// Prefers the bundled headless CLI wrapper (`<appdir>/resources/bin/paseo`) when the configured
-/// `paseo` binary resolves to a Linux/macOS Electron desktop launcher (`AppRun` / `Paseo`), which
-/// otherwise prints startup logs to stdout and crashes without `$DISPLAY`.
-fn resolve_paseo_binary(configured: &str) -> PathBuf {
+/// Prefers the bundled headless CLI wrapper (`<appdir>/resources/bin/paseo` on Linux or
+/// `<bundle>/Contents/Resources/bin/paseo` on macOS) when the configured `paseo` binary resolves
+/// to a Linux/macOS Electron desktop launcher (`AppRun` / `Paseo`), which otherwise prints startup
+/// logs to stdout and crashes without `$DISPLAY`. When not found on `PATH`, falls back to standard
+/// macOS `/Applications/Paseo.app` and `$HOME/Applications/Paseo.app` bundle locations.
+fn resolve_paseo_binary_with(
+    configured: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    macos_applications_dir: &Path,
+) -> PathBuf {
     let candidate = PathBuf::from(configured);
     let resolved = if candidate.components().count() == 1 {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
+        path_env.and_then(|paths| {
+            std::env::split_paths(paths)
                 .map(|dir| dir.join(configured))
                 .find(|p| p.is_file())
         })
@@ -67,16 +74,59 @@ fn resolve_paseo_binary(configured: &str) -> PathBuf {
     } else {
         None
     };
-    if let Some(path) = resolved
-        && let Ok(canon) = std::fs::canonicalize(&path)
-        && let Some(app_dir) = canon.parent()
-    {
-        let headless = app_dir.join("resources").join("bin").join("paseo");
-        if headless.is_file() {
-            return headless;
+    if let Some(path) = resolved {
+        if let Ok(canon) = std::fs::canonicalize(&path)
+            && let Some(app_dir) = canon.parent()
+        {
+            let headless = app_dir.join("resources").join("bin").join("paseo");
+            if headless.is_file() {
+                return headless;
+            }
+            if let Some(macos_headless) = app_dir
+                .parent()
+                .map(|p| p.join("Resources").join("bin").join("paseo"))
+                && macos_headless.is_file()
+            {
+                return macos_headless;
+            }
+        }
+    } else {
+        let system_app = macos_applications_dir
+            .join("Paseo.app")
+            .join("Contents")
+            .join("Resources")
+            .join("bin")
+            .join("paseo");
+        if system_app.is_file() {
+            return system_app;
+        }
+        if let Some(home_dir) = home {
+            let user_app = home_dir
+                .join("Applications")
+                .join("Paseo.app")
+                .join("Contents")
+                .join("Resources")
+                .join("bin")
+                .join("paseo");
+            if user_app.is_file() {
+                return user_app;
+            }
         }
     }
     candidate
+}
+
+fn resolve_paseo_binary(configured: &str) -> PathBuf {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_paseo_binary_with(
+        configured,
+        path_env.as_deref(),
+        home.as_deref(),
+        Path::new("/Applications"),
+    )
 }
 
 /// Parses JSON from Paseo stdout, tolerating leading desktop startup log lines emitted by the
@@ -1453,5 +1503,45 @@ mod tests {
         let sessions = conn.discover().await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(door.ls_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resolve_paseo_binary_supports_macos_app_bundle_and_applications_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-paseo-macos-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("Applications");
+        let home = root.join("home");
+        let macos_bin = apps.join("Paseo.app/Contents/MacOS/Paseo");
+        let macos_cli = apps.join("Paseo.app/Contents/Resources/bin/paseo");
+        std::fs::create_dir_all(macos_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(macos_cli.parent().unwrap()).unwrap();
+        std::fs::write(&macos_bin, b"launcher").unwrap();
+        std::fs::write(&macos_cli, b"headless").unwrap();
+
+        // 1. Resolved `.app/Contents/MacOS/Paseo` upgrades to `../Resources/bin/paseo`.
+        let got_bundle = resolve_paseo_binary_with(
+            macos_bin.to_str().unwrap(),
+            None,
+            Some(&home),
+            &root.join("NoApps"),
+        );
+        assert_eq!(got_bundle, std::fs::canonicalize(&macos_cli).unwrap());
+
+        // 2. Missing from PATH falls back to `/Applications/Paseo.app/Contents/Resources/bin/paseo`.
+        let got_sys = resolve_paseo_binary_with("paseo", None, Some(&home), &apps);
+        assert_eq!(got_sys, macos_cli);
+
+        // 3. Missing from `/Applications` falls back to `$HOME/Applications/Paseo.app/...`.
+        let user_cli = home.join("Applications/Paseo.app/Contents/Resources/bin/paseo");
+        std::fs::create_dir_all(user_cli.parent().unwrap()).unwrap();
+        std::fs::write(&user_cli, b"user-headless").unwrap();
+        let got_user =
+            resolve_paseo_binary_with("paseo", None, Some(&home), &root.join("EmptyApps"));
+        assert_eq!(got_user, user_cli);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

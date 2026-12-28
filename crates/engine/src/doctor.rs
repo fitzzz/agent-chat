@@ -110,7 +110,10 @@ impl Engine {
             }
         };
         let secret_store = self.inner.platform.secrets.status().await;
-        if !matches!(secret_store, SecretStoreStatus::Ready) {
+        let macos_expected_plain_file = self.inner.platform.caps.os
+            == agentchat_platform_api::Os::Macos
+            && matches!(secret_store, SecretStoreStatus::PlainFileWarning { .. });
+        if !matches!(secret_store, SecretStoreStatus::Ready) && !macos_expected_plain_file {
             problems.push("secret store is not ready".to_string());
         }
         let sandbox = self.inner.platform.sandbox.strength();
@@ -202,5 +205,175 @@ impl Engine {
                 RuntimeProfile::Grokbot => Some("grokbot".to_string()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agentchat_platform_api::{Os, PlatformError, SecretStore, SecretStoreStatus};
+    use futures_util::future::BoxFuture;
+    use zeroize::Zeroizing;
+
+    use crate::{DaemonConfig, DaemonParts, Engine};
+
+    struct FixedStatusSecretStore {
+        inner: Arc<dyn SecretStore>,
+        status: SecretStoreStatus,
+    }
+
+    impl SecretStore for FixedStatusSecretStore {
+        fn status<'a, 'b>(&'a self) -> BoxFuture<'b, SecretStoreStatus>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            let status = self.status.clone();
+            Box::pin(async move { status })
+        }
+
+        fn get<'a, 'k, 'b>(
+            &'a self,
+            key: &'k str,
+        ) -> BoxFuture<'b, Result<Option<Zeroizing<Vec<u8>>>, PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            Self: 'b,
+        {
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            Box::pin(async move { inner.get(&key).await })
+        }
+
+        fn put<'a, 'k, 'v, 'b>(
+            &'a self,
+            key: &'k str,
+            value: &'v [u8],
+        ) -> BoxFuture<'b, Result<(), PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            'v: 'b,
+            Self: 'b,
+        {
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            let value = value.to_vec();
+            Box::pin(async move { inner.put(&key, &value).await })
+        }
+
+        fn delete<'a, 'k, 'b>(&'a self, key: &'k str) -> BoxFuture<'b, Result<(), PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            Self: 'b,
+        {
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            Box::pin(async move { inner.delete(&key).await })
+        }
+    }
+
+    async fn engine_with_secret_status(tag: &str, os: Os, status: SecretStoreStatus) -> Engine {
+        let store = Arc::new(agentchat_testkit::InMemoryStore::new());
+        let net = agentchat_testkit::SimNet::new();
+        let clock = Arc::new(agentchat_testkit::FakeClock::new(10_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> =
+            Arc::new(agentchat_testkit::SeededEntropy::new(91));
+        let ids = crate::rng::IdGen::new(
+            Arc::clone(&clock) as Arc<dyn agentchat_ports::Clock>,
+            Arc::clone(&entropy),
+        );
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-doctor-secret-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut platform = agentchat_testkit::fake_daemon_platform(root);
+        platform.caps.os = os;
+        platform.secrets = Arc::new(FixedStatusSecretStore {
+            inner: Arc::clone(&platform.secrets),
+            status,
+        });
+        let identity = crate::identity::LocalIdentity::load_or_create(
+            platform.secrets.as_ref(),
+            &ids,
+            "DoctorHost",
+        )
+        .await
+        .unwrap();
+        let link = Arc::new(net.attach(identity.me(), agentchat_ports::LinkKind::Relay));
+        Engine::new(
+            DaemonParts {
+                store: store as Arc<dyn agentchat_ports::Store>,
+                link,
+                directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(vec![])),
+                answerers: vec![],
+                platform,
+                clock: clock as Arc<dyn agentchat_ports::Clock>,
+                entropy,
+            },
+            DaemonConfig::default(),
+            identity,
+        )
+    }
+
+    #[tokio::test]
+    async fn doctor_accepts_macos_plain_file_secrets_but_fails_locked_unavailable_and_linux_plain()
+    {
+        let plain = SecretStoreStatus::PlainFileWarning {
+            path: "/Users/andres/.local/state/agent-chat/secrets".to_string(),
+        };
+
+        // macOS owner-only file store is expected on Day 1: honest status, `ok: true`.
+        let mac_plain = engine_with_secret_status("mac-plain", Os::Macos, plain.clone()).await;
+        let report = mac_plain.doctor().await;
+        assert!(report.ok, "problems: {:?}", report.problems);
+        assert_eq!(report.secret_store, plain);
+        assert!(report.problems.is_empty());
+
+        // macOS Locked and Unavailable remain fatal.
+        let mac_locked =
+            engine_with_secret_status("mac-locked", Os::Macos, SecretStoreStatus::Locked).await;
+        let report = mac_locked.doctor().await;
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p == "secret store is not ready")
+        );
+
+        let mac_unavail = engine_with_secret_status(
+            "mac-unavail",
+            Os::Macos,
+            SecretStoreStatus::Unavailable {
+                reason: "io error".to_string(),
+            },
+        )
+        .await;
+        let report = mac_unavail.doctor().await;
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p == "secret store is not ready")
+        );
+
+        // Linux PlainFileWarning behavior is unchanged (still marks doctor not-ok).
+        let linux_plain = engine_with_secret_status("linux-plain", Os::Linux, plain.clone()).await;
+        let report = linux_plain.doctor().await;
+        assert!(!report.ok);
+        assert_eq!(report.secret_store, plain);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p == "secret store is not ready")
+        );
     }
 }

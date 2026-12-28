@@ -56,6 +56,54 @@ pub(crate) struct HcSocketDoor {
     env_cache: Mutex<HashMap<(u32, u64), Option<String>>>,
 }
 
+fn normalized_basename(raw: &str) -> String {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    tail.trim().trim_end_matches(".exe").to_ascii_lowercase()
+}
+
+fn is_priority_herdr_proc(name: &str, exe: Option<&std::path::Path>, cmdline: &[String]) -> bool {
+    let matches_priority_name = |token: &str| {
+        matches!(
+            token,
+            "agentchat-mcp"
+                | "claude"
+                | "claude-code"
+                | "codex"
+                | "codex-aarch64-apple-darwin"
+                | "codex-x86_64-apple-darwin"
+                | "hc"
+                | "herdr"
+                | "herdr-core"
+                | "herdr-app"
+                | "herdrd"
+                | "opencode"
+                | "gemini"
+        )
+    };
+    if matches_priority_name(&normalized_basename(name)) {
+        return true;
+    }
+    if let Some(exe_path) = exe {
+        let norm_exe = exe_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if norm_exe.contains("/claude/versions/") {
+            return true;
+        }
+        if exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches_priority_name(&normalized_basename(n)))
+        {
+            return true;
+        }
+    }
+    cmdline
+        .first()
+        .is_some_and(|argv0| matches_priority_name(&normalized_basename(argv0)))
+}
+
 impl HcSocketDoor {
     pub(crate) fn new(
         env: ConnectorEnv,
@@ -72,20 +120,30 @@ impl HcSocketDoor {
         }
     }
 
-    /// Collects all distinct `hc` control sockets across live processes in deterministic order
-    /// (explicit `params.socket_path` first if configured).
+    /// Collects all distinct `hc` control sockets across own env and live processes in
+    /// deterministic order (explicit `params.socket_path` first if configured, then own env, then
+    /// high-probability non-SIP Herdr/agent processes before remaining processes).
     fn endpoints(&self) -> Vec<String> {
         if let Some(p) = &self.socket_path {
             return vec![p.clone()];
+        }
+        let mut out = Vec::new();
+        if let Ok(sock) = std::env::var(&self.socket_env)
+            && !sock.is_empty()
+        {
+            out.push(sock);
         }
         let wanted = [self.socket_env.as_str()];
         let procs = self.env.processes.list_processes();
         let live_keys: HashSet<(u32, u64)> =
             procs.iter().map(|p| (p.pid.0, p.started_at_ms)).collect();
+        let (mut prioritized, rest): (Vec<_>, Vec<_>) = procs
+            .into_iter()
+            .partition(|p| is_priority_herdr_proc(&p.name, p.exe.as_deref(), &p.cmdline));
+        prioritized.extend(rest);
         let mut cache = self.env_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|k, _| live_keys.contains(k));
-        let mut out = Vec::new();
-        for p in &procs {
+        for p in &prioritized {
             let key = (p.pid.0, p.started_at_ms);
             let value = cache
                 .entry(key)
@@ -305,5 +363,68 @@ mod tests {
         assert_eq!(door.endpoints(), vec!["/tmp/hc-reused.sock"]);
         assert_eq!(door.env_cache.lock().unwrap().len(), 1);
         assert!(door.env_cache.lock().unwrap().contains_key(&(100, 9999)));
+    }
+
+    #[test]
+    fn endpoints_prioritize_non_sip_agent_processes_and_survive_empty_zsh_env() {
+        let (env, procs) = crate::harness::env(
+            &json!({
+                "processes": [
+                    {
+                        "pid": 10,
+                        "parent": 1,
+                        "started_at_ms": 1000,
+                        "name": "zsh",
+                        "cmdline": ["/bin/zsh"],
+                        "env": {}
+                    },
+                    {
+                        "pid": 20,
+                        "parent": 10,
+                        "started_at_ms": 2000,
+                        "name": "vim",
+                        "cmdline": ["vim"],
+                        "env": {"HC_TEST_SOCK_MACOS": "/tmp/hc-low-priority.sock"}
+                    },
+                    {
+                        "pid": 30,
+                        "parent": 10,
+                        "started_at_ms": 3000,
+                        "name": "2.1.341",
+                        "cmdline": [],
+                        "env": {"HC_TEST_SOCK_MACOS": "/tmp/hc-claude-versioned.sock"}
+                    },
+                    {
+                        "pid": 40,
+                        "parent": 30,
+                        "started_at_ms": 4000,
+                        "name": "agentchat-mcp",
+                        "cmdline": ["agentchat-mcp"],
+                        "env": {"HC_TEST_SOCK_MACOS": "/tmp/hc-mcp.sock"}
+                    }
+                ]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        // Set symlink-versioned Claude `exe` path (as sysinfo reports on macOS).
+        {
+            let mut pmap = procs.processes.lock().unwrap();
+            let pid_30 = pmap.keys().copied().find(|p| p.0 == 30).unwrap();
+            pmap.get_mut(&pid_30).unwrap().exe = Some(std::path::PathBuf::from(
+                "/Users/andres/.local/share/claude/versions/2.1.341",
+            ));
+        }
+
+        let door = HcSocketDoor::new(env, "HC_TEST_SOCK_MACOS".to_string(), None, 1_000);
+        // Non-SIP agent processes (`claude` versioned binary & `agentchat-mcp`) are prioritized
+        // ahead of unrelated shell/editor processes (`zsh` returning empty env under SIP, `vim`).
+        assert_eq!(
+            door.endpoints(),
+            vec![
+                "/tmp/hc-claude-versioned.sock",
+                "/tmp/hc-mcp.sock",
+                "/tmp/hc-low-priority.sock",
+            ]
+        );
     }
 }

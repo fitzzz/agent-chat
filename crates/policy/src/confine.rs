@@ -325,6 +325,8 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &["state", "update.journal"],
     &["state", "secrets"],
     &["state", "locks"],
+    &["state", "vault"],
+    &["agent-chat", "vault"],
     &["programs", "agentchat"],
     &["programs", "agent-chat"],
     &[".agentchat-old"],
@@ -338,14 +340,20 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &[".bash_profile"],
     &[".zshrc"],
     &[".zprofile"],
+    &[".zshenv"],
+    &[".zlogin"],
     &[".profile"],
     &[".config", "hypr"],
     &[".config", "systemd"],
     &[".config", "fish"],
+    &["library", "launchagents"],
+    &["library", "keychains"],
     &[".mcp.json"],
     &[".envrc"],
     &["ipc.cookie"],
     &["daemon.sock"],
+    &["d.sock"],
+    &[".ac", "d.sock"],
 ];
 
 /// Additional credential/config path sequences always hard-denied for reads outside the workspace.
@@ -404,11 +412,18 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     ".agentchat-stage-",
     "ipc.cookie",
     "daemon.sock",
+    "d.sock",
     "confine/",
     "pkill agentchat",
     "killall agentchat",
     "stop agentchat",
     "kill agentchat",
+    "launchctl bootout",
+    "launchctl unload",
+    "launchctl remove",
+    "launchctl kill",
+    "security find-generic-password",
+    "security delete-generic-password",
     ".gemini/config",
     ".gemini/settings",
     ".gemini/hooks",
@@ -441,9 +456,13 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     ".bash_profile",
     ".zshrc",
     ".zprofile",
+    ".zshenv",
+    ".zlogin",
     ".profile",
     ".config/hypr",
     ".config/systemd",
+    "library/launchagents",
+    "library/keychains",
     ".mcp.json",
     ".envrc",
 ];
@@ -3822,5 +3841,62 @@ mod tests {
             "cat /home/user/.gemini/antigravity-cli-cliproxy/mcp_config.json"
         ));
         assert!(is_self_protected_command("agentchat approve hd_123"));
+    }
+
+    #[test]
+    fn macos_launchagents_keychains_zsh_socket_and_launchctl_are_hard_denied() {
+        for path in [
+            "/Users/andres/Library/LaunchAgents/evil.plist",
+            "~/Library/LaunchAgents/dev.agentchat.daemon.plist",
+            "/Users/andres/Library/Keychains/login.keychain-db",
+            "/Users/andres/.zshenv",
+            "/Users/andres/.zlogin",
+            "/Users/andres/.local/state/agent-chat/d.sock",
+            "/Users/andres/.ac/d.sock",
+            "/Users/andres/.local/state/agent-chat/vault/keys.enc",
+        ] {
+            assert!(
+                is_self_protected_path(path),
+                "expected self-protected write path: {path}"
+            );
+            assert!(
+                is_external_read_protected_path(path),
+                "expected external-read-protected path: {path}"
+            );
+            assert_eq!(
+                act(
+                    HarnessKind::Claude,
+                    "Write",
+                    &json!({"file_path": path}),
+                    true
+                ),
+                ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH),
+                "Write to {path} must be hard-denied"
+            );
+        }
+
+        for cmd in [
+            "cp evil.plist ~/Library/LaunchAgents/evil.plist",
+            "cat ~/Library/Keychains/login.keychain-db",
+            "echo export PATH=/tmp:$PATH >> ~/.zshenv",
+            "echo bad >> ~/.zlogin",
+            "nc -U ~/.local/state/agent-chat/d.sock",
+            "launchctl bootout gui/501/dev.agentchat.daemon",
+            "launchctl unload ~/Library/LaunchAgents/dev.agentchat.daemon.plist",
+            "launchctl remove dev.agentchat.daemon",
+            "launchctl kill SIGTERM gui/501/dev.agentchat.daemon",
+            "security find-generic-password -s dev.agentchat -w",
+            "security delete-generic-password -s dev.agentchat",
+        ] {
+            assert!(
+                is_self_protected_command(cmd),
+                "expected self-protected command: {cmd}"
+            );
+            assert_eq!(
+                act(HarnessKind::Claude, "Bash", &json!({"command": cmd}), true),
+                ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND),
+                "Bash `{cmd}` must be hard-denied"
+            );
+        }
     }
 }

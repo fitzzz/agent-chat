@@ -494,12 +494,21 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
         matches!(
             s,
             "hc" | "herdr"
+                | "herdr-core"
+                | "herdr-app"
+                | "herdrd"
                 | "paseo"
                 | "paseo.bin"
                 | "t3code"
                 | "tmux"
                 | "zellij"
                 | "screen"
+                | "ghostty"
+                | "iterm2"
+                | "terminal"
+                | "kitty"
+                | "wezterm-gui"
+                | "alacritty"
                 | "systemd"
                 | "init"
                 | "launchd"
@@ -513,11 +522,25 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
 fn token_matches_harness(token: &str, harness: HarnessKind) -> bool {
     match harness {
         HarnessKind::Claude => matches!(token, "claude" | "claude-code" | "claude_code"),
-        HarnessKind::Codex => token == "codex",
+        HarnessKind::Codex => matches!(
+            token,
+            "codex" | "codex-aarch64-apple-darwin" | "codex-x86_64-apple-darwin"
+        ),
         HarnessKind::Agy => {
             matches!(token, "agy" | "antigravity" | "antigravity-cli")
                 || token.starts_with("language_server_")
         }
+    }
+}
+
+fn path_matches_harness(raw: &str, harness: HarnessKind) -> bool {
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    match harness {
+        HarnessKind::Claude => {
+            norm.contains("/claude/versions/") || norm.contains("/@anthropic-ai/claude-code/")
+        }
+        HarnessKind::Codex => norm.contains("/@openai/codex/"),
+        HarnessKind::Agy => false,
     }
 }
 
@@ -530,10 +553,17 @@ fn proc_matches_harness(proc: &ProcessInfo, harness: HarnessKind) -> bool {
     if proc_name_matches(proc, |s| token_matches_harness(s, harness)) {
         return true;
     }
-    proc.cmdline
-        .iter()
-        .take(3)
-        .any(|arg| token_matches_harness(&normalized_basename(arg), harness))
+    if proc
+        .exe
+        .as_ref()
+        .is_some_and(|p| path_matches_harness(&p.to_string_lossy(), harness))
+    {
+        return true;
+    }
+    proc.cmdline.iter().take(4).any(|arg| {
+        token_matches_harness(&normalized_basename(arg), harness)
+            || path_matches_harness(arg, harness)
+    })
 }
 
 fn token_matches_any_known_harness(token: &str) -> bool {
@@ -543,6 +573,8 @@ fn token_matches_any_known_harness(token: &str) -> bool {
             | "claude-code"
             | "claude_code"
             | "codex"
+            | "codex-aarch64-apple-darwin"
+            | "codex-x86_64-apple-darwin"
             | "agy"
             | "antigravity"
             | "antigravity-cli"
@@ -570,10 +602,18 @@ fn proc_matches_any_known_harness(proc: &ProcessInfo) -> bool {
     if proc_name_matches(proc, token_matches_any_known_harness) {
         return true;
     }
-    proc.cmdline
-        .iter()
-        .take(3)
-        .any(|arg| token_matches_any_known_harness(&normalized_basename(arg)))
+    if proc.exe.as_ref().is_some_and(|p| {
+        let s = p.to_string_lossy();
+        path_matches_harness(&s, HarnessKind::Claude)
+            || path_matches_harness(&s, HarnessKind::Codex)
+    }) {
+        return true;
+    }
+    proc.cmdline.iter().take(4).any(|arg| {
+        token_matches_any_known_harness(&normalized_basename(arg))
+            || path_matches_harness(arg, HarnessKind::Claude)
+            || path_matches_harness(arg, HarnessKind::Codex)
+    })
 }
 
 /// Resolves the live long-lived harness process anchor `(pid, started_at_ms)` from a client's
@@ -1713,7 +1753,7 @@ impl Engine {
                 "user presence confirmation was cancelled".to_string(),
             )),
             Err(PlatformError::PermissionDenied(_)) => Err(EngineError::Forbidden(
-                "user presence was not verified: polkit denied the approval".to_string(),
+                "user presence was not verified: approval was denied".to_string(),
             )),
             Err(PlatformError::Unsupported(detail)) => Err(EngineError::Forbidden(format!(
                 "user presence verification is unavailable on this device: {detail}"
@@ -5034,6 +5074,191 @@ mod tests {
     }
 
     #[test]
+    fn resolve_hook_process_matches_macos_versioned_claude_node_wrappers_codex_cask_and_herdr_core()
+    {
+        let insp = agentchat_testkit::FakeProcessInspector::default();
+        insp.insert(
+            proc_info(1, None, 10, "launchd", &["/sbin/launchd"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            ProcessInfo {
+                pid: Pid(20),
+                parent: Some(Pid(1)),
+                started_at_ms: 200,
+                name: "herdr-core".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/herdr-core")),
+                cwd: Some(PathBuf::from("/Users/andres")),
+                cmdline: vec!["herdr-core".into()],
+            },
+            BTreeMap::new(),
+        );
+
+        // 1. macOS symlink-versioned Claude Code (`name = "2.1.341"`, empty cmdline under SIP).
+        insp.insert(
+            ProcessInfo {
+                pid: Pid(100),
+                parent: Some(Pid(20)),
+                started_at_ms: 1_000,
+                name: "2.1.341".into(),
+                exe: Some(PathBuf::from(
+                    "/Users/andres/.local/share/claude/versions/2.1.341",
+                )),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![],
+            },
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                101,
+                Some(100),
+                1_100,
+                "agentchat",
+                &["agentchat", "hook", "claude", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(101), HarnessKind::Claude),
+            Some(ProcessRef {
+                pid: Pid(100),
+                started_at_ms: 1_000,
+            })
+        );
+        assert_eq!(
+            resolve_session_process(&insp, Pid(101), None),
+            Some(ProcessRef {
+                pid: Pid(100),
+                started_at_ms: 1_000,
+            })
+        );
+
+        // 2. Node-installed Claude Code (`@anthropic-ai/claude-code/cli.js`).
+        insp.insert(
+            ProcessInfo {
+                pid: Pid(200),
+                parent: Some(Pid(20)),
+                started_at_ms: 2_000,
+                name: "node".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/node")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![
+                    "/opt/homebrew/bin/node".into(),
+                    "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            },
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                201,
+                Some(200),
+                2_100,
+                "agentchat",
+                &["agentchat", "hook", "claude", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(201), HarnessKind::Claude),
+            Some(ProcessRef {
+                pid: Pid(200),
+                started_at_ms: 2_000,
+            })
+        );
+        assert_eq!(
+            resolve_session_process(&insp, Pid(201), None),
+            Some(ProcessRef {
+                pid: Pid(200),
+                started_at_ms: 2_000,
+            })
+        );
+
+        // 3. Node-installed Codex (`@openai/codex/bin/codex.js`) and Homebrew Cask Codex.
+        insp.insert(
+            ProcessInfo {
+                pid: Pid(300),
+                parent: Some(Pid(20)),
+                started_at_ms: 3_000,
+                name: "node".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/node")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![
+                    "/opt/homebrew/bin/node".into(),
+                    "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js".into(),
+                ],
+            },
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                301,
+                Some(300),
+                3_100,
+                "agentchat",
+                &["agentchat", "hook", "codex", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(301), HarnessKind::Codex),
+            Some(ProcessRef {
+                pid: Pid(300),
+                started_at_ms: 3_000,
+            })
+        );
+
+        insp.insert(
+            ProcessInfo {
+                pid: Pid(400),
+                parent: Some(Pid(20)),
+                started_at_ms: 4_000,
+                name: "codex-aarch64-apple-darwin".into(),
+                exe: Some(PathBuf::from(
+                    "/opt/homebrew/Caskroom/codex/0.175.0/codex-aarch64-apple-darwin",
+                )),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["codex-aarch64-apple-darwin".into()],
+            },
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                401,
+                Some(400),
+                4_100,
+                "agentchat",
+                &["agentchat", "hook", "codex", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(401), HarnessKind::Codex),
+            Some(ProcessRef {
+                pid: Pid(400),
+                started_at_ms: 4_000,
+            })
+        );
+
+        // 4. Orphan hook directly under `herdr-core` fails closed (`None`).
+        insp.insert(
+            proc_info(
+                501,
+                Some(20),
+                5_100,
+                "agentchat",
+                &["agentchat", "hook", "claude", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(501), HarnessKind::Claude),
+            None
+        );
+    }
+
+    #[test]
     fn parse_mcp_endpoint_process_ref_handles_valid_and_legacy_ids() {
         assert_eq!(
             parse_mcp_endpoint_process_ref(&EndpointId("ep_mcp_400-1000_0123456789abcdef".into())),
@@ -6215,7 +6440,7 @@ mod tests {
             "err2={err2:?}"
         );
 
-        // 3. Polkit denied
+        // 3. Approval denied
         let eng3 = mk_engine(
             "denied",
             Arc::new(CustomPresence {
@@ -6227,7 +6452,7 @@ mod tests {
         .await;
         let err3 = eng3.verify_presence("test").await.unwrap_err();
         assert!(
-            matches!(&err3, EngineError::Forbidden(m) if m.contains("polkit denied")),
+            matches!(&err3, EngineError::Forbidden(m) if m.contains("approval was denied")),
             "err3={err3:?}"
         );
 

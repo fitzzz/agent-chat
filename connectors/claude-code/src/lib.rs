@@ -115,6 +115,50 @@ fn parse_state(raw: &str) -> SessionState {
     serde_json::from_value(Value::String(raw.to_string())).unwrap_or(SessionState::Unknown)
 }
 
+fn normalized_basename(raw: &str) -> String {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    tail.trim().trim_end_matches(".exe").to_ascii_lowercase()
+}
+
+fn is_claude_name(name: &str) -> bool {
+    matches!(name, "claude" | "claude-code")
+}
+
+fn is_claude_process(name: &str, exe: Option<&std::path::Path>, cmdline: &[String]) -> bool {
+    if is_claude_name(&normalized_basename(name)) {
+        return true;
+    }
+    let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
+    let argv0_base = normalized_basename(argv0);
+    if is_claude_name(&argv0_base) {
+        return true;
+    }
+    let norm_argv0 = argv0.replace('\\', "/").to_ascii_lowercase();
+    if norm_argv0.contains("/claude/versions/") {
+        return true;
+    }
+    if let Some(exe_path) = exe {
+        let norm_exe = exe_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if norm_exe.contains("/claude/versions/") {
+            return true;
+        }
+    }
+    if matches!(argv0_base.as_str(), "node" | "bun" | "deno") {
+        for arg in cmdline.iter().skip(1).take(3) {
+            let norm_arg = arg.replace('\\', "/").to_ascii_lowercase();
+            if norm_arg.contains("/@anthropic-ai/claude-code/")
+                || is_claude_name(&normalized_basename(arg))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl ClaudeCodeConnector {
     fn with_doors(
         manifest: ConnectorManifest,
@@ -151,10 +195,7 @@ impl ClaudeCodeConnector {
             .processes
             .list_processes()
             .into_iter()
-            .filter(|p| {
-                let argv0 = p.cmdline.first().map(String::as_str).unwrap_or_default();
-                p.name == "claude" || argv0.ends_with("/claude") || argv0.ends_with("\\claude.exe")
-            })
+            .filter(|p| is_claude_process(&p.name, p.exe.as_deref(), &p.cmdline))
             .map(|p| ProcessRef {
                 pid: p.pid,
                 started_at_ms: p.started_at_ms,
@@ -855,5 +896,70 @@ mod tests {
     #[test]
     fn bundled_manifest_parses_within_ceiling() {
         validate(&bundled_manifest().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn macos_versioned_symlink_and_node_claude_processes_are_detected() {
+        use std::path::Path;
+
+        // macOS native symlinked binary where sysinfo sets `name = "2.1.341"`.
+        assert!(is_claude_process(
+            "2.1.341",
+            Some(Path::new(
+                "/Users/andres/.local/share/claude/versions/2.1.341"
+            )),
+            &["claude".to_string()],
+        ));
+        // Full versioned path directly in argv0 even without `exe`.
+        assert!(is_claude_process(
+            "2.1.341",
+            None,
+            &["/Users/andres/.local/share/claude/versions/2.1.341".to_string()],
+        ));
+        // Empty cmdline (SIP / hardened runtime) with versioned `exe`.
+        assert!(is_claude_process(
+            "2.1.341",
+            Some(Path::new(
+                "/Users/andres/.local/share/claude/versions/2.1.341"
+            )),
+            &[],
+        ));
+        // Bare `argv0 = "claude"` when `name` differs.
+        assert!(is_claude_process("2.1.341", None, &["claude".to_string()],));
+        // Homebrew npm Node wrapper.
+        assert!(is_claude_process(
+            "node",
+            Some(Path::new("/opt/homebrew/bin/node")),
+            &[
+                "/opt/homebrew/bin/node".to_string(),
+                "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".to_string(),
+            ],
+        ));
+        // Bun / Deno wrapper pointing to a claude binary.
+        assert!(is_claude_process(
+            "bun",
+            None,
+            &[
+                "bun".to_string(),
+                "--smol".to_string(),
+                "/usr/local/bin/claude-code".to_string(),
+            ],
+        ));
+        // Unrelated processes and our own hook CLI are never mistaken for Claude Code.
+        assert!(!is_claude_process(
+            "node",
+            Some(Path::new("/opt/homebrew/bin/node")),
+            &["node".to_string(), "/opt/app/server.js".to_string()],
+        ));
+        assert!(!is_claude_process(
+            "agentchat",
+            Some(Path::new("/Users/andres/.local/bin/agentchat")),
+            &[
+                "agentchat".to_string(),
+                "hook".to_string(),
+                "claude".to_string(),
+                "PreToolUse".to_string(),
+            ],
+        ));
     }
 }

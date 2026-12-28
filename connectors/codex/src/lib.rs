@@ -151,21 +151,39 @@ fn paths_match(a: Option<&Path>, b: Option<&Path>) -> bool {
     }
 }
 
+fn normalized_basename(raw: &str) -> String {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    tail.trim().trim_end_matches(".exe").to_ascii_lowercase()
+}
+
+fn is_codex_basename(base: &str) -> bool {
+    matches!(
+        base,
+        "codex" | "codex-aarch64-apple-darwin" | "codex-x86_64-apple-darwin"
+    )
+}
+
 fn matches_codex_bin(arg: &str) -> bool {
-    arg == "codex"
-        || arg.ends_with("/codex")
-        || arg.ends_with("\\codex.exe")
-        || arg.ends_with("\\codex")
+    if is_codex_basename(&normalized_basename(arg)) {
+        return true;
+    }
+    let norm = arg.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/@openai/codex/")
 }
 
 fn is_codex_binary(name: &str, cmdline: &[String]) -> bool {
     let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
-    let argv1 = cmdline.get(1).map(String::as_str).unwrap_or_default();
-    let lower = name.trim().trim_end_matches(".exe").to_ascii_lowercase();
-    lower == "codex"
-        || matches_codex_bin(argv0)
-        || ((lower == "node" || argv0.ends_with("/node") || argv0.ends_with("\\node.exe"))
-            && matches_codex_bin(argv1))
+    let lower = normalized_basename(name);
+    let argv0_base = normalized_basename(argv0);
+    if is_codex_basename(&lower) || matches_codex_bin(argv0) {
+        return true;
+    }
+    if matches!(lower.as_str(), "node" | "bun" | "deno")
+        || matches!(argv0_base.as_str(), "node" | "bun" | "deno")
+    {
+        return cmdline.iter().skip(1).take(3).any(|a| matches_codex_bin(a));
+    }
+    false
 }
 
 fn is_codex_client_process(name: &str, cmdline: &[String]) -> bool {
@@ -2400,5 +2418,40 @@ mod tests {
             c.thread_endpoints.lock().unwrap().is_empty(),
             "stale thread bindings must be cleared when discovery returns 0 threads"
         );
+    }
+
+    #[test]
+    fn macos_homebrew_cask_and_npm_codex_binaries_are_recognized() {
+        assert!(matches_codex_bin(
+            "/opt/homebrew/Caskroom/codex/0.175.0/codex-aarch64-apple-darwin"
+        ));
+        assert!(matches_codex_bin(
+            "/usr/local/Caskroom/codex/0.175.0/codex-x86_64-apple-darwin"
+        ));
+        assert!(matches_codex_bin(
+            "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"
+        ));
+        assert!(is_codex_client_process(
+            "codex-aarch64-apple-darwin",
+            &["/opt/homebrew/Caskroom/codex/0.175.0/codex-aarch64-apple-darwin".into()],
+        ));
+        assert!(is_codex_app_server_process(
+            "codex-x86_64-apple-darwin",
+            &[
+                "/usr/local/Caskroom/codex/0.175.0/codex-x86_64-apple-darwin".into(),
+                "app-server".into(),
+            ],
+        ));
+        assert!(is_codex_client_process(
+            "node",
+            &[
+                "/opt/homebrew/bin/node".into(),
+                "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js".into(),
+            ],
+        ));
+        assert!(!is_codex_binary(
+            "node",
+            &["node".into(), "/opt/app/index.js".into()],
+        ));
     }
 }

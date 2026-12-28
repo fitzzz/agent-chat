@@ -120,7 +120,7 @@ pub(crate) fn known_agent_label(token: &str) -> Option<&'static str> {
         "agy" | "antigravity" | "antigravity-cli" => Some("Antigravity"),
         name if name.starts_with("language_server_") => Some("Antigravity"),
         "claude" | "claude-code" | "claude_code" => Some("Claude Code"),
-        "codex" => Some("Codex"),
+        "codex" | "codex-aarch64-apple-darwin" | "codex-x86_64-apple-darwin" => Some("Codex"),
         "opencode" => Some("OpenCode"),
         "cursor" | "cursor-agent" => Some("Cursor"),
         "gemini" | "gemini-cli" => Some("Gemini CLI"),
@@ -249,27 +249,44 @@ pub(crate) fn record_codex_hook_session(
 }
 
 fn is_host_or_init(proc: &ProcessInfo) -> bool {
-    let lower = proc
-        .name
-        .trim()
-        .trim_end_matches(".exe")
-        .to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "hc" | "herdr"
-            | "paseo"
-            | "paseo.bin"
-            | "t3code"
-            | "tmux"
-            | "zellij"
-            | "screen"
-            | "systemd"
-            | "init"
-            | "launchd"
-            | "tini"
-            | "docker-init"
-            | "dumb-init"
-    )
+    let matches_host = |raw: &str| {
+        matches!(
+            raw.trim()
+                .trim_end_matches(".exe")
+                .to_ascii_lowercase()
+                .as_str(),
+            "hc" | "herdr"
+                | "herdr-core"
+                | "herdr-app"
+                | "herdrd"
+                | "paseo"
+                | "paseo.bin"
+                | "t3code"
+                | "tmux"
+                | "zellij"
+                | "screen"
+                | "ghostty"
+                | "iterm2"
+                | "terminal"
+                | "kitty"
+                | "wezterm-gui"
+                | "alacritty"
+                | "systemd"
+                | "init"
+                | "launchd"
+                | "tini"
+                | "docker-init"
+                | "dumb-init"
+        )
+    };
+    if matches_host(&proc.name) {
+        return true;
+    }
+    proc.exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(matches_host)
 }
 
 fn is_own_binary(proc: &ProcessInfo) -> bool {
@@ -328,20 +345,29 @@ fn label_of_proc(proc: &ProcessInfo) -> Option<&'static str> {
     if let Some(label) = known_agent_label(&proc.name) {
         return Some(label);
     }
-    if let Some(exe_name) = proc
-        .exe
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        && let Some(label) = known_agent_label(exe_name)
-    {
-        return Some(label);
+    if let Some(exe) = proc.exe.as_ref() {
+        let norm_exe = exe
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if norm_exe.contains("/claude/versions/") {
+            return Some("Claude Code");
+        }
+        if let Some(exe_name) = exe.file_name().and_then(|n| n.to_str())
+            && let Some(label) = known_agent_label(exe_name)
+        {
+            return Some(label);
+        }
     }
-    for arg in proc.cmdline.iter().take(3) {
-        let base = Path::new(arg)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(arg);
+    for arg in proc.cmdline.iter().take(4) {
+        let norm = arg.replace('\\', "/").to_ascii_lowercase();
+        if norm.contains("/@anthropic-ai/claude-code/") || norm.contains("/claude/versions/") {
+            return Some("Claude Code");
+        }
+        if norm.contains("/@openai/codex/") {
+            return Some("Codex");
+        }
+        let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
         if let Some(label) = known_agent_label(base) {
             return Some(label);
         }
@@ -915,6 +941,8 @@ mod mcp_session_naming_tests {
         for (name, label) in [
             ("claude", "Claude Code"),
             ("claude_code", "Claude Code"),
+            ("codex-aarch64-apple-darwin", "Codex"),
+            ("codex-x86_64-apple-darwin", "Codex"),
             ("language_server_linux_x64", "Antigravity"),
             ("language_server_linux_arm64", "Antigravity"),
             ("language_server_windows_x64.exe", "Antigravity"),
@@ -922,5 +950,193 @@ mod mcp_session_naming_tests {
             assert_eq!(super::known_agent_label(name), Some(label), "{name}");
         }
         assert_eq!(super::known_agent_label("language-server"), None);
+    }
+
+    #[test]
+    fn resolve_anchor_handles_macos_claude_versions_node_wrappers_codex_cask_and_herdr_core() {
+        use std::collections::BTreeMap;
+
+        // 1. macOS symlink-versioned Claude Code with empty cmdline (SIP/hardened runtime).
+        let inspector = agentchat_testkit::FakeProcessInspector::default();
+        for p in [
+            ProcessInfo {
+                pid: Pid(10),
+                parent: Some(Pid(1)),
+                started_at_ms: 10,
+                name: "herdr-core".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/herdr-core")),
+                cwd: Some(PathBuf::from("/Users/andres")),
+                cmdline: vec!["herdr-core".into()],
+            },
+            ProcessInfo {
+                pid: Pid(20),
+                parent: Some(Pid(10)),
+                started_at_ms: 20,
+                name: "2.1.341".into(),
+                exe: Some(PathBuf::from(
+                    "/Users/andres/.local/share/claude/versions/2.1.341",
+                )),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![],
+            },
+            ProcessInfo {
+                pid: Pid(30),
+                parent: Some(Pid(20)),
+                started_at_ms: 30,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/Users/andres/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+        ] {
+            inspector.insert(p, BTreeMap::new());
+        }
+        let claude_anchor = super::resolve_anchor(
+            &inspector,
+            Pid(30),
+            &agentchat_ipc_contract::ShimContext::default(),
+            None,
+        )
+        .expect("versioned claude anchor");
+        assert_eq!(claude_anchor.anchor_proc.pid, Pid(20));
+        assert_eq!(claude_anchor.runs_in, "Claude Code");
+
+        // 2. Node-installed Claude Code (`@anthropic-ai/claude-code/cli.js`) anchors to the node PID.
+        for p in [
+            ProcessInfo {
+                pid: Pid(120),
+                parent: Some(Pid(10)),
+                started_at_ms: 120,
+                name: "node".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/node")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![
+                    "/opt/homebrew/bin/node".into(),
+                    "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            },
+            ProcessInfo {
+                pid: Pid(130),
+                parent: Some(Pid(120)),
+                started_at_ms: 130,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/Users/andres/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+        ] {
+            inspector.insert(p, BTreeMap::new());
+        }
+        let npm_claude = super::resolve_anchor(
+            &inspector,
+            Pid(130),
+            &agentchat_ipc_contract::ShimContext::default(),
+            None,
+        )
+        .expect("npm claude anchor");
+        assert_eq!(npm_claude.anchor_proc.pid, Pid(120));
+        assert_eq!(npm_claude.runs_in, "Claude Code");
+
+        // 3. Node-installed Codex (`@openai/codex/bin/codex.js`) and Homebrew Cask Codex.
+        for p in [
+            ProcessInfo {
+                pid: Pid(220),
+                parent: Some(Pid(10)),
+                started_at_ms: 220,
+                name: "node".into(),
+                exe: Some(PathBuf::from("/opt/homebrew/bin/node")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec![
+                    "/opt/homebrew/bin/node".into(),
+                    "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js".into(),
+                ],
+            },
+            ProcessInfo {
+                pid: Pid(230),
+                parent: Some(Pid(220)),
+                started_at_ms: 230,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/Users/andres/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+            ProcessInfo {
+                pid: Pid(320),
+                parent: Some(Pid(10)),
+                started_at_ms: 320,
+                name: "codex-aarch64-apple-darwin".into(),
+                exe: Some(PathBuf::from(
+                    "/opt/homebrew/Caskroom/codex/0.175.0/codex-aarch64-apple-darwin",
+                )),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["codex-aarch64-apple-darwin".into()],
+            },
+            ProcessInfo {
+                pid: Pid(330),
+                parent: Some(Pid(320)),
+                started_at_ms: 330,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/Users/andres/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/Users/andres/repo")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+        ] {
+            inspector.insert(p, BTreeMap::new());
+        }
+        let npm_codex = super::resolve_anchor(
+            &inspector,
+            Pid(230),
+            &agentchat_ipc_contract::ShimContext::default(),
+            None,
+        )
+        .expect("npm codex anchor");
+        assert_eq!(npm_codex.anchor_proc.pid, Pid(220));
+        assert_eq!(npm_codex.runs_in, "Codex");
+
+        let cask_codex = super::resolve_anchor(
+            &inspector,
+            Pid(330),
+            &agentchat_ipc_contract::ShimContext::default(),
+            None,
+        )
+        .expect("cask codex anchor");
+        assert_eq!(cask_codex.anchor_proc.pid, Pid(320));
+        assert_eq!(cask_codex.runs_in, "Codex");
+
+        // 4. Unknown MCP client directly under `herdr-core` / `ghostty` never steals the host PID.
+        for (host_pid, host_name, shim_pid) in [(410, "herdr-core", 420), (430, "ghostty", 440)] {
+            inspector.insert(
+                ProcessInfo {
+                    pid: Pid(host_pid),
+                    parent: Some(Pid(1)),
+                    started_at_ms: u64::from(host_pid),
+                    name: host_name.into(),
+                    exe: None,
+                    cwd: None,
+                    cmdline: vec![host_name.into()],
+                },
+                BTreeMap::new(),
+            );
+            inspector.insert(
+                ProcessInfo {
+                    pid: Pid(shim_pid),
+                    parent: Some(Pid(host_pid)),
+                    started_at_ms: u64::from(shim_pid),
+                    name: "agentchat-mcp".into(),
+                    exe: None,
+                    cwd: None,
+                    cmdline: vec!["agentchat-mcp".into()],
+                },
+                BTreeMap::new(),
+            );
+            let fallback = super::resolve_anchor(
+                &inspector,
+                Pid(shim_pid),
+                &agentchat_ipc_contract::ShimContext::default(),
+                None,
+            )
+            .expect("fallback anchor");
+            assert_eq!(fallback.anchor_proc.pid, Pid(shim_pid), "{host_name}");
+        }
     }
 }

@@ -19,7 +19,17 @@ const REPLACED_SUFFIXES: [&str; 4] = [" (deleted)", ".old", ".bak", ".tmp"];
 /// `agentchat` options that may stand before the subcommand. Each takes a value.
 const GLOBAL_OPTIONS: [&str; 2] = ["--endpoint", "--title"];
 /// Host apps that own the sessions started inside them.
-const DESKTOP_HOSTS: [&str; 5] = ["hc", "herdr", "paseo", "paseo.bin", "t3code"];
+const DESKTOP_HOSTS: [&str; 9] = [
+    "hc",
+    "herdr",
+    "herdr-core",
+    "herdr-app",
+    "Herdr",
+    "paseo",
+    "paseo.bin",
+    "Paseo",
+    "t3code",
+];
 
 /// Who a connecting process speaks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -487,5 +497,17 @@ mod tests {
             ),
             "{claim:?}"
         );
+    }
+
+    #[test]
+    fn macos_desktop_hosts_are_treated_as_enclosed() {
+        let state = State::with("macos-hosts", &["it-bot"]);
+        for host in ["herdr-core", "herdr-app", "Herdr", "Paseo"] {
+            assert_eq!(
+                state.claim_under(host, process("agentchat-mcp", &["agentchat-mcp"])),
+                BotClaim::NotABot,
+                "{host} must be recognized as an enclosing desktop host"
+            );
+        }
     }
 }
