@@ -1,6 +1,5 @@
 //! Small helpers shared by the API and dashboard handlers.
 
-use agentchat_brand::Brand;
 use agentchat_server_contract::DirectoryParticipant;
 use agentchat_server_contract::web::InstallCommand;
 
@@ -21,36 +20,16 @@ fn sh_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn ps_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "''"))
-}
-
 /// OS-specific install commands with the server URL pre-filled and shell-quoted.
 #[must_use]
 pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
-    let brand = Brand::CURRENT;
-    let env = brand.env_var("SERVER");
     let unix_url = sh_quote(&format!("{origin}/install/unix"));
     let unix_origin = sh_quote(origin);
-    let ps_origin = ps_quote(origin);
-    let ps_url = ps_quote(&format!("{origin}/install.ps1"));
-    vec![
-        InstallCommand {
-            os: "linux".into(),
-            label: "Linux".into(),
-            command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
-        },
-        InstallCommand {
-            os: "macos".into(),
-            label: "macOS".into(),
-            command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
-        },
-        InstallCommand {
-            os: "windows".into(),
-            label: "Windows (PowerShell)".into(),
-            command: format!("$env:{env}={ps_origin}; irm {ps_url} | iex"),
-        },
-    ]
+    vec![InstallCommand {
+        os: "linux".into(),
+        label: "Linux".into(),
+        command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
+    }]
 }
 
 /// A participant's directory entry: public identity, active devices, online flag. Never email.

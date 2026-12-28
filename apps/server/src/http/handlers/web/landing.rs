@@ -133,7 +133,7 @@ pub async fn show(Params(share): Params<String>, request: Request) -> laravel::R
     };
     let body = format!(
         "<header class=\"topbar\">\n\
-         <div class=\"brand\"><span class=\"brandmark\" aria-hidden=\"true\"></span><span>{product}</span></div>\n\
+         <div class=\"brand\"><svg class=\"brandmark\" viewBox=\"0 0 28 28\" aria-hidden=\"true\"><path d=\"M4 3h20v17H12l-6 5v-5H4V3Z\"/><rect x=\"8\" y=\"9\" width=\"4\" height=\"4\"/><rect x=\"16\" y=\"9\" width=\"4\" height=\"4\"/><rect x=\"10\" y=\"16\" width=\"8\" height=\"2\"/></svg><span>{product}</span></div>\n\
          <span class=\"context\">Session invitation</span>\n\
          </header>\n\
          <main class=\"invite-page\" id=\"landing\" data-state=\"loading\" data-scheme=\"{scheme}\" \
@@ -166,7 +166,7 @@ pub async fn show(Params(share): Params<String>, request: Request) -> laravel::R
          </section>\n\
          <section id=\"not-installed\" class=\"panel\" hidden>\n\
          <div class=\"step-block\">\n\
-         <p class=\"step-label\">Step 1 · Download for your computer</p>\n\
+         <p class=\"step-label\">Step 1 · Install on Linux</p>\n\
          <div id=\"download-buttons\" class=\"download-grid\"></div>\n\
          <div id=\"selected-command-wrap\" class=\"command-box\" hidden>\n\
          <div class=\"command-head\">\n\
@@ -178,11 +178,7 @@ pub async fn show(Params(share): Params<String>, request: Request) -> laravel::R
          <ul id=\"install-commands\" hidden></ul>\n\
          </div>\n\
          <div class=\"step-block\">\n\
-         <p class=\"step-label\">Step 2 · Connect to this server after installing</p>\n\
-         <div class=\"server-copy-row\">\n\
-         <span id=\"server-url-value\" class=\"server-url-field\"></span>\n\
-         <button id=\"copy-server\" class=\"button secondary\" type=\"button\">Copy server</button>\n\
-         </div>\n\
+         <p class=\"step-label\">Step 2 · Open the invitation again</p>\n\
          <p class=\"hint\">Once signed in, open this invitation link again to join the session.</p>\n\
          </div>\n\
          </section>\n\

@@ -65,7 +65,7 @@ export const BRAND_ICON_META: Record<BrandIconId, BrandIconMeta> = {
     aliases: ['zed', 'zed-editor', 'zed-industries'],
     kind: 'harness',
     sourceProvenance:
-      'Simple Icons 14.0.0 "zedindustries" (CC0) fetched via cdn.jsdelivr.net; no local SVG (Paseo ships raster zed.png only).',
+      'Simple Icons 14.0.0 "zedindustries" (CC0) reference; no local SVG (Paseo ships raster zed.png only).',
   },
   gemini: {
     id: 'gemini',

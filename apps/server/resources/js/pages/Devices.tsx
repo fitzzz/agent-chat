@@ -166,10 +166,6 @@ export default function Devices(props: DevicesPage) {
               </div>
             </div>
 
-            <div className="device-hero-server">
-              <span className="muted">Server:</span>
-              <span>{props.server_url || 'Agent Chat server'}</span>
-            </div>
           </section>
         </>
       ) : linking ? (

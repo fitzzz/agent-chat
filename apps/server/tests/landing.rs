@@ -319,11 +319,11 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
         .assert_see("setup --server $Server");
 
     let cmds = app::http::support::install_commands("https://chat.test");
-    let win = cmds.iter().find(|c| c.os == "windows").unwrap();
-    assert!(
-        !win.command.contains("setup --server"),
-        "Windows one-liner must not invoke setup twice (install.ps1 already runs setup): {}",
-        win.command
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].os, "linux");
+    assert_eq!(
+        cmds[0].command,
+        "curl -fsSL 'https://chat.test/install/unix' | sh -s -- --server 'https://chat.test'"
     );
 }
 

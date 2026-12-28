@@ -22,10 +22,10 @@ export default function Register() {
     <div className="centered-screen">
       <Head title="Create an account" />
       <form className="auth-card" onSubmit={submit}>
-        <div className="cell-person" style={{ gap: 10 }}>
-          <BrandMark size={24} />
-          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.04em' }}>{appName}</span>
-        </div>
+        <Link href="/home" className="auth-brand" aria-label="Agent Chat home">
+          <BrandMark size={28} />
+          <span>{appName}</span>
+        </Link>
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>Create an account</h1>
           <p className="muted" style={{ marginTop: 4 }}>

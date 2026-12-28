@@ -16,7 +16,10 @@ use support::{PASSWORD, ShareOptions, create_share, enroll, pair, user};
 #[laravel::test]
 async fn sign_in_by_email_or_handle_and_out(app: Application) {
     let alice = user("alice").await;
-    app.get("/").await.assert_redirect_to("/login");
+    app.get("/")
+        .await
+        .assert_ok()
+        .assert_see("Connect your team's agents in the same chat session.");
     app.get("/login").await.assert_inertia().component("Login");
 
     app.post("/login")
@@ -122,7 +125,7 @@ async fn every_page_renders_its_contract_props(app: Application) {
         .assert_inertia()
         .component("Install")
         .equals("server_url", "https://chat.test")
-        .has_count("install_commands", 3);
+        .has_count("install_commands", 1);
 
     app.get("/settings")
         .acting_as(&alice)
@@ -178,7 +181,7 @@ async fn login_throttle_canonicalizes_identity_and_enforces_independent_ip_bucke
             .await
             .assert_redirect_back_with_errors(&["email"]);
     }
-    // 6th attempt — even with a different alias and the right password — is throttled (429).
+    // 6th attempt - even with a different alias and the right password - is throttled (429).
     app.post("/login")
         .with_ip([198, 51, 100, 10])
         .from("/login")
@@ -197,7 +200,7 @@ async fn login_throttle_canonicalizes_identity_and_enforces_independent_ip_bucke
             .await
             .assert_redirect_back_with_errors(&["email"]);
     }
-    // 21st attempt from the same IP — even for a valid account — is blocked by the IP bucket.
+    // 21st attempt from the same IP - even for a valid account - is blocked by the IP bucket.
     app.post("/login")
         .with_ip(spray_ip)
         .from("/login")

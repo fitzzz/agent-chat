@@ -80,12 +80,9 @@ export function Layout({
 }) {
   const { props, url } = usePage<SharedProps>();
   const [profileOpen, setProfileOpen] = useState(false);
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [copiedServer, setCopiedServer] = useState(false);
 
   const profileRef = useRef<HTMLDivElement>(null);
-  const workspaceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
@@ -93,14 +90,10 @@ export function Layout({
       if (profileRef.current && !profileRef.current.contains(target)) {
         setProfileOpen(false);
       }
-      if (workspaceRef.current && !workspaceRef.current.contains(target)) {
-        setWorkspaceOpen(false);
-      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setProfileOpen(false);
-        setWorkspaceOpen(false);
         setMobileNavOpen(false);
       }
     };
@@ -111,18 +104,6 @@ export function Layout({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, []);
-
-  const serverUrl = props.server_url ?? '';
-  const copyServer = async () => {
-    if (!serverUrl) return;
-    try {
-      await navigator.clipboard.writeText(serverUrl);
-      setCopiedServer(true);
-      window.setTimeout(() => setCopiedServer(false), 1800);
-    } catch {
-      // Clipboard unavailable in non-secure test contexts.
-    }
-  };
 
   return (
     <>
@@ -153,10 +134,7 @@ export function Layout({
                 className="profile-btn"
                 aria-expanded={profileOpen}
                 aria-haspopup="menu"
-                onClick={() => {
-                  setProfileOpen((open) => !open);
-                  setWorkspaceOpen(false);
-                }}
+                onClick={() => setProfileOpen((open) => !open)}
               >
                 <span className="avatar" aria-hidden="true">
                   {initials(props.user.name)}
@@ -235,58 +213,6 @@ export function Layout({
               ))}
             </div>
           </nav>
-
-          <div className="sidebar-footer" ref={workspaceRef}>
-            {workspaceOpen && (
-              <div className="popover popover-bottom-left" role="menu" aria-label="Workspace details">
-                <div className="popover-header">
-                  <span className="popover-title">{props.app_name}</span>
-                  <span className="popover-sub">{serverUrl || 'Agent Chat server'}</span>
-                </div>
-                {serverUrl && (
-                  <button type="button" className="popover-item" role="menuitem" onClick={copyServer}>
-                    <span>{copiedServer ? 'Server address copied' : 'Copy server address'}</span>
-                  </button>
-                )}
-                <Link
-                  href="/install"
-                  className="popover-item"
-                  role="menuitem"
-                  onClick={() => setWorkspaceOpen(false)}
-                >
-                  <span>Install on another computer</span>
-                </Link>
-                <Link
-                  href="/settings"
-                  className="popover-item"
-                  role="menuitem"
-                  onClick={() => setWorkspaceOpen(false)}
-                >
-                  <span>Workspace settings</span>
-                </Link>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="workspace-trigger"
-              aria-expanded={workspaceOpen}
-              aria-haspopup="menu"
-              onClick={() => {
-                setWorkspaceOpen((open) => !open);
-                setProfileOpen(false);
-              }}
-            >
-              <span className="workspace-mark" aria-hidden="true">
-                <BrandMark size={16} />
-              </span>
-              <span className="workspace-meta">
-                <span className="workspace-name">{props.app_name}</span>
-                <span className="workspace-sub">Server details</span>
-              </span>
-              <ChevronDownIcon />
-            </button>
-          </div>
         </aside>
 
         <main className="main-col">

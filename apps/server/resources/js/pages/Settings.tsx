@@ -53,7 +53,6 @@ function ToggleControl({
 }
 
 export default function Settings(props: SettingsPage) {
-  const [copiedServer, setCopiedServer] = useState(false);
   const passwordForm = useForm({
     current_password: '',
     new_password: '',
@@ -112,16 +111,6 @@ export default function Settings(props: SettingsPage) {
     );
   };
 
-  const copyServer = async () => {
-    try {
-      await navigator.clipboard.writeText(props.server_url);
-      setCopiedServer(true);
-      window.setTimeout(() => setCopiedServer(false), 1800);
-    } catch {
-      // Clipboard unavailable.
-    }
-  };
-
   const sessions = props.sessions ?? [];
   const overridden = sessions.filter((session) => session.answering_mode !== defaultMode);
 
@@ -130,31 +119,7 @@ export default function Settings(props: SettingsPage) {
       title="Settings"
       subtitle="Your defaults for every shared session and this computer."
     >
-      {/* 1. Relay server FIRST (read-only + Copy URL on web portal) */}
-      <section className="settings-band" aria-labelledby="heading-server">
-        <div className="settings-band-head">
-          <h2 id="heading-server" className="settings-band-title">
-            Server
-          </h2>
-          <p className="settings-band-desc">
-            Where your account and encrypted mailbox live.
-          </p>
-        </div>
-
-        <div className="settings-band-body">
-          <div className="server-readonly-row">
-            <div className="server-readonly-box">{props.server_url}</div>
-            <button type="button" className="btn secondary" onClick={copyServer}>
-              {copiedServer ? 'Copied' : 'Copy URL'}
-            </button>
-          </div>
-          <p className="muted">
-            You are signed in to this server. To connect a computer to a different server, pass --server in the local app setup on that computer.
-          </p>
-        </div>
-      </section>
-
-      {/* 2. Default answering mode SECOND (Opus radio cards + sessions using a different mode) */}
+      {/* Default answering mode */}
       <section className="settings-band" aria-labelledby="heading-mode">
         <div className="settings-band-head">
           <h2 id="heading-mode" className="settings-band-title">

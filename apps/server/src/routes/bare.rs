@@ -3,7 +3,7 @@
 use laravel::prelude::*;
 
 use crate::http::handlers::api::account;
-use crate::http::handlers::web::{install, landing};
+use crate::http::handlers::web::{home, install, landing};
 use crate::relay::ws;
 
 pub fn routes(route: &mut Router) {
@@ -18,4 +18,5 @@ pub fn routes(route: &mut Router) {
     route.get("/install.sh", install::shell_script);
     route.get("/install/unix", install::shell_script);
     route.get("/install.ps1", install::powershell_script);
+    route.get("/home-assets/{file}", home::asset);
 }

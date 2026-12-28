@@ -37,11 +37,9 @@ export default function People(props: PeoplePage) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const installUrl = props.server_url ? `${props.server_url}/install` : '/install';
-
   const copyInviteLink = async () => {
     try {
-      await navigator.clipboard.writeText(installUrl);
+      await navigator.clipboard.writeText(new URL('/install', window.location.origin).toString());
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {
@@ -464,12 +462,9 @@ export default function People(props: PeoplePage) {
               <p className="muted">
                 Share the install link below so they can install the local app and create an account.
               </p>
-              <div className="server-readonly-row">
-                <div className="server-readonly-box">{installUrl}</div>
-                <button type="button" className="btn secondary" onClick={copyInviteLink}>
-                  {copiedUrl ? 'Copied' : 'Copy link'}
-                </button>
-              </div>
+              <button type="button" className="btn secondary" onClick={copyInviteLink}>
+                {copiedUrl ? 'Copied' : 'Copy install link'}
+              </button>
             </section>
           </aside>
         </div>

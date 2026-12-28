@@ -240,16 +240,7 @@ export function orderInstallCommands(commands, userAgent) {
  * @returns {string}
  */
 export function downloadButtonLabel(os) {
-  switch (os) {
-    case 'linux':
-      return 'Download for Linux / Omarchy';
-    case 'windows':
-      return 'Download for Windows';
-    case 'macos':
-      return 'Download for Mac';
-    default:
-      return `Download for ${os}`;
-  }
+  return os === 'linux' ? 'Install on Linux' : `Install for ${os}`;
 }
 
 /**
@@ -448,7 +439,7 @@ async function main() {
     });
   });
 
-  // Step 1: Three direct OS download buttons (no OS dropdown).
+  // Step 1: Linux install command.
   const ordered = orderInstallCommands(props.install_commands, navigator.userAgent);
   const buttonsWrap = byId('download-buttons');
   const cmdWrap = byId('selected-command-wrap');
@@ -486,17 +477,6 @@ async function main() {
     });
   });
 
-  // Step 2: Read-only copyable company server URL.
-  byId('server-url-value').textContent = props.server_url;
-  const copyServerBtn = byId('copy-server');
-  copyServerBtn.addEventListener('click', () => {
-    void copyWithFallback(props.server_url, copyServerBtn, 'Copied', {
-      onFallback: (value) => {
-        const step = copyServerBtn.closest('.step-block') ?? panelNeedApp;
-        showCopyFallback(/** @type {HTMLElement} */ (step), 'copy-server-fallback', value);
-      },
-    });
-  });
 
   root.dataset.state = 'ready';
 }

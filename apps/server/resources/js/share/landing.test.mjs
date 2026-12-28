@@ -121,18 +121,12 @@ test('the handoff keeps the secret in the fragment, never the query', () => {
   );
 });
 
-test('install commands are ordered for the visitor OS', () => {
+test('Linux install command stays available without unverified platform claims', () => {
   const commands = [
     { os: 'linux', label: 'Linux', command: 'a' },
-    { os: 'macos', label: 'macOS', command: 'b' },
-    { os: 'windows', label: 'Windows', command: 'c' },
   ];
-  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')[0].os, 'windows');
-  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')[0].os, 'macos');
   assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (X11; Linux x86_64)')[0].os, 'linux');
-  assert.equal(downloadButtonLabel('linux'), 'Download for Linux / Omarchy');
-  assert.equal(downloadButtonLabel('windows'), 'Download for Windows');
-  assert.equal(downloadButtonLabel('macos'), 'Download for Mac');
+  assert.equal(downloadButtonLabel('linux'), 'Install on Linux');
 });
 
 test('group-chat descriptor renders group headline and calm note locally (server blind)', async () => {
@@ -234,14 +228,14 @@ test('copyWithFallback copies via clipboard and degrades cleanly on absent or re
 
   // Absent clipboard (non-secure HTTP context) must also degrade cleanly.
   fallbackText = '';
-  const buttonAbsent = { textContent: 'Copy server' };
-  const okAbsent = await copyWithFallback('https://chat.example.com', buttonAbsent, 'Copied', {
+  const buttonAbsent = { textContent: 'Copy command' };
+  const okAbsent = await copyWithFallback('curl -fsSL https://chat.example.com/install/unix | sh', buttonAbsent, 'Copied', {
     clipboard: null,
     onFallback: (text) => {
       fallbackText = text;
     },
   });
   assert.equal(okAbsent, false);
-  assert.equal(fallbackText, 'https://chat.example.com');
+  assert.equal(fallbackText, 'curl -fsSL https://chat.example.com/install/unix | sh');
   assert.equal(buttonAbsent.textContent, 'Select text below to copy');
 });

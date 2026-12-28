@@ -20,6 +20,7 @@ use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::validation::ValidRequest;
 
+use super::home;
 use crate::config::ServerSettings;
 use crate::domain::callback::{ValidatedCallback, validate_loopback_callback};
 use crate::domain::limits::{
@@ -51,24 +52,13 @@ use crate::store::shares::SessionRow;
 use crate::store::users::{UserRow, UserSettings};
 use crate::store::{activity, devices, friends, logins, settings, shares, users};
 
-const CONNECTOR_CATALOG: [(&str, &str); 17] = [
-    ("amp", "Amp"),
+const CONNECTOR_CATALOG: [(&str, &str); 6] = [
     ("antigravity", "Antigravity"),
     ("claude-code", "Claude Code"),
     ("codex", "Codex"),
-    ("copilot", "Copilot"),
-    ("crush", "Crush"),
-    ("cursor", "Cursor / Grok Build"),
-    ("gemini-cli", "Gemini CLI"),
-    ("goose", "Goose"),
-    ("grok", "Grok"),
+    ("grokbot", "GrokBot"),
     ("herdr", "Herdr"),
-    ("opencode", "OpenCode"),
     ("paseo", "Paseo"),
-    ("pi", "Pi"),
-    ("t3code", "T3 Code"),
-    ("windsurf", "Windsurf"),
-    ("zed", "Zed"),
 ];
 
 fn normalize_tool_key(raw: &str) -> String {
@@ -498,7 +488,7 @@ pub async fn login(
 
     auth.attempt(&normalized, &form.password).await?;
     rate_limit::clear(&account_key).await?;
-    Ok(Redirect::intended(dashboard, ()))
+    Ok(Redirect::intended(home::show, ()))
 }
 
 /// `GET /register`
@@ -579,7 +569,7 @@ pub async fn register(
     };
 
     auth.login(&created).await?;
-    Ok(Redirect::intended(dashboard, ()))
+    Ok(Redirect::intended(home::show, ()))
 }
 
 /// `POST /logout`
@@ -588,9 +578,8 @@ pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
     Ok(Redirect::to("/login"))
 }
 
-/// `GET /`
-#[laravel::auth::page(home)]
-pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+/// Shared dashboard rendering for the authenticated root route and the optional home handler.
+pub async fn dashboard_for(user: UserRow) -> laravel::Result<Page> {
     let now = now_ms();
     let (active, inactive): (Vec<_>, Vec<_>) = shares::sessions_for_user(user.id)
         .await?
@@ -624,6 +613,11 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
             inactive_sessions,
         },
     ))
+}
+
+/// Authenticated dashboard rendering used by the root landing handler.
+pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    dashboard_for(user).await
 }
 
 /// `GET /people` (and `GET /friends`): session-connected peers, accepted friends, and yourself

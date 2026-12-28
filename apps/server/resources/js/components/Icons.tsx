@@ -8,9 +8,10 @@ type IconProps = {
 export function BrandMark({ size = 24, className }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-      <rect x="2" y="3" width="15" height="13" rx="3" stroke="currentColor" strokeWidth="2.2" />
-      <rect x="11" y="12" width="15" height="13" rx="3" fill="#ffffff" stroke="currentColor" strokeWidth="2.2" />
-      <path d="M15 17.5h7M15 21h4.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <path d="M4 3h20v17H12l-6 5v-5H4V3Z" fill="#2455ef" />
+      <rect x="8" y="9" width="4" height="4" fill="#fff" />
+      <rect x="16" y="9" width="4" height="4" fill="#fff" />
+      <rect x="10" y="16" width="8" height="2" fill="#fff" />
     </svg>
   );
 }

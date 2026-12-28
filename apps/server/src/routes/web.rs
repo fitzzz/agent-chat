@@ -3,7 +3,7 @@
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
 
-use crate::http::handlers::web::dashboard;
+use crate::http::handlers::web::{dashboard, home};
 
 pub fn routes(route: &mut Router) {
     route.middleware(RedirectIfAuthenticated).group(|route| {
@@ -15,7 +15,6 @@ pub fn routes(route: &mut Router) {
 
     route.middleware(Authenticate).group(|route| {
         route.post("/logout", dashboard::logout);
-        route.get("/", dashboard::dashboard);
         route.get("/people", dashboard::people);
         route.get("/friends", dashboard::people);
         route.post("/friends/request", dashboard::send_friend_request);
@@ -50,4 +49,7 @@ pub fn routes(route: &mut Router) {
             dashboard::update_account_action_policy,
         );
     });
+
+    route.get("/", home::show);
+    route.get("/home", home::public);
 }

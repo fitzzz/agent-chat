@@ -1,21 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { DownloadIcon } from '../components/Icons';
-import { downloadOsLabel } from '../shared';
 import type { InstallCommand, InstallPage } from '../types/contracts';
 
 export default function Install(props: InstallPage) {
   const [selectedOs, setSelectedOs] = useState<string>(props.install_commands[0]?.os ?? 'linux');
   const [copiedOs, setCopiedOs] = useState<string | null>(null);
-  const [copiedServer, setCopiedServer] = useState(false);
   const cmdTimerRef = useRef<number | null>(null);
-  const serverTimerRef = useRef<number | null>(null);
   const cmdSeqRef = useRef(0);
 
   useEffect(() => {
     return () => {
       if (cmdTimerRef.current !== null) window.clearTimeout(cmdTimerRef.current);
-      if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current);
     };
   }, []);
 
@@ -43,36 +39,19 @@ export default function Install(props: InstallPage) {
     }
   };
 
-  const copyServer = async () => {
-    if (serverTimerRef.current !== null) {
-      window.clearTimeout(serverTimerRef.current);
-      serverTimerRef.current = null;
-    }
-    try {
-      await navigator.clipboard.writeText(props.server_url);
-      setCopiedServer(true);
-      serverTimerRef.current = window.setTimeout(() => {
-        setCopiedServer(false);
-        serverTimerRef.current = null;
-      }, 1800);
-    } catch {
-      setCopiedServer(false);
-    }
-  };
-
   return (
     <Layout
       title="Install"
-      subtitle="Install the local app on any computer, then sign in."
+      subtitle="Install the local app on Linux, then sign in."
       contextLabel="Local client"
     >
       <div className="walkthrough-steps">
         <section className="step-card" aria-labelledby="step-download">
           <h2 id="step-download" className="section-heading">
-            Step 1 · Download for your computer
+            Step 1 · Install on Linux
           </h2>
           <p className="muted">
-            Pick your operating system below to copy its installer command.
+            Copy the Linux installer command, then run it in a terminal.
           </p>
           <div className="os-buttons">
             {props.install_commands.map((command) => {
@@ -85,7 +64,7 @@ export default function Install(props: InstallPage) {
                   onClick={() => selectAndCopy(command)}
                 >
                   <DownloadIcon size={15} />
-                  <span>{downloadOsLabel(command.os)}</span>
+                  <span>Install on Linux</span>
                 </button>
               );
             })}
@@ -113,14 +92,8 @@ export default function Install(props: InstallPage) {
             Step 2 · Sign in after installing
           </h2>
           <p className="muted">
-            The local app connects to this server automatically. If you need the server address manually, copy it below.
+            The local app connects to Agent Chat automatically after installation. Open the sign-in link it prints in your browser.
           </p>
-          <div className="server-readonly-row">
-            <div className="server-readonly-box">{props.server_url}</div>
-            <button type="button" className="btn secondary" onClick={copyServer}>
-              {copiedServer ? 'Copied' : 'Copy server'}
-            </button>
-          </div>
         </section>
       </div>
     </Layout>

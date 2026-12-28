@@ -1563,7 +1563,7 @@ svg {
   background: var(--green-dot);
 }
 
-/* --- Settings (T-11 + T-20: Company server first, Radio cards second, generous title-description gap) --- */
+/* --- Settings bands and radio controls --- */
 
 .settings-band {
   display: grid;
@@ -2456,3 +2456,47 @@ svg {
     font-size: 15px;
   }
 }
+
+/* Agent Chat pixel theme overrides. */
+:root {
+  --bg: #ffffff;
+  --ink: #0b1932;
+  --muted: #41516a;
+  --dim: #667892;
+  --line: #dce4f0;
+  --line-strong: #b9c8dc;
+  --subtle: #f6fbff;
+  --active-bg: #eaf1ff;
+  --accent: #2455ef;
+  --accent-fg: #ffffff;
+  --focus: #2455ef;
+  --blue-ink: #2455ef;
+  --blue-bg: #eef3ff;
+}
+
+body { background: #f6fbff; }
+.topbar, .sidebar { background: #fff; }
+.brand-cell { color: var(--ink); }
+.brand-cell svg, .workspace-mark svg { color: var(--accent); }
+.nav-link.active { color: var(--accent); background: var(--active-bg); }
+.nav-link:hover, .workspace-trigger:hover, .profile-btn:hover { background: #f2f6ff; color: var(--ink); }
+.btn { background: var(--accent); border-color: var(--accent); box-shadow: 0 3px 0 #163fb3; }
+.btn:hover { background: #1746d4; border-color: #1746d4; }
+.btn.secondary { background: #fff; color: var(--ink); border-color: var(--line-strong); box-shadow: none; }
+.btn.secondary:hover { background: var(--blue-bg); border-color: var(--accent); color: var(--accent); }
+.text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(36,85,239,.14); }
+.auth-brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font-size: 18px; font-weight: 750; letter-spacing: -.04em; }
+.centered-screen { background: linear-gradient(180deg, #eaf3ff 0%, #f8fbff 45%, #fff 100%); }
+.auth-card { border-color: var(--line); border-radius: 12px; background: rgba(255,255,255,.96); box-shadow: 0 18px 48px rgba(29,64,120,.10); }
+.link-device-card, .step-card, .device-hero-card, .data-table-wrap, .settings-band, .empty-state { background: #fff; border-color: var(--line); }
+.workspace-mark { border-color: var(--line); background: var(--blue-bg); }
+.workspace-sub { color: var(--muted); }
+.popover { border-color: var(--line); box-shadow: 0 14px 36px rgba(29,64,120,.14); }
+.radio-card.selected, .device-tab.active { border-color: var(--accent); background: var(--blue-bg); }
+.radio-card.selected .radio-circle { border-color: var(--accent); background: var(--accent); }
+.status-dot.online { background: #15966a; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .auth-card { animation: portal-rise 420ms ease both; }
+}
+@keyframes portal-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
