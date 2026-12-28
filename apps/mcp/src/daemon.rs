@@ -455,19 +455,33 @@ impl DaemonAutostart {
         }
     }
 
-    /// Whether this install starts its daemon on demand. Read afresh each time, because an
-    /// install or upgrade can change it while this shim runs.
+    /// Whether this install starts its daemon automatically when missing. Read afresh each time,
+    /// because an install or upgrade can change it while this shim runs.
     fn is_enabled(&self) -> bool {
         self.requested
             || host_profile_pin_at(&self.host_profile) == Some(RuntimeProfile::Grokbot)
-            || self.receipt_says_on_demand()
+            || self.receipt_enables_autostart(std::env::consts::OS)
     }
 
-    fn receipt_says_on_demand(&self) -> bool {
+    fn receipt_supervisor(&self) -> Option<String> {
         std::fs::read_to_string(self.state_dir.join("install.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
-            .is_some_and(|r| r.get("supervisor").and_then(Value::as_str) == Some("on_demand"))
+            .and_then(|r| {
+                r.get("supervisor")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    fn receipt_enables_autostart(&self, os: &str) -> bool {
+        match self.receipt_supervisor().as_deref() {
+            Some("on_demand" | "launchd-user") => true,
+            None if os == "macos" => true,
+            _ => false,
+        }
     }
 
     /// The user turned automatic starts off, or `agentchat update` is swapping binaries and will
@@ -1870,8 +1884,33 @@ mod tests {
         assert_eq!(spawns(&dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
 
+        // `launchd-user` also autostart-kickstarts, while respecting `daemon.disabled` and update lock.
+        let (dir, target) = autostart_target("launchd-user", false, 1);
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"launchd-user"}"#).unwrap();
+        std::fs::write(dir.join("daemon.disabled"), "").unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 0);
+        std::fs::remove_file(dir.join("daemon.disabled")).unwrap();
+        assert!(!target.maybe_autostart_daemon().await);
+        assert_eq!(spawns(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // macOS dev installs without an install receipt still autostart; Linux without receipt does not.
+        let (dir, target) = autostart_target("macos-dev-no-receipt", false, 1);
+        let autostart = &target.endpoint_file.as_ref().unwrap().autostart;
+        assert!(autostart.receipt_enables_autostart("macos"));
+        assert!(!autostart.receipt_enables_autostart("linux"));
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"launchd-user"}"#).unwrap();
+        assert!(autostart.receipt_enables_autostart("macos"));
+        assert!(autostart.receipt_enables_autostart("linux"));
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"systemd-user"}"#).unwrap();
+        assert!(!autostart.receipt_enables_autostart("macos"));
+        assert!(!autostart.receipt_enables_autostart("linux"));
+        let _ = std::fs::remove_dir_all(&dir);
+
         // So is the host profile, when it names a managed container.
         let (dir, target) = autostart_target("host-profile", false, 1);
+        std::fs::write(dir.join("install.json"), r#"{"supervisor":"systemd-user"}"#).unwrap();
         for (pin, want) in [
             ("{}", 0),
             (r#"{"runtime_profile":"standard"}"#, 0),

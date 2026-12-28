@@ -860,6 +860,40 @@ pub async fn stop_daemon_gracefully_with_lock(
                 )
                 .await;
         }
+    } else if platform.os == "darwin" {
+        let uid_out = runner.run("id", &["-u"], None, SUBPROCESS_TIMEOUT).await;
+        if uid_out.available && uid_out.success {
+            let uid = uid_out.stdout.trim();
+            if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+                let target_spec = format!("gui/{uid}/{}.daemon", brand.reverse_dns);
+                let check = runner
+                    .run(
+                        "launchctl",
+                        &["print", &target_spec],
+                        None,
+                        SUBPROCESS_TIMEOUT,
+                    )
+                    .await;
+                if check.success && launchd_print_owns_binary(&check.stdout, &daemon_path) {
+                    let _ = runner
+                        .run(
+                            "launchctl",
+                            &["kill", "SIGTERM", &target_spec],
+                            None,
+                            SUBPROCESS_TIMEOUT,
+                        )
+                        .await;
+                    if let Some(lock_path) = daemon_lock {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        while !daemon_lock_released(lock_path)
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1073,6 +1107,11 @@ pub async fn restart_services_with_lock(
                             .await;
                         if check.success && launchd_print_owns_binary(&check.stdout, expected_path)
                         {
+                            if bin_name == brand.bin_tray
+                                && !check.stdout.contains("state = running")
+                            {
+                                continue;
+                            }
                             if bin_name == brand.bin_daemon {
                                 daemon_handled_by_launchd = true;
                                 let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
@@ -1523,5 +1562,210 @@ mod tests {
         restart(&runner, state.path()).await;
         let ran = runner.ran.lock().unwrap();
         assert!(ran.iter().any(|c| c.contains("cat agentchatd.service")));
+    }
+
+    const DARWIN: PlatformTarget = PlatformTarget {
+        os: "darwin",
+        arch: "aarch64",
+        exe_suffix: "",
+        format: ArchiveFormat::TarGz,
+    };
+
+    /// Fake `launchctl`/`id` runner with configurable `launchctl print` payloads.
+    struct DarwinRecorder {
+        daemon_print: String,
+        tray_print: String,
+        ran: Mutex<Vec<String>>,
+        spawned: Mutex<Vec<PathBuf>>,
+    }
+
+    impl CommandRunner for DarwinRecorder {
+        fn run<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            _stdin_bytes: Option<&'a [u8]>,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, CommandOutcome> {
+            let line = format!("{program} {}", args.join(" "));
+            self.ran.lock().unwrap().push(line);
+            let out = match (program, args) {
+                ("id", ["-u"]) => CommandOutcome {
+                    available: true,
+                    success: true,
+                    stdout: "501\n".to_string(),
+                    stderr: String::new(),
+                },
+                ("launchctl", ["print", target]) if target.ends_with(".daemon") => CommandOutcome {
+                    available: true,
+                    success: !self.daemon_print.is_empty(),
+                    stdout: self.daemon_print.clone(),
+                    stderr: String::new(),
+                },
+                ("launchctl", ["print", target]) if target.ends_with(".tray") => CommandOutcome {
+                    available: true,
+                    success: !self.tray_print.is_empty(),
+                    stdout: self.tray_print.clone(),
+                    stderr: String::new(),
+                },
+                ("launchctl", ["kill", "SIGTERM", _]) | ("launchctl", ["kickstart", "-k", _]) => {
+                    CommandOutcome {
+                        available: true,
+                        success: true,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }
+                }
+                _ => CommandOutcome {
+                    available: true,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            };
+            Box::pin(async move { out })
+        }
+
+        fn spawn_detached(&self, program: &Path) -> Result<(), String> {
+            self.spawned.lock().unwrap().push(program.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn darwin_stop_daemon_gracefully_sends_launchctl_kill_sigterm_when_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let daemon_bin = bin_dir.join(Brand::CURRENT.bin_daemon);
+        std::fs::write(&daemon_bin, b"").unwrap();
+        let lock_path = dir.path().join("daemon.lock");
+        std::fs::write(&lock_path, b"").unwrap();
+
+        let owned = DarwinRecorder {
+            daemon_print: format!("state = running\nprogram = {}\n", daemon_bin.display()),
+            tray_print: String::new(),
+            ran: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
+        };
+        stop_daemon_gracefully_with_lock(
+            &bin_dir,
+            DARWIN,
+            &Brand::CURRENT,
+            &owned,
+            &StubRpc { stops: false },
+            Some(&lock_path),
+        )
+        .await;
+        let expected_spec = format!("gui/501/{}.daemon", Brand::CURRENT.reverse_dns);
+        assert_eq!(
+            *owned.ran.lock().unwrap(),
+            vec![
+                "id -u".to_string(),
+                format!("launchctl print {expected_spec}"),
+                format!("launchctl kill SIGTERM {expected_spec}"),
+            ]
+        );
+
+        // Split install: LaunchAgent points to another path -> must NOT send SIGTERM.
+        let foreign = DarwinRecorder {
+            daemon_print: "state = running\nprogram = /other/bin/agentchatd\n".to_string(),
+            tray_print: String::new(),
+            ran: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
+        };
+        stop_daemon_gracefully_with_lock(
+            &bin_dir,
+            DARWIN,
+            &Brand::CURRENT,
+            &foreign,
+            &StubRpc { stops: false },
+            Some(&lock_path),
+        )
+        .await;
+        let ran = foreign.ran.lock().unwrap();
+        assert!(!ran.iter().any(|c| c.contains("launchctl kill")), "{ran:?}");
+    }
+
+    #[tokio::test]
+    async fn darwin_restart_skips_inert_tray_and_restarts_only_running_tray() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let daemon_bin = bin_dir.join(Brand::CURRENT.bin_daemon);
+        let tray_bin = bin_dir.join(Brand::CURRENT.bin_tray);
+        std::fs::write(&daemon_bin, b"").unwrap();
+        std::fs::write(&tray_bin, b"").unwrap();
+        let brand = Brand::CURRENT;
+        let installed = vec![brand.bin_daemon.to_string(), brand.bin_tray.to_string()];
+
+        // Stopped/inert tray (`state = not running`) must NOT be kickstarted.
+        let stopped_tray = DarwinRecorder {
+            daemon_print: format!("state = running\nprogram = {}\n", daemon_bin.display()),
+            tray_print: format!("state = not running\nprogram = {}\n", tray_bin.display()),
+            ran: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let res = restart_services_with_lock(
+            &bin_dir,
+            DARWIN,
+            &brand,
+            &installed,
+            &PreUpdateDaemonState {
+                running: true,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            &stopped_tray,
+            &StubRpc { stops: true },
+            None,
+        )
+        .await;
+        assert_eq!(res.restarted, vec![brand.bin_daemon]);
+        assert_eq!(res.daemon_outcome, Some(DaemonRestartOutcome::Restarted));
+        let ran = stopped_tray.ran.lock().unwrap().clone();
+        assert!(
+            ran.iter().any(|c| c
+                == &format!(
+                    "launchctl kickstart -k gui/501/{}.daemon",
+                    brand.reverse_dns
+                )),
+            "{ran:?}"
+        );
+        assert!(
+            !ran.iter()
+                .any(|c| c.contains(".tray") && c.contains("kickstart")),
+            "must not kickstart stopped macOS tray: {ran:?}"
+        );
+
+        // Running tray (`state = running`) IS kickstarted.
+        let running_tray = DarwinRecorder {
+            daemon_print: format!("state = running\nprogram = {}\n", daemon_bin.display()),
+            tray_print: format!("state = running\nprogram = {}\n", tray_bin.display()),
+            ran: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let res2 = restart_services_with_lock(
+            &bin_dir,
+            DARWIN,
+            &brand,
+            &installed,
+            &PreUpdateDaemonState {
+                running: true,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            &running_tray,
+            &StubRpc { stops: true },
+            None,
+        )
+        .await;
+        assert_eq!(res2.restarted, vec![brand.bin_daemon, brand.bin_tray]);
+        let ran2 = running_tray.ran.lock().unwrap();
+        assert!(
+            ran2.iter()
+                .any(|c| c == &format!("launchctl kickstart -k gui/501/{}.tray", brand.reverse_dns)),
+            "{ran2:?}"
+        );
     }
 }

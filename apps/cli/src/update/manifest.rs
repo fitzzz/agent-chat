@@ -264,6 +264,9 @@ pub struct PreviousInstallMeta {
 /// `supervisor` value for installs with no service manager: `agentchatd` is started when needed.
 pub const SUPERVISOR_ON_DEMAND: &str = "on_demand";
 
+/// `supervisor` value for macOS user LaunchAgent installs (`~/Library/LaunchAgents/dev.agentchat.daemon.plist`).
+pub const SUPERVISOR_LAUNCHD_USER: &str = "launchd-user";
+
 /// On-disk form of a receipt: its own fields plus the installer-owned supervisor.
 #[derive(Serialize)]
 struct StoredReceipt<'a> {
@@ -275,7 +278,8 @@ struct StoredReceipt<'a> {
 
 impl InstallReceipt {
     /// What keeps `agentchatd` running, as recorded by the install script: `"systemd-user"`,
-    /// [`SUPERVISOR_ON_DEMAND`], or `None` for receipts written before the key existed.
+    /// [`SUPERVISOR_LAUNCHD_USER`], [`SUPERVISOR_ON_DEMAND`], or `None` for receipts written
+    /// before the key existed.
     ///
     /// The installer owns this key, so it is read straight from `<state_dir>/install.json`
     /// rather than carried through update transactions; [`InstallReceipt::save`] keeps it.
@@ -925,6 +929,30 @@ mod tests {
             Some(SUPERVISOR_ON_DEMAND)
         );
         assert_eq!(InstallReceipt::load(dir.path()), Some(next));
+    }
+
+    #[test]
+    fn launchd_user_supervisor_survives_receipt_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            InstallReceipt::path(dir.path()),
+            r#"{"channel":"script","bin_dir":"/b","supervisor":"launchd-user"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            InstallReceipt::supervisor(dir.path()).as_deref(),
+            Some(SUPERVISOR_LAUNCHD_USER)
+        );
+        let next = InstallReceipt {
+            channel: "script".into(),
+            bin_dir: "/b2".into(),
+            ..Default::default()
+        };
+        next.save(dir.path()).unwrap();
+        assert_eq!(
+            InstallReceipt::supervisor(dir.path()).as_deref(),
+            Some(SUPERVISOR_LAUNCHD_USER)
+        );
     }
 
     #[test]

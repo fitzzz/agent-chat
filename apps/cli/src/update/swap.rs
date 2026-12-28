@@ -1143,7 +1143,8 @@ pub fn gc_old_quarantines(bin_dir: &Path, keep_tx_ids: &[&str], fs_ops: &dyn FsO
 /// Marks `staged` as executable using portable permission copy (Rule A6).
 ///
 /// Copies permissions from the currently running `agentchat` executable; if that fails, falls back
-/// to `chmod 0755` and propagates any failure.
+/// to `chmod 0755` and propagates any failure. On macOS (`darwin`), also clears any
+/// `com.apple.quarantine` extended attribute best-effort before `--version` smoke checks run.
 ///
 /// # Errors
 /// Returns `CliError::Io` if neither permission copy nor `chmod 0755` succeeds.
@@ -1155,29 +1156,38 @@ pub fn make_executable(
     if platform.os == "windows" {
         return Ok(());
     }
-    if let Ok(exe) = std::env::current_exe()
-        && fs_ops.copy_permissions(&exe, staged).is_ok()
-    {
-        return Ok(());
-    }
-    let status = Command::new("chmod")
-        .arg("0755")
-        .arg(staged)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            CliError::Io(format!(
-                "set executable permissions on {} via chmod: {e}",
+    let copied = std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| fs_ops.copy_permissions(&exe, staged).is_ok());
+    if !copied {
+        let status = Command::new("chmod")
+            .arg("0755")
+            .arg(staged)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| {
+                CliError::Io(format!(
+                    "set executable permissions on {} via chmod: {e}",
+                    staged.display()
+                ))
+            })?;
+        if !status.success() {
+            return Err(CliError::Io(format!(
+                "chmod 0755 {} exited with status {status}",
                 staged.display()
-            ))
-        })?;
-    if !status.success() {
-        return Err(CliError::Io(format!(
-            "chmod 0755 {} exited with status {status}",
-            staged.display()
-        )));
+            )));
+        }
+    }
+    if platform.os == "darwin" {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(staged)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     Ok(())
 }
@@ -1316,4 +1326,30 @@ async fn smoke_check_staged_binaries(
         }
     }
     Ok(cli_observed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::ArchiveFormat;
+
+    #[test]
+    fn make_executable_handles_darwin_quarantine_strip_best_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("agentchat");
+        fs::write(&staged, "#!/bin/sh\necho 'agentchat 0.147'\n").unwrap();
+        let darwin = PlatformTarget {
+            os: "darwin",
+            arch: "aarch64",
+            exe_suffix: "",
+            format: ArchiveFormat::TarGz,
+        };
+        make_executable(&staged, darwin, &RealFsOps).unwrap();
+        let out = Command::new(&staged).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "agentchat 0.147"
+        );
+    }
 }

@@ -773,14 +773,42 @@ pub async fn close(target: &Target, session: Option<String>, all: bool) -> Resul
     close_with_client(&client, session, all, &mut out).await
 }
 
-fn send_desktop_toast(summary: &str, body: &str, urgent: bool) {
-    let mut cmd = std::process::Command::new("notify-send");
-    cmd.args(["-a", Brand::CURRENT.display_name]);
-    if urgent {
-        cmd.args(["-u", "critical"]);
+fn desktop_toast_command(
+    os: &str,
+    summary: &str,
+    body: &str,
+    urgent: bool,
+) -> (&'static str, Vec<String>) {
+    if os == "macos" {
+        (
+            "/usr/bin/osascript",
+            vec![
+                "-e".to_string(),
+                "on run argv".to_string(),
+                "-e".to_string(),
+                "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
+                "-e".to_string(),
+                "end run".to_string(),
+                "--".to_string(),
+                summary.to_string(),
+                body.to_string(),
+            ],
+        )
+    } else {
+        let mut args = vec!["-a".to_string(), Brand::CURRENT.display_name.to_string()];
+        if urgent {
+            args.push("-u".to_string());
+            args.push("critical".to_string());
+        }
+        args.push(summary.to_string());
+        args.push(body.to_string());
+        ("notify-send", args)
     }
-    cmd.arg(summary).arg(body);
-    let _ = cmd.status();
+}
+
+fn send_desktop_toast(summary: &str, body: &str, urgent: bool) {
+    let (program, args) = desktop_toast_command(std::env::consts::OS, summary, body, urgent);
+    let _ = std::process::Command::new(program).args(&args).status();
 }
 
 pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Result<(), CliError> {
@@ -2580,14 +2608,18 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                             None,
                         );
                         if let Some(secret_store) = report.get("secret_store") {
-                            let (ready, label) = secret_store_check(secret_store);
-                            check(
-                                ready,
-                                "daemon",
-                                "secret_store",
-                                format!("secret store: {label}"),
-                                None,
-                            );
+                            let (ready, severity, label) =
+                                secret_store_finding(secret_store, std::env::consts::OS);
+                            deferred_findings.push(DeferredDoctorFinding {
+                                ok: ready,
+                                severity,
+                                category: "daemon",
+                                harness: None,
+                                code: "secret_store",
+                                message: format!("secret store: {label}"),
+                                path: None,
+                                fix_command: None,
+                            });
                         }
                         managed_container = grokbot::is_managed_report(&report);
                         if managed_container {
@@ -2710,6 +2742,30 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
             finding.path,
             finding.fix_command,
         );
+    }
+
+    if let Ok(home) = etcetera::home_dir() {
+        let plist_path = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.daemon.plist", Brand::CURRENT.reverse_dns));
+        let supervisor = crate::update::manifest::InstallReceipt::supervisor(&state);
+        if let Some(finding) = macos_launchd_doctor_finding(
+            std::env::consts::OS == "macos",
+            supervisor.as_deref(),
+            &plist_path,
+        ) {
+            push_finding(
+                finding.ok,
+                finding.severity,
+                &finding.category,
+                finding.harness,
+                &finding.code,
+                finding.message,
+                finding.path,
+                finding.fix_command,
+            );
+        }
     }
 
     if let Ok(ctx) = ClientContext::detect() {
@@ -2866,23 +2922,93 @@ fn linux_polkit_doctor_finding(
     })
 }
 
-/// Papercut fix: `SecretStoreStatus` is internally tagged (`{"status":"ready"}`), never a bare
-/// string or `{"ready":...}`. Returns `(healthy, human label)`.
+/// Evaluates macOS LaunchAgent plist presence for `agentchat doctor`.
+///
+/// Returns `None` on non-macOS systems or installs not supervised by `launchd-user`.
+/// Missing plist reports a non-fatal warning (`ok: true`, `CheckSeverity::Warn`,
+/// `code: "launchd_plist_missing"`) with exact `launchctl bootstrap` repair guidance.
+fn macos_launchd_doctor_finding(
+    is_macos: bool,
+    supervisor: Option<&str>,
+    plist_path: &std::path::Path,
+) -> Option<DoctorFinding> {
+    if !is_macos || supervisor != Some(crate::update::manifest::SUPERVISOR_LAUNCHD_USER) {
+        return None;
+    }
+    let path_str = plist_path.display().to_string();
+    if !plist_path.is_file() {
+        let quoted_plist = shell_quote_path(plist_path);
+        let label = format!("{}.daemon", Brand::CURRENT.reverse_dns);
+        return Some(DoctorFinding {
+            ok: true,
+            severity: CheckSeverity::Warn,
+            category: "system".to_string(),
+            harness: None,
+            code: "launchd_plist_missing".to_string(),
+            message: format!(
+                "macOS LaunchAgent plist missing ({path_str}); agentchatd will fall back to on-demand starts until restored"
+            ),
+            path: Some(path_str),
+            fix_command: Some(format!(
+                "launchctl bootstrap gui/$(id -u) {quoted_plist} && launchctl kickstart -k gui/$(id -u)/{label}"
+            )),
+        });
+    }
+    Some(DoctorFinding {
+        ok: true,
+        severity: CheckSeverity::Ok,
+        category: "system".to_string(),
+        harness: None,
+        code: "launchd_plist".to_string(),
+        message: format!("macOS LaunchAgent plist installed ({path_str})"),
+        path: Some(path_str),
+        fix_command: None,
+    })
+}
+
+/// Evaluates `SecretStoreStatus` for `agentchat doctor`, returning `(ok, severity, human label)`.
+///
+/// On macOS, Day-1 installs use audited owner-only file secrets (`PlainFileWarning`) until
+/// Developer ID signing enables stable Keychain ACLs; that reports a non-fatal warning
+/// (`ok: true`, `CheckSeverity::Warn`) while `Locked` and `Unavailable` stay fatal everywhere.
 #[must_use]
-pub fn secret_store_check(raw: &Value) -> (bool, String) {
+pub fn secret_store_finding(raw: &Value, os: &str) -> (bool, CheckSeverity, String) {
     match serde_json::from_value::<SecretStoreStatus>(raw.clone()) {
-        Ok(SecretStoreStatus::Ready) => (true, "ready".to_string()),
-        Ok(SecretStoreStatus::Locked) => (false, "locked".to_string()),
+        Ok(SecretStoreStatus::Ready) => (true, CheckSeverity::Ok, "ready".to_string()),
+        Ok(SecretStoreStatus::Locked) => (false, CheckSeverity::Fail, "locked".to_string()),
         Ok(SecretStoreStatus::PlainFileWarning { path }) => {
-            (false, format!("plain file at {path}"))
+            if os == "macos" {
+                (
+                    true,
+                    CheckSeverity::Warn,
+                    format!(
+                        "owner-only file store at {path} (macOS Keychain pending Developer ID signing)"
+                    ),
+                )
+            } else {
+                (false, CheckSeverity::Fail, format!("plain file at {path}"))
+            }
         }
-        Ok(SecretStoreStatus::Unavailable { reason }) => (false, format!("unavailable ({reason})")),
+        Ok(SecretStoreStatus::Unavailable { reason }) => (
+            false,
+            CheckSeverity::Fail,
+            format!("unavailable ({reason})"),
+        ),
         Err(_) => match raw.get("status").and_then(Value::as_str) {
-            Some("ready") => (true, "ready".to_string()),
-            Some(other) => (false, other.to_string()),
-            None => (false, raw.to_string()),
+            Some("ready") => (true, CheckSeverity::Ok, "ready".to_string()),
+            Some(other) => (false, CheckSeverity::Fail, other.to_string()),
+            None => (false, CheckSeverity::Fail, raw.to_string()),
         },
     }
+}
+
+/// Papercut fix: `SecretStoreStatus` is internally tagged (`{"status":"ready"}`), never a bare
+/// string or `{"ready":...}`. Returns `(healthy, human label)`.
+#[cfg(test)]
+#[must_use]
+pub fn secret_store_check(raw: &Value) -> (bool, String) {
+    let (ok, _, label) = secret_store_finding(raw, "linux");
+    (ok, label)
 }
 
 pub async fn review(
@@ -3077,6 +3203,128 @@ mod tests {
         // The old (buggy) shapes are not "ready".
         assert!(!secret_store_check(&json!("ready")).0);
         assert!(!secret_store_check(&json!({"ready": true})).0);
+    }
+
+    #[test]
+    fn doctor_secret_store_finding_warns_non_fatally_for_macos_plain_file_only() {
+        let plain = json!({"status": "plain_file_warning", "path": "/Users/a/.local/share/agent-chat/secrets.json"});
+        let (mac_ok, mac_sev, mac_label) = secret_store_finding(&plain, "macos");
+        assert!(mac_ok);
+        assert_eq!(mac_sev, CheckSeverity::Warn);
+        assert_eq!(
+            mac_label,
+            "owner-only file store at /Users/a/.local/share/agent-chat/secrets.json (macOS Keychain pending Developer ID signing)"
+        );
+
+        let (linux_ok, linux_sev, linux_label) = secret_store_finding(&plain, "linux");
+        assert!(!linux_ok);
+        assert_eq!(linux_sev, CheckSeverity::Fail);
+        assert_eq!(
+            linux_label,
+            "plain file at /Users/a/.local/share/agent-chat/secrets.json"
+        );
+
+        for os in ["macos", "linux", "windows"] {
+            assert_eq!(
+                secret_store_finding(&json!({"status": "ready"}), os),
+                (true, CheckSeverity::Ok, "ready".to_string())
+            );
+            assert_eq!(
+                secret_store_finding(&json!({"status": "locked"}), os),
+                (false, CheckSeverity::Fail, "locked".to_string())
+            );
+            assert_eq!(
+                secret_store_finding(
+                    &json!({"status": "unavailable", "reason": "no keyring"}),
+                    os
+                ),
+                (
+                    false,
+                    CheckSeverity::Fail,
+                    "unavailable (no keyring)".to_string()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_macos_launchd_check_handles_non_macos_missing_and_present_plist() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("dev.agentchat.daemon.plist");
+
+        // Skipped on non-macOS and non-launchd supervisors.
+        assert!(
+            macos_launchd_doctor_finding(
+                false,
+                Some(crate::update::manifest::SUPERVISOR_LAUNCHD_USER),
+                &plist
+            )
+            .is_none()
+        );
+        assert!(
+            macos_launchd_doctor_finding(
+                true,
+                Some(crate::update::manifest::SUPERVISOR_ON_DEMAND),
+                &plist
+            )
+            .is_none()
+        );
+        assert!(macos_launchd_doctor_finding(true, None, &plist).is_none());
+
+        // Missing plist under launchd-user -> non-fatal warning with launchctl bootstrap guidance.
+        let missing = macos_launchd_doctor_finding(
+            true,
+            Some(crate::update::manifest::SUPERVISOR_LAUNCHD_USER),
+            &plist,
+        )
+        .unwrap();
+        assert!(missing.ok);
+        assert_eq!(missing.severity, CheckSeverity::Warn);
+        assert_eq!(missing.code, "launchd_plist_missing");
+        let fix = missing.fix_command.as_deref().unwrap();
+        assert!(fix.contains("launchctl bootstrap gui/$(id -u)"), "{fix}");
+        assert!(fix.contains("dev.agentchat.daemon.plist"), "{fix}");
+
+        // Existing plist -> Ok.
+        std::fs::write(&plist, "<plist/>").unwrap();
+        let present = macos_launchd_doctor_finding(
+            true,
+            Some(crate::update::manifest::SUPERVISOR_LAUNCHD_USER),
+            &plist,
+        )
+        .unwrap();
+        assert!(present.ok);
+        assert_eq!(present.severity, CheckSeverity::Ok);
+        assert_eq!(present.code, "launchd_plist");
+        assert!(present.fix_command.is_none());
+    }
+
+    #[test]
+    fn desktop_toast_command_uses_argv_safe_osascript_on_macos() {
+        let evil_summary = "Peer \"quote\" $(id)\n`rm -rf /`";
+        let evil_body = "Body with \\\"backslash\\\" & ; end run";
+        let (prog, args) = desktop_toast_command("macos", evil_summary, evil_body, true);
+        assert_eq!(prog, "/usr/bin/osascript");
+        assert_eq!(
+            args,
+            vec![
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                evil_summary,
+                evil_body,
+            ]
+        );
+
+        let (linux_prog, linux_args) = desktop_toast_command("linux", "Title", "Msg", true);
+        assert_eq!(linux_prog, "notify-send");
+        assert!(linux_args.iter().any(|a| a == "-u"));
+        assert!(linux_args.iter().any(|a| a == "critical"));
+        assert_eq!(linux_args.last().map(String::as_str), Some("Msg"));
     }
 
     #[test]

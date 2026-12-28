@@ -688,6 +688,44 @@ pub fn probe_binary_version(bin: &str) -> Option<ProbedBinary> {
     probe_binary_at(&resolved, bin)
 }
 
+fn macos_fallback_binary_candidates(home: &Path, harness: ClientHarness) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for &alias in harness.binary_aliases() {
+        out.push((
+            alias.to_string(),
+            home.join(".local").join("bin").join(alias),
+        ));
+        out.push((
+            alias.to_string(),
+            PathBuf::from("/opt/homebrew/bin").join(alias),
+        ));
+        out.push((
+            alias.to_string(),
+            PathBuf::from("/usr/local/bin").join(alias),
+        ));
+        out.push((
+            alias.to_string(),
+            home.join(".cargo").join("bin").join(alias),
+        ));
+    }
+    match harness {
+        ClientHarness::Cursor => out.push((
+            "cursor".to_string(),
+            PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
+        )),
+        ClientHarness::Zed => out.push((
+            "zed".to_string(),
+            PathBuf::from("/Applications/Zed.app/Contents/MacOS/cli"),
+        )),
+        ClientHarness::Agy => out.push((
+            "agy".to_string(),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+        )),
+        _ => {}
+    }
+    out
+}
+
 fn probe_harness_binary(ctx: &ClientContext, harness: ClientHarness) -> Option<ProbedBinary> {
     if let Some(injected) = ctx.probed_versions.get(harness.slug()) {
         return Some(ProbedBinary {
@@ -703,6 +741,15 @@ fn probe_harness_binary(ctx: &ClientContext, harness: ClientHarness) -> Option<P
     for alias in harness.binary_aliases() {
         if let Some(probed) = probe_binary_version(alias) {
             return Some(probed);
+        }
+    }
+    if ctx.os == Os::Macos {
+        for (name, candidate) in macos_fallback_binary_candidates(&ctx.home, harness) {
+            if candidate.is_file()
+                && let Some(probed) = probe_binary_at(&candidate, &name)
+            {
+                return Some(probed);
+            }
         }
     }
     None
@@ -6778,6 +6825,70 @@ mod tests {
         let agy = find("agy");
         assert!(agy.hooks_configured);
         assert!(agy.hooks_incomplete);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_fallback_binary_probe_covers_homebrew_local_cargo_and_app_bundles() {
+        let (root, mut ctx) = temp_ctx("macos-fallback-probe");
+        ctx.os = Os::Macos;
+
+        let cursor_paths: Vec<PathBuf> =
+            macos_fallback_binary_candidates(&ctx.home, ClientHarness::Cursor)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+        assert!(cursor_paths.contains(&ctx.home.join(".local/bin/cursor")));
+        assert!(cursor_paths.contains(&PathBuf::from("/opt/homebrew/bin/cursor")));
+        assert!(cursor_paths.contains(&PathBuf::from("/usr/local/bin/cursor")));
+        assert!(cursor_paths.contains(&ctx.home.join(".cargo/bin/cursor")));
+        assert!(cursor_paths.contains(&PathBuf::from(
+            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
+        )));
+
+        let zed_paths: Vec<PathBuf> =
+            macos_fallback_binary_candidates(&ctx.home, ClientHarness::Zed)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+        assert!(zed_paths.contains(&PathBuf::from("/Applications/Zed.app/Contents/MacOS/cli")));
+
+        let agy_paths: Vec<PathBuf> =
+            macos_fallback_binary_candidates(&ctx.home, ClientHarness::Agy)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+        assert!(agy_paths.contains(&PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy"
+        )));
+
+        // Live fallback probe via `$HOME/.local/bin/<alias>` when binary is off PATH.
+        let local_bin = ctx.home.join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_zed = local_bin.join("zed");
+        std::fs::write(&fake_zed, "#!/bin/sh\necho 'zed 0.199.1'\n").unwrap();
+        let exe_perms = std::fs::metadata(std::env::current_exe().unwrap())
+            .unwrap()
+            .permissions();
+        std::fs::set_permissions(&fake_zed, exe_perms).unwrap();
+
+        let probed = probe_binary_at(&fake_zed, "zed").expect("fake zed script must probe");
+        assert_eq!(probed.semver, Some((0, 199, 1)));
+        assert_eq!(probed.path, fake_zed.to_string_lossy());
+
+        // When PATH lacks `zed`, `probe_harness_binary` finds `$HOME/.local/bin/zed` on macOS.
+        if which::which("zed").is_err() && which::which("zeditor").is_err() {
+            ctx.probe_binaries = true;
+            let found = probe_harness_binary(&ctx, ClientHarness::Zed)
+                .expect("macOS fallback must find $HOME/.local/bin/zed");
+            assert_eq!(found.path, fake_zed.to_string_lossy());
+            assert_eq!(found.semver, Some((0, 199, 1)));
+
+            // Linux does not use the macOS fallback list.
+            ctx.os = Os::Linux;
+            assert!(probe_harness_binary(&ctx, ClientHarness::Zed).is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

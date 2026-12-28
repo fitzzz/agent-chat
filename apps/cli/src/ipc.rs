@@ -18,7 +18,7 @@ use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
 use crate::grokbot::is_hinted;
-use crate::update::manifest::{InstallReceipt, SUPERVISOR_ON_DEMAND};
+use crate::update::manifest::{InstallReceipt, SUPERVISOR_LAUNCHD_USER, SUPERVISOR_ON_DEMAND};
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
@@ -313,10 +313,29 @@ const DAEMON_DISABLED_FILE: &str = "daemon.disabled";
 /// How long `agentchatd --daemonize` may take to hand over to the detached daemon.
 const DAEMONIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether this install has no service manager and starts `agentchatd` when it is needed.
+fn should_autostart_for_os(
+    supervisor: Option<&str>,
+    host_profile: Option<RuntimeProfile>,
+    os: &str,
+) -> bool {
+    if host_profile == Some(RuntimeProfile::Grokbot) {
+        return true;
+    }
+    match supervisor {
+        Some(SUPERVISOR_ON_DEMAND | SUPERVISOR_LAUNCHD_USER) => true,
+        None if os == "macos" => true,
+        _ => false,
+    }
+}
+
+/// Whether this install starts `agentchatd` automatically when it is needed.
 fn starts_on_demand(paths: &PortablePaths) -> bool {
-    InstallReceipt::supervisor(&paths.state_dir()).is_some_and(|s| s == SUPERVISOR_ON_DEMAND)
-        || paths.read_host_profile_pin() == Some(RuntimeProfile::Grokbot)
+    let supervisor = InstallReceipt::supervisor(&paths.state_dir());
+    should_autostart_for_os(
+        supervisor.as_deref(),
+        paths.read_host_profile_pin(),
+        std::env::consts::OS,
+    )
 }
 
 /// Whether `agentchatd` must not see this session's keys and tokens: it is started by whichever
@@ -906,13 +925,45 @@ mod tests {
         let paths = PortablePaths::rooted(dir.path());
         std::fs::create_dir_all(paths.state_dir()).unwrap();
         std::fs::create_dir_all(paths.config_dir()).unwrap();
-        assert!(!starts_on_demand(&paths));
+        assert_eq!(starts_on_demand(&paths), std::env::consts::OS == "macos");
         let receipt = InstallReceipt::path(&paths.state_dir());
         std::fs::write(&receipt, r#"{"supervisor":"systemd-user"}"#).unwrap();
         assert!(!starts_on_demand(&paths));
         std::fs::write(&receipt, r#"{"supervisor":"on_demand"}"#).unwrap();
         assert!(starts_on_demand(&paths));
-        std::fs::write(&receipt, "{}").unwrap();
+        std::fs::write(&receipt, r#"{"supervisor":"launchd-user"}"#).unwrap();
+        assert!(starts_on_demand(&paths));
+
+        // Explicit OS matrix (covers macOS dev builds with no receipt + launchd-user self-heal).
+        assert!(!should_autostart_for_os(None, None, "linux"));
+        assert!(should_autostart_for_os(None, None, "macos"));
+        assert!(!should_autostart_for_os(
+            Some("systemd-user"),
+            None,
+            "macos"
+        ));
+        assert!(should_autostart_for_os(
+            Some(SUPERVISOR_LAUNCHD_USER),
+            None,
+            "macos"
+        ));
+        assert!(should_autostart_for_os(
+            Some(SUPERVISOR_LAUNCHD_USER),
+            None,
+            "linux"
+        ));
+        assert!(should_autostart_for_os(
+            Some(SUPERVISOR_ON_DEMAND),
+            None,
+            "linux"
+        ));
+        assert!(should_autostart_for_os(
+            Some("systemd-user"),
+            Some(RuntimeProfile::Grokbot),
+            "linux"
+        ));
+
+        std::fs::write(&receipt, r#"{"supervisor":"systemd-user"}"#).unwrap();
         for (pin, want) in [
             ("{}", false),
             (r#"{"runtime_profile":"standard"}"#, false),
@@ -983,13 +1034,25 @@ mod tests {
             std::fs::write(t.paths.state_dir().join(DAEMON_DISABLED_FILE), "").unwrap();
         };
         let explicit = |t: &mut Target| t.explicit_endpoint = true;
-        let (on_demand, standard, disabled, explicit) = tokio::join!(
+        let (on_demand, launchd, standard, disabled, launchd_disabled, explicit) = tokio::join!(
             started(SUPERVISOR_ON_DEMAND, &nothing),
+            started(SUPERVISOR_LAUNCHD_USER, &nothing),
             started("systemd-user", &nothing),
             started(SUPERVISOR_ON_DEMAND, &disabled),
+            started(SUPERVISOR_LAUNCHD_USER, &disabled),
             started(SUPERVISOR_ON_DEMAND, &explicit),
         );
-        assert_eq!((on_demand, standard, disabled, explicit), (1, 0, 0, 0));
+        assert_eq!(
+            (
+                on_demand,
+                launchd,
+                standard,
+                disabled,
+                launchd_disabled,
+                explicit
+            ),
+            (1, 1, 0, 0, 0, 0)
+        );
     }
 
     #[cfg(unix)]
