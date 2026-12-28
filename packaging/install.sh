@@ -202,6 +202,40 @@ desktop_escape_arg() {
   esac
 }
 
+xml_escape() {
+  printf '%s' "$1" | awk '
+    BEGIN { ORS = "" }
+    {
+      if (NR > 1) printf "&#10;"
+      gsub(/&/, "\\&amp;")
+      gsub(/</, "\\&lt;")
+      gsub(/>/, "\\&gt;")
+      gsub(/"/, "\\&quot;")
+      gsub(/\047/, "\\&apos;")
+      printf "%s", $0
+    }
+  '
+}
+
+build_macos_launchd_path() {
+  raw_path="${PATH:-}:$1:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  printf '%s' "$raw_path" | awk -F: '
+    {
+      out = ""
+      for (i = 1; i <= NF; i++) {
+        d = $i
+        sub(/\/+$/, "", d)
+        if (d == "" && $i ~ /^\/+$/) d = "/"
+        if (d !~ /^\//) continue
+        if (seen[d]) continue
+        seen[d] = 1
+        out = (out == "" ? d : out ":" d)
+      }
+      printf "%s", out
+    }
+  '
+}
+
 sha256_of() {
   if have sha256sum; then
     sha256sum "$1" | cut -c1-64
@@ -447,16 +481,27 @@ is_managed_host() {
   [ "$marks" -ge 2 ]
 }
 
-# What keeps the daemon running: "systemd-user", "on_demand" (started when it
-# is needed) or nothing on macOS. systemctl can be on disk with no user manager
-# behind it, so only a manager that answers counts. An existing unit on a
-# systemd computer still counts when its bus is out of reach, as over sudo.
+# What keeps the daemon running: "systemd-user" on Linux, "launchd-user" in a
+# macOS GUI session, or "on_demand" (started when it is needed). systemctl can
+# be on disk with no user manager behind it, so only a manager that answers
+# counts. An existing unit on a systemd computer still counts when its bus is
+# out of reach, as over sudo.
 has_user_systemd() {
   [ "$MANAGED_HOST" -eq 0 ] && command -v systemctl >/dev/null 2>&1 &&
     systemctl --user show-environment >/dev/null 2>&1
 }
+has_gui_launchd() {
+  [ "$os" = "darwin" ] && command -v launchctl >/dev/null 2>&1 &&
+    launchctl print "gui/$(id -u)" >/dev/null 2>&1
+}
 detect_supervisor() {
-  if [ "$os" != "linux" ]; then
+  if [ "$os" = "darwin" ]; then
+    if [ "${AGENTCHAT_NO_LAUNCHD:-0}" != "1" ] && has_gui_launchd; then
+      printf 'launchd-user'
+    else
+      printf 'on_demand'
+    fi
+  elif [ "$os" != "linux" ]; then
     :
   elif has_user_systemd; then
     printf 'systemd-user'
@@ -589,7 +634,16 @@ case "$ARCH" in
   arm64|aarch64) arch="aarch64" ;;
   *) fail "System" "$ARCH processors are not supported yet." ;;
 esac
-row "System" "$OS_NAME $ARCH"
+if [ "$os" = "darwin" ] && [ "$arch" = "x86_64" ]; then
+  if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || true)" = "1" ] ||
+     [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+    arch="aarch64"
+  fi
+fi
+row "System" "$OS_NAME $arch"
+if [ "$os" = "darwin" ]; then
+  OPTIONAL=""
+fi
 if is_managed_host; then
   MANAGED_HOST=1
   OPTIONAL=""
@@ -751,6 +805,12 @@ else
     chmod 0755 "$STAGED/$bin"
   done
   row "Verified" "$(short_sum "$got")"
+fi
+if [ "$os" = "darwin" ] && have xattr; then
+  for bin in $REQUIRED $OPTIONAL; do
+    [ -f "$STAGED/$bin" ] || continue
+    xattr -d com.apple.quarantine "$STAGED/$bin" 2>/dev/null || true
+  done
 fi
 pause 0.3
 
@@ -1086,6 +1146,102 @@ URL_HANDLER
     more "p=\"\$($(sh_quote "$BIN_DIR/agentchatd") print-polkit-policy)\" && [ -n \"\$p\" ] && printf '%s\\n' \"\$p\" | sudo tee /usr/share/polkit-1/actions/dev.agentchat.policy >/dev/null && sudo chmod 0644 /usr/share/polkit-1/actions/dev.agentchat.policy"
   fi
   fi
+elif [ "$ISOLATED_STATE" -eq 0 ] && [ "$os" = "darwin" ]; then
+  if [ "${AGENTCHAT_NO_LAUNCHD:-0}" != "1" ] && has_gui_launchd; then
+    PLIST_DIR="$HOME/Library/LaunchAgents"
+    PLIST="$PLIST_DIR/dev.agentchat.daemon.plist"
+    SKIP_UNITS=0
+    XML_DAEMON=$(xml_escape "$BIN_DIR/agentchatd")
+    if [ "$CUSTOM_BIN_DIR" -eq 1 ] && [ -f "$PLIST" ]; then
+      if ! grep -F -q "<string>$XML_DAEMON</string>" "$PLIST" 2>/dev/null; then
+        SKIP_UNITS=1
+        note "Service" "Skipped overwriting existing LaunchAgent pointing to another install."
+      fi
+    fi
+    if [ "$SKIP_UNITS" -eq 0 ]; then
+      mkdir -p "$PLIST_DIR" "$STATE_DIR"
+      LAUNCHD_PATH=$(build_macos_launchd_path "$BIN_DIR")
+      XML_PATH=$(xml_escape "$LAUNCHD_PATH")
+      XML_LOG=$(xml_escape "$STATE_DIR/daemon.log")
+      cat > "$PLIST.new.$$" <<PLIST_DAEMON
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.agentchat.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$XML_DAEMON</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>$XML_PATH</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>$XML_LOG</string>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>
+PLIST_DAEMON
+      chmod 0644 "$PLIST.new.$$"
+      mv -f "$PLIST.new.$$" "$PLIST"
+      if [ "$DELEGATED_UPGRADE" -eq 0 ] && [ ! -e "$STATE_DIR/daemon.disabled" ]; then
+        mac_uid=$(id -u)
+        launchctl bootout "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1 || true
+        boot_ok=0
+        boot_tries=0
+        while [ "$boot_tries" -lt 3 ]; do
+          if launchctl bootstrap "gui/$mac_uid" "$PLIST" >/dev/null 2>&1; then
+            boot_ok=1
+            break
+          fi
+          boot_tries=$(( boot_tries + 1 ))
+          sleep 0.3 2>/dev/null || sleep 1
+        done
+        if [ "$boot_ok" -eq 1 ]; then
+          launchctl enable "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1 || true
+          if launchctl kickstart -k "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1; then
+            row "Service" "Running via LaunchAgent"
+          else
+            warn "Service" "The LaunchAgent did not start."
+            more "Check it with: launchctl print gui/$mac_uid/dev.agentchat.daemon"
+          fi
+        else
+          warn "Service" "Could not load the LaunchAgent (Background Items may be disabled); falling back to on-demand start."
+          merge_receipt_metadata "$STATE_DIR/install.json" "$CHANNEL" "$SERVER" "$RECEIPT_RELEASES" "$RECEIPT_ORIGIN" "on_demand" || true
+          if start_daemon_detached "$BIN_DIR/agentchatd" && daemon_listens; then
+            row "Service" "Running in the background"
+          else
+            warn "Service" "The background service did not start. See $STATE_DIR/daemon.log"
+            more "Start it with: $(sh_quote "$BIN_DIR/agentchatd") --daemonize"
+          fi
+        fi
+      fi
+    fi
+  elif [ "$DELEGATED_UPGRADE" -eq 0 ] && [ ! -e "$STATE_DIR/daemon.disabled" ]; then
+    if start_daemon_detached "$BIN_DIR/agentchatd" && daemon_listens; then
+      row "Service" "Running in the background"
+    else
+      warn "Service" "The background service did not start. See $STATE_DIR/daemon.log"
+      more "Start it with: $(sh_quote "$BIN_DIR/agentchatd") --daemonize"
+    fi
+  fi
 fi
 
 case ":$PATH:" in
@@ -1096,7 +1252,17 @@ case ":$PATH:" in
       more "Put $BIN_DIR earlier in PATH so the newly installed CLI is used."
     fi
     ;;
-  *) warn "PATH" "Add $BIN_DIR to your PATH." ;;
+  *)
+    if [ "$os" = "darwin" ]; then
+      if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
+        warn "PATH" "Add ~/.local/bin to your zsh PATH: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+      else
+        warn "PATH" "Add $BIN_DIR to your zsh PATH: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+      fi
+    else
+      warn "PATH" "Add $BIN_DIR to your PATH."
+    fi
+    ;;
 esac
 
 # No interactive setup here: a bot runs commands without a terminal, and the

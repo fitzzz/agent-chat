@@ -28,6 +28,21 @@ import (
 const installScript = "../../packaging/install.sh"
 
 var installBins = []string{"agentchat", "agentchatd", "agentchat-mcp", "agentchat-tray", "agentchat-install"}
+var darwinInstallBins = []string{"agentchat", "agentchatd", "agentchat-mcp", "agentchat-install"}
+
+func expectedInstallBins() []string {
+	if runtime.GOOS == "darwin" {
+		return darwinInstallBins
+	}
+	return installBins
+}
+
+func expectedInstalledLine() string {
+	if runtime.GOOS == "darwin" {
+		return "agentchat agentchat-install agentchat-mcp agentchatd"
+	}
+	return "agentchat agentchat-install agentchat-mcp agentchat-tray agentchatd"
+}
 
 type shEnv struct {
 	t                         *testing.T
@@ -175,10 +190,10 @@ func TestInstallScriptFromALocalFolder(t *testing.T) {
 	if strings.ContainsAny(out, "\u2014\u2013") {
 		t.Errorf("an em or en dash was printed:\n%s", out)
 	}
-	if got := strings.Join(e.installed(), " "); got != "agentchat agentchat-install agentchat-mcp agentchat-tray agentchatd" {
+	if got := strings.Join(e.installed(), " "); got != expectedInstalledLine() {
 		t.Fatalf("installed files: %q", got)
 	}
-	for _, b := range installBins {
+	for _, b := range expectedInstallBins() {
 		st, err := os.Stat(filepath.Join(e.bin, b))
 		if err != nil || st.Mode().Perm() != 0o755 {
 			t.Errorf("%s should be installed 0755: %v %v", b, st, err)
@@ -234,7 +249,7 @@ func TestInstallScriptVerifiesTheDownload(t *testing.T) {
 		t.Fatalf("expected the Installer row with a size:\n%s", out)
 	}
 	// Only the known binaries are installed, whatever else is in the archive.
-	if got := strings.Join(e.installed(), " "); got != "agentchat agentchat-install agentchat-mcp agentchat-tray agentchatd" {
+	if got := strings.Join(e.installed(), " "); got != expectedInstalledLine() {
 		t.Fatalf("installed files: %q", got)
 	}
 }
@@ -333,7 +348,7 @@ func TestInstallScriptUpgradesExistingInstallAndSeedsReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upgrade via install.sh failed: %v\n%s", err, out)
 	}
-	for _, b := range installBins {
+	for _, b := range expectedInstallBins() {
 		body, err := os.ReadFile(filepath.Join(e.bin, b))
 		if err != nil {
 			t.Fatal(err)
@@ -383,40 +398,83 @@ func TestInstallScriptUpgradesExistingInstallAndSeedsReceipt(t *testing.T) {
 	if receipt.ServerURL != "https://chat.acme.test" || receipt.Current.Version != "0.118" || len(receipt.Current.ArchiveSHA256) != 64 {
 		t.Errorf("unexpected receipt metadata: %+v", receipt)
 	}
-	if len(receipt.Binaries) != len(installBins) {
-		t.Errorf("expected %d binaries in receipt, got %v", len(installBins), receipt.Binaries)
+	if len(receipt.Binaries) != len(expectedInstallBins()) {
+		t.Errorf("expected %d binaries in receipt, got %v", len(expectedInstallBins()), receipt.Binaries)
+	}
+}
+
+func TestInstallScriptPlistMatchesPackaging(t *testing.T) {
+	wantRaw, err := os.ReadFile(filepath.Join("..", "..", "packaging", "macos", "dev.agentchat.daemon.plist.template"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := string(wantRaw)
+	re := regexp.MustCompile(`(?s)<<PLIST_DAEMON\n(.*?)\nPLIST_DAEMON\n`)
+	for _, scriptPath := range []string{installScript, hostedScript} {
+		raw, err := os.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := re.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatalf("%s has no PLIST_DAEMON block", scriptPath)
+		}
+		got := m[1]
+		got = strings.ReplaceAll(got, "$XML_DAEMON", "__DAEMON_BIN__")
+		got = strings.ReplaceAll(got, "$XML_PATH", "__PATH__")
+		got = strings.ReplaceAll(got, "$XML_LOG", "__LOG_PATH__")
+		got += "\n"
+		if got != want {
+			t.Errorf("%s PLIST_DAEMON drifted from packaging/macos/dev.agentchat.daemon.plist.template:\n--- script\n%s\n--- template\n%s", scriptPath, got, want)
+		}
 	}
 }
 
 func TestInstallScriptIsPlainPosixSh(t *testing.T) {
-	raw, err := os.ReadFile(installScript)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.ContainsAny(string(raw), "\u2014\u2013") {
-		t.Errorf("install.sh must not contain em or en dashes")
-	}
-	if !strings.HasPrefix(string(raw), "#!/bin/sh\n") {
-		t.Fatal("install.sh must start with #!/bin/sh")
-	}
-	for _, bashism := range []string{"[[", "function ", "local ", "<<<", "${BASH", "echo -e", "source "} {
+	sourceCmdRe := regexp.MustCompile(`(^|[;&|]\s*)source\s+`)
+	for _, scriptPath := range []string{installScript, hostedScript} {
+		raw, err := os.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsAny(string(raw), "\u2014\u2013") {
+			t.Errorf("%s must not contain em or en dashes", scriptPath)
+		}
+		if !strings.HasPrefix(string(raw), "#!/bin/sh\n") {
+			t.Fatalf("%s must start with #!/bin/sh", scriptPath)
+		}
+		for _, bashism := range []string{"[[", "function ", "local ", "<<<", "${BASH", "echo -e"} {
+			for i, l := range strings.Split(string(raw), "\n") {
+				if strings.Contains(l, bashism) && !strings.HasPrefix(strings.TrimSpace(l), "#") {
+					t.Errorf("%s:%d uses %q, which is not POSIX sh: %s", scriptPath, i+1, bashism, l)
+				}
+			}
+		}
 		for i, l := range strings.Split(string(raw), "\n") {
-			if strings.Contains(l, bashism) && !strings.HasPrefix(strings.TrimSpace(l), "#") {
-				t.Errorf("install.sh:%d uses %q, which is not POSIX sh: %s", i+1, bashism, l)
+			trimmed := strings.TrimSpace(l)
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			// Allow copy-pasteable zsh PATH hint inside quoted warn output, but forbid shell `source`.
+			if strings.Contains(l, "source ~/.zshrc") && strings.HasPrefix(trimmed, `warn "PATH"`) {
+				continue
+			}
+			if sourceCmdRe.MatchString(trimmed) {
+				t.Errorf("%s:%d uses \"source \", which is not POSIX sh: %s", scriptPath, i+1, l)
 			}
 		}
-	}
-	for _, sh := range []string{"sh", "dash", "bash"} {
-		if p, err := exec.LookPath(sh); err == nil {
-			if out, err := exec.Command(p, "-n", installScript).CombinedOutput(); err != nil {
-				t.Errorf("%s -n install.sh: %v\n%s", sh, err, out)
+		for _, sh := range []string{"sh", "dash", "bash"} {
+			if p, err := exec.LookPath(sh); err == nil {
+				if out, err := exec.Command(p, "-n", scriptPath).CombinedOutput(); err != nil {
+					t.Errorf("%s -n %s: %v\n%s", sh, scriptPath, err, out)
+				}
 			}
 		}
-	}
-	// No harness config knowledge in the script either.
-	for _, banned := range []string{".claude", ".codex", ".gemini", "mcp_config", "settings.json", "config.toml", "mcpServers"} {
-		if strings.Contains(string(raw), banned) {
-			t.Errorf("install.sh mentions %q: config logic belongs in the agentchat CLI", banned)
+		// No harness config knowledge in the script either.
+		for _, banned := range []string{".claude", ".codex", ".gemini", "mcp_config", "settings.json", "config.toml", "mcpServers"} {
+			if strings.Contains(string(raw), banned) {
+				t.Errorf("%s mentions %q: config logic belongs in the agentchat CLI", scriptPath, banned)
+			}
 		}
 	}
 }
@@ -1143,5 +1201,403 @@ func TestUpgradeRecordsSupervisorWithAnyJSONTool(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// buildTargetArchive writes a tar.gz for an explicit os/arch pair (including optional tray)
+// and appends its SHA-256 entry to SHA256SUMS in e.release.
+func (e *shEnv) buildTargetArchive(osName, arch string, bodies map[string]string, includeTray bool) (string, string) {
+	e.t.Helper()
+	src := filepath.Join(e.release, "src-"+osName+"-"+arch)
+	_ = os.MkdirAll(src, 0o755)
+	bins := darwinInstallBins
+	if includeTray {
+		bins = installBins
+	}
+	for _, b := range bins {
+		body := "#!/bin/sh\necho " + b + " ran with \"$@\"\n"
+		if custom, ok := bodies[b]; ok {
+			body = custom
+		}
+		e.write(filepath.Join(src, b), body, 0o755)
+	}
+	name := fmt.Sprintf("agentchat-%s-%s.tar.gz", osName, arch)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, b := range bins {
+		body, _ := os.ReadFile(filepath.Join(src, b))
+		_ = tw.WriteHeader(&tar.Header{Name: b, Mode: 0o755, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	path := filepath.Join(e.release, name)
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256(buf.Bytes()))
+	sumsPath := filepath.Join(e.release, "SHA256SUMS")
+	existing, _ := os.ReadFile(sumsPath)
+	entry := fmt.Sprintf("%s  %s\n", sum, name)
+	if err := os.WriteFile(sumsPath, append(existing, []byte(entry)...), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+	return path, sum
+}
+
+func (e *shEnv) darwinStubs(unameArch, arm64Sysctl, translatedSysctl, launchctlScript string) (string, string) {
+	e.t.Helper()
+	root := filepath.Dir(e.stubs)
+	xattrLog := filepath.Join(root, "xattr.log")
+	launchLog := filepath.Join(root, "launchctl.log")
+	e.write(filepath.Join(e.stubs, "uname"), "#!/bin/sh\ncase \"$1\" in\n  -s) echo Darwin ;;\n  -m) echo "+unameArch+" ;;\n  *) echo Darwin ;;\nesac\n", 0o755)
+	e.write(filepath.Join(e.stubs, "sysctl"), "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    hw.optional.arm64) echo "+arm64Sysctl+"; exit 0 ;;\n    sysctl.proc_translated) echo "+translatedSysctl+"; exit 0 ;;\n  esac\ndone\nexit 1\n", 0o755)
+	e.write(filepath.Join(e.stubs, "id"), "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 501; exit 0; fi\necho tester\n", 0o755)
+	e.write(filepath.Join(e.stubs, "xattr"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+xattrLog+"'\nexit 0\n", 0o755)
+	e.write(filepath.Join(e.stubs, "launchctl"), launchctlScript, 0o755)
+	return xattrLog, launchLog
+}
+
+func (e *shEnv) renderHostedFor(releasesURL string) string {
+	e.t.Helper()
+	raw, err := os.ReadFile(hostedScript)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	script := strings.NewReplacer(
+		"__SERVER_URL__", "https://chat.acme.test", "__RELEASES_URL__", releasesURL,
+		"__DISPLAY_NAME__", "Agent Chat", "__CLI_BIN__", "agentchat", "__DAEMON_BIN__", "agentchatd",
+		"__MCP_BIN__", "agentchat-mcp", "__TRAY_BIN__", "agentchat-tray",
+		"__INSTALLER_BIN__", "agentchat-install", "__UPDATER_BIN__", "agentchat-update",
+		"__URL_SCHEME__", "agentchat", "__SLUG__", "agentchat").Replace(string(raw))
+	if strings.Contains(script, "__") {
+		e.t.Fatal("the hosted script has a stray __ token")
+	}
+	out := filepath.Join(filepath.Dir(e.stubs), "hosted-darwin.sh")
+	e.write(out, script, 0o755)
+	return out
+}
+
+func eachDarwinScript(t *testing.T, test func(t *testing.T, e *shEnv, install func(args ...string) (string, error))) {
+	for _, kind := range []string{"packaging", "hosted"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newShEnv(t)
+			e.bin = filepath.Join(e.home, ".local", "bin")
+			e.write(filepath.Join(e.release, "version.txt"), "0.147\n", 0o644)
+			if kind == "packaging" {
+				test(t, e, func(args ...string) (string, error) {
+					return e.runScript(installScript, append([]string{"--releases", "file://" + e.release}, args...)...)
+				})
+			} else {
+				if _, err := exec.LookPath("curl"); err != nil {
+					t.Skip("no curl on this machine")
+				}
+				srv := httptest.NewServer(http.FileServer(http.Dir(e.release)))
+				t.Cleanup(srv.Close)
+				hosted := e.renderHostedFor(srv.URL)
+				test(t, e, func(args ...string) (string, error) {
+					return e.runScript(hosted, args...)
+				})
+			}
+		})
+	}
+}
+
+func TestDarwinRosettaQuarantineLaunchAgentAndZshHint(t *testing.T) {
+	eachDarwinScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+		e.buildTargetArchive("darwin", "aarch64", map[string]string{
+			"agentchatd": e.daemonScript(),
+		}, true)
+		root := filepath.Dir(e.stubs)
+		launchLog := filepath.Join(root, "launchctl.log")
+		attemptFile := filepath.Join(root, "bootstrap.attempts")
+		// Simulate Rosetta 2 (uname -m = x86_64, hw.optional.arm64 = 1) and async bootout
+		// where the first bootstrap attempt fails and the second succeeds.
+		launchStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + launchLog + "'\n" +
+			"if [ \"$1\" = \"bootstrap\" ]; then\n" +
+			"  n=0; [ -f '" + attemptFile + "' ] && n=$(cat '" + attemptFile + "')\n" +
+			"  n=$((n + 1)); echo \"$n\" > '" + attemptFile + "'\n" +
+			"  [ \"$n\" -lt 2 ] && exit 5\n" +
+			"fi\nexit 0\n"
+		xattrLog, _ := e.darwinStubs("x86_64", "1", "0", launchStub)
+
+		// Pre-create ~/.zshrc so we prove the installer never mutates it.
+		zshrc := filepath.Join(e.home, ".zshrc")
+		const origZshrc = "# user zshrc\nexport FOO=1\n"
+		e.write(zshrc, origZshrc, 0o644)
+
+		out, err := install("--server", "https://chat.acme.test")
+		if err != nil {
+			t.Fatalf("darwin install failed: %v\n%s", err, out)
+		}
+
+		// Rosetta override selected aarch64 and installed 4 core binaries (skipping Day-1 tray).
+		if !strings.Contains(out, "macOS aarch64") {
+			t.Errorf("expected Rosetta override to select macOS aarch64:\n%s", out)
+		}
+		if got := strings.Join(e.installed(), " "); strings.Contains(got, "agentchat-tray") {
+			t.Errorf("agentchat-tray must be skipped on Day-1 macOS, installed: %q", got)
+		}
+		for _, wantBin := range darwinInstallBins {
+			if _, err := os.Stat(filepath.Join(e.bin, wantBin)); err != nil {
+				t.Errorf("missing expected darwin binary %s: %v", wantBin, err)
+			}
+		}
+
+		// Non-recursive quarantine strip ran individually on each core binary, never -r.
+		xlogRaw, err := os.ReadFile(xattrLog)
+		if err != nil {
+			t.Fatalf("expected xattr invocations: %v", err)
+		}
+		xlog := string(xlogRaw)
+		if strings.Contains(xlog, " -r ") || strings.Contains(xlog, "agentchat-tray") {
+			t.Errorf("xattr must be non-recursive and skip tray:\n%s", xlog)
+		}
+		for _, wantBin := range darwinInstallBins {
+			wantCall := "-d com.apple.quarantine "
+			found := false
+			for _, line := range strings.Split(xlog, "\n") {
+				if strings.HasPrefix(line, wantCall) && strings.HasSuffix(line, "/"+wantBin) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected xattr -d com.apple.quarantine for %s in:\n%s", wantBin, xlog)
+			}
+		}
+
+		// Receipt records launchd-user and excludes tray.
+		r := e.receipt()
+		if r.Supervisor != "launchd-user" {
+			t.Errorf("supervisor = %q, want launchd-user", r.Supervisor)
+		}
+		if len(r.Binaries) != len(darwinInstallBins) {
+			t.Errorf("receipt binaries = %v, want %d core binaries", r.Binaries, len(darwinInstallBins))
+		}
+
+		// LaunchAgent plist exists and matches required LaunchAgent keys.
+		plistPath := filepath.Join(e.home, "Library", "LaunchAgents", "dev.agentchat.daemon.plist")
+		plistRaw, err := os.ReadFile(plistPath)
+		if err != nil {
+			t.Fatalf("expected LaunchAgent plist: %v", err)
+		}
+		plist := string(plistRaw)
+		for _, want := range []string{
+			"<string>dev.agentchat.daemon</string>",
+			"<string>" + filepath.Join(e.bin, "agentchatd") + "</string>",
+			"<key>SuccessfulExit</key>\n    <false/>",
+			"<key>ThrottleInterval</key>\n  <integer>2</integer>",
+			"<key>ProcessType</key>\n  <string>Interactive</string>",
+			"<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>",
+			"/opt/homebrew/bin",
+			filepath.Join(e.home, ".local", "state", "agent-chat", "daemon.log"),
+		} {
+			if !strings.Contains(plist, want) {
+				t.Errorf("plist missing %q:\n%s", want, plist)
+			}
+		}
+
+		// launchctl executed bootout, retried bootstrap, enabled, and kickstarted.
+		llogRaw, _ := os.ReadFile(launchLog)
+		llog := string(llogRaw)
+		for _, want := range []string{
+			"print gui/501",
+			"bootout gui/501/dev.agentchat.daemon",
+			"bootstrap gui/501 " + plistPath,
+			"enable gui/501/dev.agentchat.daemon",
+			"kickstart -k gui/501/dev.agentchat.daemon",
+		} {
+			if !strings.Contains(llog, want) {
+				t.Errorf("launchctl log missing %q:\n%s", want, llog)
+			}
+		}
+		if count := strings.Count(llog, "bootstrap gui/501 "); count != 2 {
+			t.Errorf("expected 2 bootstrap attempts (1 retry), got %d:\n%s", count, llog)
+		}
+
+		// Zsh PATH hint is printed verbatim and ~/.zshrc is completely untouched.
+		wantHint := `Add ~/.local/bin to your zsh PATH: echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+		if !strings.Contains(out, wantHint) {
+			t.Errorf("missing zsh PATH hint %q:\n%s", wantHint, out)
+		}
+		gotZshrc, _ := os.ReadFile(zshrc)
+		if string(gotZshrc) != origZshrc {
+			t.Errorf("~/.zshrc must never be modified by installer; got %q", string(gotZshrc))
+		}
+	})
+}
+
+func TestDarwinHeadlessAndBootstrapFailureFallbackToOnDemand(t *testing.T) {
+	t.Run("headless_ssh", func(t *testing.T) {
+		eachDarwinScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+			e.buildTargetArchive("darwin", "x86_64", map[string]string{
+				"agentchatd": e.daemonScript(),
+			}, false)
+			// Real Intel Mac (arm64=0, translated=0) with no GUI launchd domain.
+			e.darwinStubs("x86_64", "0", "0", "#!/bin/sh\nexit 1\n")
+			out, err := install("--server", "https://chat.acme.test")
+			if err != nil {
+				t.Fatalf("headless darwin install failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "macOS x86_64") {
+				t.Errorf("expected macOS x86_64:\n%s", out)
+			}
+			if r := e.receipt(); r.Supervisor != "on_demand" {
+				t.Errorf("supervisor = %q, want on_demand", r.Supervisor)
+			}
+			plistPath := filepath.Join(e.home, "Library", "LaunchAgents", "dev.agentchat.daemon.plist")
+			if _, err := os.Stat(plistPath); err == nil {
+				t.Errorf("headless darwin install must not write LaunchAgent plist")
+			}
+			if !strings.HasPrefix(e.daemonLog(), "args: --daemonize\n") {
+				t.Errorf("expected detached daemon start in headless darwin:\n%s", e.daemonLog())
+			}
+		})
+	})
+
+	t.Run("bootstrap_failure_falls_back", func(t *testing.T) {
+		eachDarwinScript(t, func(t *testing.T, e *shEnv, install func(...string) (string, error)) {
+			e.buildTargetArchive("darwin", "aarch64", map[string]string{
+				"agentchatd": e.daemonScript(),
+			}, false)
+			// GUI launchd domain answers print, but bootstrap fails (e.g. Background Items disabled).
+			launchStub := "#!/bin/sh\nif [ \"$1\" = \"print\" ]; then exit 0; fi\nif [ \"$1\" = \"bootstrap\" ]; then exit 5; fi\nexit 0\n"
+			e.darwinStubs("arm64", "1", "0", launchStub)
+			out, err := install("--server", "https://chat.acme.test")
+			if err != nil {
+				t.Fatalf("bootstrap fallback install failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "falling back to on-demand start") {
+				t.Errorf("expected fallback warning:\n%s", out)
+			}
+			if r := e.receipt(); r.Supervisor != "on_demand" {
+				t.Errorf("supervisor after bootstrap failure = %q, want on_demand", r.Supervisor)
+			}
+			if !strings.HasPrefix(e.daemonLog(), "args: --daemonize\n") {
+				t.Errorf("expected detached daemon start after bootstrap failure:\n%s", e.daemonLog())
+			}
+		})
+	})
+}
+
+func TestMergeReleaseScript(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash on this machine")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3 on this machine")
+	}
+	verRaw, err := os.ReadFile("version.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver := strings.TrimSpace(string(verRaw))
+	mergeScript := filepath.Join("..", "..", "packaging", "merge-release.sh")
+
+	makeFixture := func(t *testing.T, dist, target, fragVer string, bins []string, extraEntry string) {
+		t.Helper()
+		archiveName := fmt.Sprintf("agentchat-%s.tar.gz", target)
+		archivePath := filepath.Join(dist, archiveName)
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		binHashes := map[string]string{}
+		for _, b := range bins {
+			body := []byte("#!/bin/sh\necho " + b + " " + target + "\n")
+			_ = tw.WriteHeader(&tar.Header{Name: b, Mode: 0o755, Size: int64(len(body))})
+			_, _ = tw.Write(body)
+			binHashes[b] = fmt.Sprintf("%x", sha256.Sum256(body))
+		}
+		if extraEntry != "" {
+			body := []byte("junk")
+			_ = tw.WriteHeader(&tar.Header{Name: extraEntry, Mode: 0o644, Size: int64(len(body))})
+			_, _ = tw.Write(body)
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+		if err := os.WriteFile(archivePath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		frag := map[string]any{
+			"manifest_version": 1,
+			"version":          fragVer,
+			"published_at":     "2026-12-28T00:00:00Z",
+			"target":           target,
+			"archive":          archiveName,
+			"sha256":           fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())),
+			"size":             len(buf.Bytes()),
+			"binaries":         binHashes,
+		}
+		raw, _ := json.MarshalIndent(frag, "", "  ")
+		if err := os.WriteFile(filepath.Join(dist, "target-"+target+".json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Happy path: merges linux-x86_64 (5 bins) + darwin-aarch64 (4 bins).
+	dist := t.TempDir()
+	makeFixture(t, dist, "linux-x86_64", ver, installBins, "")
+	makeFixture(t, dist, "darwin-aarch64", ver, darwinInstallBins, "")
+	out, err := exec.Command("bash", mergeScript, dist, "--require", "linux-x86_64,darwin-aarch64").CombinedOutput()
+	if err != nil {
+		t.Fatalf("merge-release.sh failed: %v\n%s", err, out)
+	}
+	relRaw, err := os.ReadFile(filepath.Join(dist, "release.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		ManifestVersion int                       `json:"manifest_version"`
+		Version         string                    `json:"version"`
+		Targets         map[string]map[string]any `json:"targets"`
+	}
+	if err := json.Unmarshal(relRaw, &manifest); err != nil {
+		t.Fatalf("invalid release.json: %v\n%s", err, relRaw)
+	}
+	if manifest.ManifestVersion != 1 || manifest.Version != ver {
+		t.Errorf("unexpected manifest header: %+v", manifest)
+	}
+	if manifest.Targets["linux-x86_64"] == nil || manifest.Targets["darwin-aarch64"] == nil {
+		t.Errorf("expected both targets in release.json: %+v", manifest.Targets)
+	}
+	sumsRaw, _ := os.ReadFile(filepath.Join(dist, "SHA256SUMS"))
+	if !strings.Contains(string(sumsRaw), "agentchat-linux-x86_64.tar.gz") || !strings.Contains(string(sumsRaw), "agentchat-darwin-aarch64.tar.gz") {
+		t.Errorf("SHA256SUMS missing merged archives:\n%s", sumsRaw)
+	}
+
+	// Missing --require target must fail closed.
+	out, err = exec.Command("bash", mergeScript, dist, "--require", "linux-x86_64,darwin-aarch64,darwin-x86_64").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "missing required target") {
+		t.Fatalf("expected missing required target failure: %v\n%s", err, out)
+	}
+
+	// Version mismatch must fail closed.
+	badVer := t.TempDir()
+	makeFixture(t, badVer, "linux-x86_64", "0.999", installBins, "")
+	out, err = exec.Command("bash", mergeScript, badVer).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "version mismatch") {
+		t.Fatalf("expected version mismatch failure: %v\n%s", err, out)
+	}
+
+	// AppleDouble ._ entry must fail closed.
+	appleDouble := t.TempDir()
+	makeFixture(t, appleDouble, "darwin-aarch64", ver, darwinInstallBins, "._agentchat")
+	out, err = exec.Command("bash", mergeScript, appleDouble).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "AppleDouble") {
+		t.Fatalf("expected AppleDouble failure: %v\n%s", err, out)
+	}
+
+	// SHA-256 mismatch must fail closed.
+	badSha := t.TempDir()
+	makeFixture(t, badSha, "darwin-aarch64", ver, darwinInstallBins, "")
+	archPath := filepath.Join(badSha, "agentchat-darwin-aarch64.tar.gz")
+	rawArch, _ := os.ReadFile(archPath)
+	rawArch[len(rawArch)/2] ^= 0xff
+	_ = os.WriteFile(archPath, rawArch, 0o644)
+	out, err = exec.Command("bash", mergeScript, badSha).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "SHA-256 mismatch") {
+		t.Fatalf("expected SHA-256 mismatch failure: %v\n%s", err, out)
 	}
 }

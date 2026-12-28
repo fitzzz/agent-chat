@@ -17,11 +17,13 @@ implements them.
 | --- | --- | --- | --- |
 | `platform-portable` | 3 | `PortableIpc` (`interprocess 2.4.11` local sockets / named pipes), `SysinfoInspector` (`sysinfo 0.40`), `PortablePaths` (`etcetera`), opt-in `FileSecretStore` (always `PlainFileWarning`), `NoSandbox` (refuses any restricted policy), headless tray/notifier/lifecycle/presence stand-ins, `BrowserSurfaceLauncher` (http(s) only), `fill_random` (`getrandom`), `discover_endpoint`, composed `HeadlessPlatform` | none |
 | `platform-linux` | 3 | Omarchy Linux v1 (below) | Linux-only crate |
-| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + `MacosUdsIpc` (on Unix: `LOCAL_PEERCRED` UID/PID verification) + private per-user short `d.sock` endpoint (<= 104 bytes); `shell_platform` sets `panel = NoPanel` | Unix-gated `MacosUdsIpc` (`uds.rs`) |
+| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + `MacosUdsIpc` (on Unix: `LOCAL_PEERCRED` / `LOCAL_PEEREPID` UID/PID verification + 104-byte `SUN_PATH_MAX` guard) + `MacosProcessInspector` (2 s same-UID cache) + durable `<state_dir>/d.sock` endpoint (<= 104 bytes); `shell_platform` sets `panel = NoPanel` | Unix-gated `MacosUdsIpc` (`uds.rs`) |
 | `platform-windows` | 3 | `HeadlessPlatform` + Windows flags + `\\.\pipe\agent-chat-<user>` endpoint; `shell_platform` sets `panel = NoPanel` | none |
 
-`platform-portable` uses `etcetera` (already the workspace's directory crate) where the plan text
-says `dirs 7`; behavior is identical (XDG / Apple / Known Folders).
+`platform-portable` uses `etcetera::choose_app_strategy` (already the workspace's directory crate) where
+the plan text says `dirs 7`: it selects XDG directories (`~/.config`, `~/.local/share`, `~/.local/state`,
+`~/.cache`) on both Linux and macOS (matching `packaging/install.sh` and `/install/unix`), and Windows
+Known Folders on Windows.
 
 ## Omarchy Linux v1 (`crates/platform-linux`)
 
@@ -80,16 +82,30 @@ and the gtk-rs graph never reaches Ring 0-2 or the macOS/Windows closures (`carg
 Both compose `HeadlessPlatform` so they build on every host and pass `platform_api::conformance` on
 Linux verification. Neither has a native panel yet: `shell_platform` wires `NoPanel`
 (`available() == false`, `start` refuses), so the shell keeps hold notifications and the web portal
-there. macOS: `requires_daemon_claude_hold = false`, `supports_codex_control_socket = true`,
-`max_local_socket_path_bytes = 104`, endpoint placed in per-user private `TMPDIR`/state/home space
-within Darwin's 104-byte `sun_path` limit (never world-writable `/tmp`), with `0700`/`0600` directory
-and socket permissions; on Unix builds `platform-macos` selects `MacosUdsIpc` (`uds.rs`) to attest
-peer UID and PID via `peer_cred()` (`LOCAL_PEERCRED` / `LOCAL_PEEREPID`), while `platform-windows`
-contains zero `#[cfg]` blocks. Windows: `requires_daemon_claude_hold = true`,
-`supports_codex_control_socket = false`, 256, sanitized per-user pipe name. `PortableIpc` verifies
-peer UIDs via `interprocess` peer credentials and `sysinfo`, failing closed (`same_user = false`)
-whenever peer credentials cannot be verified. Remaining native post-v1 work (Windows pipe DACL/SID,
-Keychain/Credential Manager, Touch ID / Windows Hello) is listed in `packaging/macos/README.md`,
+there.
+
+- **macOS (`platform-macos`, Day-1 CLI/daemon readiness; live native macOS execution remains `unverified` until Phase B):**
+  `requires_daemon_claude_hold = false`, `supports_codex_control_socket = true`,
+  `max_local_socket_path_bytes = 104`. `socket_path_for_instance` prefers durable `<state_dir>/d.sock`
+  (incorporating `AGENTCHAT_HOME` / `AGENTCHAT_PROFILE` to avoid macOS `dirhelper` 3-day `TMPDIR` wipes
+  and Aqua-vs-SSH `TMPDIR` splits), falling back to `~/.ac/d*.sock` and then private non-shared `TMPDIR`,
+  with `0700`/`0600` directory and socket permissions. On Unix builds, `MacosUdsIpc` (`uds.rs`) validates
+  `endpoint.len() < 104` (`SUN_PATH_MAX`) before bind/connect and attests peer UID + PID via `peer_cred()`
+  (`LOCAL_PEERCRED` / `LOCAL_PEEREPID`). `daemon_platform` wires `MacosProcessInspector` (`inspector.rs`)
+  with a 2 s shared same-UID `list_processes()` cache and same-UID gated ephemeral `env_vars()`. Background
+  supervision uses a user LaunchAgent (`~/Library/LaunchAgents/dev.agentchat.daemon.plist`,
+  `supervisor = "launchd-user"`, `KeepAlive.SuccessfulExit = false`, `ThrottleInterval = 2`,
+  `ProcessType = Interactive`, `LimitLoadToSessionType = Aqua`) with automatic fallback to `on_demand`
+  in headless sessions or when Background Items are disabled. Day-1 secrets use the audited owner-only
+  `FileSecretStore` (`0700`/`0600`), surfaced as a non-fatal `Warn` in `agentchat doctor` (`ok: true`)
+  until Developer ID signing unlocks Keychain without ad-hoc CDHash prompt storms.
+- **Windows (`platform-windows`):** `requires_daemon_claude_hold = true`,
+  `supports_codex_control_socket = false`, 256, sanitized per-user pipe name, zero `#[cfg]` blocks.
+  `PortableIpc` verifies peer UIDs via `interprocess` peer credentials and `sysinfo`, failing closed
+  (`same_user = false`) whenever peer credentials cannot be verified.
+
+Remaining native post-v1 work (signed `AgentChat.app` bundle, macOS Keychain, Touch ID, Windows pipe
+DACL/SID, Credential Manager, Windows Hello) is listed in `packaging/macos/README.md`,
 `packaging/windows/README.md`, and `SEC-FUT-09` in [human-in-the-loop.md](../operations/human-in-the-loop.md).
 
 ## Five local binaries (Single Version Lockstep, `U1`)
@@ -194,22 +210,31 @@ POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`
 `✓ System`, `✓ Installer`, `✓ Verified sha256 ...`, then `exec`s `agentchat-install </dev/tty`; with no terminal it
 prints the shell-quoted command to run (using the absolute path if `BIN_DIR` is not first on `PATH`, plus `--server`
 if given) and exits 0. Steps: validate `AGENTCHAT_RELEASES_URL`/`--releases` as `https://` or `file://` (enforcing
-HTTPS-only redirects across `curl` and `wget`), download `<releases>/agentchat-<os>-<arch>.tar.gz` and
+HTTPS-only redirects across `curl` and `wget`), detect Rosetta 2 Apple Silicon hosts on macOS (`hw.optional.arm64` /
+`sysctl.proc_translated` -> `darwin-aarch64`), download `<releases>/agentchat-<os>-<arch>.tar.gz` and
 `<releases>/SHA256SUMS`, verify the archive's SHA-256 before unpacking, refuse absolute paths, `..` traversal,
 symlinks, hardlinks, and special archive entries, resolve each allowlisted regular binary uniquely (`agentchat`,
-`agentchatd`, `agentchat-mcp`, `agentchat-install`, optional `agentchat-tray`), acquire a per-`BIN_DIR` lock,
+`agentchatd`, `agentchat-mcp`, `agentchat-install`, optional `agentchat-tray` skipped on Day-1 macOS), strip
+`com.apple.quarantine` non-recursively on staged macOS binaries before first exec, acquire a per-`BIN_DIR` lock,
 preflight destination paths, stage all binaries onto the destination filesystem and promote atomically with rollback
-on failure, and on Linux with a systemd user session write safely escaped `agentchatd.service`,
+on failure. On Linux with a systemd user session it writes safely escaped `agentchatd.service`,
 `agentchat-tray.service`, and `agentchat-url-handler.desktop`, surfacing any `daemon-reload`, daemon, optional tray,
-or `xdg-mime` failure as an explicit warning. Elsewhere the CLI starts `agentchatd` on first use. `--from <dir>`
+or `xdg-mime` failure as an explicit warning. On macOS in an Aqua GUI session (unless `AGENTCHAT_NO_LAUNCHD=1`) it
+writes an XML-escaped `~/Library/LaunchAgents/dev.agentchat.daemon.plist` matching
+`packaging/macos/dev.agentchat.daemon.plist.template`, runs `launchctl bootout` + 3x `bootstrap` retry + `enable` +
+`kickstart -k`, and falls back cleanly to `"supervisor": "on_demand"` + detached `agentchatd --daemonize` if
+headless or `bootstrap` fails; when `BIN_DIR` is missing from `PATH` on macOS, it prints a copy-pasteable zsh
+`PATH` command without editing `~/.zshrc`. Elsewhere the CLI starts `agentchatd` on first use. `--from <dir>`
 verifies every resolved binary (including nested paths) when `SHA256SUMS` is present and rejects duplicates;
-`--server <url>` is validated and passed through. The embedded unit and desktop templates are kept identical to
-`packaging/linux/*` by `TestInstallScriptUnitsMatchPackaging`. The checksum proves integrity, not authenticity:
-signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008` in
+`--server <url>` is validated and passed through. The embedded unit, desktop, and LaunchAgent templates are kept
+identical to `packaging/linux/*` and `packaging/macos/dev.agentchat.daemon.plist.template` by
+`TestInstallScriptUnitsMatchPackaging` and `TestInstallScriptPlistMatchesPackaging`. The checksum proves integrity,
+not authenticity: signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008` in
 [human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install/unix` script
-(`apps/server/resources/install/install.sh`) also uses an archive + systemd + `agentchat-install` flow backed by
-`AGENTCHAT_RELEASES_URL` (Cloudflare R2 CDN); note that Laravel Cloud's nginx front proxy returns `403` on `.sh`
-paths (`/install.sh`), so `/install/unix` is the canonical public endpoint.
+(`apps/server/resources/install/install.sh`) stays synchronized with `packaging/install.sh` on the archive, systemd,
+LaunchAgent, Rosetta 2, quarantine, zsh `PATH` hint, and `agentchat-install` flow backed by `AGENTCHAT_RELEASES_URL`
+(Cloudflare R2 CDN); note that Laravel Cloud's nginx front proxy returns `403` on `.sh` paths (`/install.sh`), so
+`/install/unix` is the canonical public endpoint.
 
 ### Uninstall & Clean Reset Contract
 
@@ -225,11 +250,9 @@ never run `rm -rf` with wildcards like `agentchat*.service` or unguarded environ
    - Global: `agentchat clients apply --disable agy,claude,codex,opencode,cursor,zed,gemini --yes`
    - Each workspace where `--workspace` setup was previously run: `agentchat clients apply --workspace --disable agy,claude,codex,opencode,cursor,zed,gemini --yes`
    This removes owned entries cleanly without breaking dotfile symlinks or `0600` permissions.
-3. **Background services & desktop integration (Linux):** stop and disable `agentchatd.service` and
-   `agentchat-tray.service`, then remove only the exact owned files under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`
-   (`agentchatd.service`, `agentchat-tray.service`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/agentchat-url-handler.desktop`,
-   and the installed `agentchat-*-symbolic.svg` icons under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/status/`,
-   followed by `systemctl --user daemon-reload`.
+3. **Background services & desktop integration:**
+   - **Linux:** stop and disable `agentchatd.service` and `agentchat-tray.service`, then remove only the exact owned files under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/` (`agentchatd.service`, `agentchat-tray.service`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/agentchat-url-handler.desktop`, and the installed `agentchat-*-symbolic.svg` icons under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/status/`, followed by `systemctl --user daemon-reload`.
+   - **macOS:** unload `launchctl bootout "gui/$(id -u)/dev.agentchat.daemon"` (if loaded) and remove `~/Library/LaunchAgents/dev.agentchat.daemon.plist`.
 4. **SecretStore / OS keyring (CRITICAL):** secrets are stored under `Brand::CURRENT.reverse_dns` (`dev.agentchat` in
    `brand.toml`), **not** `agent-chat` or `agentchat`.
    - Linux Secret Service (`zbus-secret-service-keyring-store`): clear entries with `secret-tool clear service dev.agentchat`.
