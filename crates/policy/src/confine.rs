@@ -3201,9 +3201,9 @@ mod tests {
         );
         // Sibling repo docs and `.env.example` are not externally fenced; secrets/configs are.
         for ok in [
-            "/home/alice/Work/Repos/company-brain/connect-3.0-calm-flow.html",
-            "/home/alice/Work/Repos/company-brain/.env.example",
-            "/home/alice/Work/Repos/nexus/.codex/skills/ask-meta/SKILL.md",
+            "/home/alice/work/docs-repo/design-notes.html",
+            "/home/alice/work/docs-repo/.env.example",
+            "/home/alice/work/app-repo/.codex/skills/review/SKILL.md",
         ] {
             assert!(!is_external_read_protected_path(ok), "{ok}");
             assert_eq!(
@@ -3213,8 +3213,8 @@ mod tests {
             );
         }
         for secret in [
-            "/home/alice/Work/Repos/company-brain/.env",
-            "/home/alice/Work/Repos/company-brain/.env.production",
+            "/home/alice/work/docs-repo/.env",
+            "/home/alice/work/docs-repo/.env.production",
             "/home/alice/.ssh/id_ed25519",
             "/home/alice/.aws/credentials",
             "/home/alice/.kube/config",
@@ -3225,11 +3225,11 @@ mod tests {
             "/home/alice/.claude/settings.json",
             "/home/alice/.codex/auth.json",
             "/home/alice/.local/state/agent-chat/ipc.cookie",
-            "/home/alice/Work/Repos/other/tls.pem",
-            "/home/alice/Work/Repos/other/private.key",
-            "/home/alice/Work/Repos/other/service-account-prod.json",
-            "/home/alice/Work/Repos/other/vault.kdbx",
-            "/home/alice/Work/Repos/other/terraform.tfstate",
+            "/home/alice/work/other/tls.pem",
+            "/home/alice/work/other/private.key",
+            "/home/alice/work/other/service-account-prod.json",
+            "/home/alice/work/other/vault.kdbx",
+            "/home/alice/work/other/terraform.tfstate",
         ] {
             assert!(is_external_read_protected_path(secret), "{secret}");
             assert_eq!(
@@ -3253,7 +3253,7 @@ mod tests {
                     read_scope: ReadScope::WorkspaceOnly,
                 },
                 "read_file",
-                &json!({"Path": "/home/alice/Work/Repos/company-brain/connect-3.0-calm-flow.html"}),
+                &json!({"Path": "/home/alice/work/docs-repo/design-notes.html"}),
                 false,
                 false,
             ),

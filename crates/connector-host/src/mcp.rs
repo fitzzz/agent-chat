@@ -844,11 +844,11 @@ mod mcp_session_naming_tests {
         );
         assert_eq!(
             mcp_session_title(
-                Some(Path::new("/home/alice/Work/Repos/nexus")),
+                Some(Path::new("/home/alice/work/app")),
                 Some(Path::new("/home/alice")),
                 &runs_in,
             ),
-            "nexus"
+            "app"
         );
     }
 
