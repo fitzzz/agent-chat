@@ -1152,13 +1152,8 @@ async fn own_computer_in_group_downgraded_to_peer_and_zero_act_grant() {
         .unwrap();
     assert!(eventually_group_ready(&fitz_home).await);
 
-    // Locally confirm fitz_work as OwnComputer on fitz_home AND enable own-computer actions!
-    let sn = agentchat_crypto::safety_number(&fitz_work.engine.public_keys());
-    fitz_home
-        .engine
-        .confirm_own_device(&Node::shell(), &fitz_work.addr.device, &sn)
-        .await
-        .unwrap();
+    // Enable own-computer actions on fitz_home (fitz_work is automatically trusted as OwnComputer
+    // in 1:1 sessions under Fitz #763 = A).
     fitz_home
         .engine
         .set_account_action_policy(&Node::shell(), true, ChangeOrigin::Local)
@@ -1166,7 +1161,7 @@ async fn own_computer_in_group_downgraded_to_peer_and_zero_act_grant() {
         .unwrap();
     let _ = drain_notices(&fitz_home, 10).await;
 
-    // Even a message from fitz_work (confirmed OwnComputer!) in the group MUST arrive on fitz_home
+    // Even a message from fitz_work (same-account OwnComputer!) in the group MUST arrive on fitz_home
     // as `PeerOrigin::Peer` with ZERO ActGrant!
     fitz_work
         .engine

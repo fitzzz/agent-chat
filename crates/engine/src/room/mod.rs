@@ -101,7 +101,7 @@ pub fn format_member_label(handle: &str, display_name: &str) -> String {
 }
 
 /// Formats a member label and passes it through Ring-0 `sender_label(PeerOrigin::Peer, ...)` so
-/// reserved prefixes (`your `, `you `, `unconfirmed `) and `own_display` spoofing are neutralized (`T-01`).
+/// reserved prefixes (`your `, `you `) and `own_display` spoofing are neutralized (`T-01`).
 #[must_use]
 pub(crate) fn format_safe_peer_member_label(
     handle: &str,

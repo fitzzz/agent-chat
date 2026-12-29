@@ -94,7 +94,6 @@ impl Engine {
         {
             self.state().server_url.get_or_insert(url);
         }
-        self.load_own_devices().await;
         self.load_local_pairs().await;
         self.load_local_task_bridges().await;
         self.load_grant_expiries().await;

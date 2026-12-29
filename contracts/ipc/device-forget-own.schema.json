@@ -6,7 +6,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`device.forget_own` (local human surfaces / CLI only; tightens freely, never MCP/Hook).",
+  "description": "Legacy `device.forget_own` params (retained for `v0.117`/`v0.121` IPC compatibility;\nactive devices signed into your account are trusted automatically).",
   "properties": {
     "device": {
       "$ref": "#/$defs/DeviceId"

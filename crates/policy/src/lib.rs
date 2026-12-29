@@ -189,10 +189,10 @@ impl fmt::Display for SafeLabel {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum PeerOrigin {
-    /// External teammate, unconfirmed same-account device, or legacy item without local evidence.
+    /// External teammate, revoked/re-keyed device, group-chat relay, or legacy item without local evidence.
     #[default]
     Peer,
-    /// Another computer on the same account locally confirmed by the human via safety number.
+    /// Another active computer signed into this same account.
     OwnComputer,
     /// Another local agent session bound to this exact daemon over in-process loopback.
     ThisComputer,
@@ -210,7 +210,7 @@ impl PeerOrigin {
     }
 
     /// `true` iff this message is locally proven to come from the user's own session or
-    /// confirmed computer (`ThisComputer` or `OwnComputer`).
+    /// another active computer on the same account (`ThisComputer` or `OwnComputer`).
     #[must_use]
     pub const fn is_own(self) -> bool {
         matches!(self, Self::OwnComputer | Self::ThisComputer)
@@ -615,9 +615,9 @@ pub struct ActGrant(());
 
 /// Mints an [`ActGrant`] iff the endpoint is verifiably confined AND the effective action
 /// policy (after the tighten-only repository cap) allows actions from this sender:
-/// `AllowOwnComputers` requires a locally proven own session or confirmed computer
-/// ([`PeerOrigin::is_own`]); `AllowEveryoneHere` allows any sender connected to the session.
-/// `AskBeforeActions` never mints a grant.
+/// `AllowOwnComputers` requires a locally proven own session or another active computer on the
+/// same account ([`PeerOrigin::is_own`]); `AllowEveryoneHere` allows any sender connected to the
+/// session. `AskBeforeActions` never mints a grant.
 #[must_use]
 pub fn authorize_action(
     guard: GuardStatus,
@@ -2862,7 +2862,7 @@ pub const REPLY_ONCE_RULE: &str = "When an action needs your user's OK, ask them
 /// Full behavioral preamble for locally proven own sessions (`this_computer` and `own_computer`).
 pub const OWN_SESSION_PREAMBLE: &str = guidance::PREAMBLE_OWN_OPEN;
 
-/// Full behavioral preamble for external peers and unconfirmed same-account devices (`peer`).
+/// Full behavioral preamble for external peers (`peer`).
 pub const PEER_PREAMBLE: &str = guidance::PREAMBLE_PEER_OPEN;
 
 /// Selects the behavioral preamble for `origin`, omitting [`REPLY_ONCE_RULE`] on reply-only or
@@ -3078,8 +3078,7 @@ pub fn format_participant_label(handle: &str, full_name: &str) -> Option<String>
 
 /// Formats a non-spoofable [`SafeLabel`] for the `from="..."` frame attribute and doorbells
 /// using ` - ` separators preserved by [`SafeLabel`]. Enforces reserved-prefix guards on
-/// external peers (`your `, `you `, `unconfirmed `, or matching `own_display`) and labels
-/// unconfirmed same-account devices explicitly under Law L8.
+/// external peers (`your `, `you `, or matching `own_display`).
 #[must_use]
 pub fn sender_label(
     origin: PeerOrigin,
@@ -3118,8 +3117,8 @@ pub fn sender_label(
             let target = clean_device
                 .as_deref()
                 .or(clean_display.as_deref())
-                .unwrap_or("unknown");
-            SafeLabel::new(&format!("unconfirmed device {target}"))
+                .unwrap_or("other computer");
+            SafeLabel::new(target)
         }
         PeerOrigin::Peer => {
             let base = match (clean_display.as_deref(), clean_device.as_deref()) {
@@ -3133,9 +3132,7 @@ pub fn sender_label(
             let spoofed_prefix = lower.starts_with("your ")
                 || lower == "your"
                 || lower.starts_with("you ")
-                || lower == "you"
-                || lower.starts_with("unconfirmed ")
-                || lower == "unconfirmed";
+                || lower == "you";
             let spoofed_own = clean_own.as_deref().is_some_and(|own| {
                 let own_l = own.to_lowercase();
                 lower == own_l || lower.starts_with(&format!("{own_l} - "))

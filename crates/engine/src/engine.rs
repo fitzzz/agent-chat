@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::LocalIdentity;
 use crate::local::{LocalPair, LocalTaskBridge, LoopbackEnvelope};
-use crate::origin::{OriginEvidence, OwnDeviceConfirmation};
+use crate::origin::OriginEvidence;
 use crate::rng::{EntropyRng, IdGen};
 use crate::view::ViewHost;
 use crate::{DaemonConfig, DaemonParts, NamedSecret, SharedScanner};
@@ -825,8 +825,6 @@ pub struct State {
     /// Known grant expirations for received shares (so mirror grants and peer resolution enforce
     /// the same deadline as the owner grant).
     pub grant_expiries: BTreeMap<GrantId, Timestamp>,
-    /// Locally confirmed own computers bound to Ed25519 signing keys (Law L8).
-    pub own_devices: BTreeMap<DeviceId, OwnDeviceConfirmation>,
     /// Active zero-server same-PC local pairs keyed by `grant_b_to_a`.
     pub local_pairs: BTreeMap<GrantId, LocalPair>,
     /// Active two-`TaskId` loopback bridges keyed by receiver inbound `TaskId`.

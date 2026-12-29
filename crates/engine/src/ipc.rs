@@ -1147,16 +1147,19 @@ impl IpcServer {
             IpcMethod::DeviceConfirmOwn => {
                 let p: DeviceConfirmOwnParams = params(raw)?;
                 engine.refuse_widening_during_delegated_turn()?;
-                to_value(
-                    &engine
-                        .confirm_own_device(&caller, &p.device, &p.safety_number)
-                        .await?,
-                )
+                to_value(&engine.compat_confirm_own_device(&caller, &p.device).await?)
             }
             IpcMethod::DeviceForgetOwn => {
-                let p: DeviceForgetOwnParams = params(raw)?;
-                engine.forget_own_device(&caller, &p.device).await?;
-                Ok(json!({ "forgotten": true }))
+                let _p: DeviceForgetOwnParams = params(raw)?;
+                if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
+                    return Err(EngineError::Forbidden(
+                        "agents cannot manage linked devices".to_string(),
+                    ));
+                }
+                Err(EngineError::Invalid(
+                    "devices signed into your account are trusted automatically; remove a device from your account settings to revoke it"
+                        .to_string(),
+                ))
             }
             IpcMethod::McpGuidance => to_value(
                 &engine.guidance_bundle_for_session(&caller, session.is_legacy_antigravity_shim),

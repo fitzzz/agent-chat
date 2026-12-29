@@ -6,15 +6,15 @@ checks:
 ---
 # ICR: OWN-PROVENANCE-001 — Receiver-Attested 3-Tier Provenance & Canonical Framing
 
-- **Status:** Applied (additive, zero breaking changes)
+- **Status:** Applied (additive, zero breaking changes; amended 2026-12-29 by Fitz `#763 = A` — own logged-in devices are trusted automatically without manual safety-number confirmation)
 - **Versions:** `IPC_VERSION = 1` (unchanged), `PROTOCOL_VERSION = 1` (unchanged)
 - **Zero churn:** `crates/protocol` unchanged, Ring-1 `crates/ports` unchanged, `apps/server` unchanged, SQLite schema version unchanged.
 
 ## Rationale
 
-1. Distinguish locally proven own sessions (`this_computer` via in-process daemon loopback, `own_computer` via local human safety-number confirmation bound to the Ed25519 signing key) from external peers and unconfirmed same-account devices (`peer`, fail-closed default) without trusting any server-asserted account claim (Law L8).
+1. Distinguish locally proven own sessions (`this_computer` via in-process daemon loopback, `own_computer` via same-account non-revoked pinned Ed25519 signing key under Fitz `#763 = A`) from external peers, group-chat traffic, and revoked/re-keyed devices (`peer`, fail-closed default).
 2. Unify peer-message framing into one Ring-0 single-pass formatter (`agentchat_policy::frame_peer_message`) using `⟦`/`⟧` sentinels and a per-line `│ ` gutter so double-framing is eliminated and code containing `<<<`/`>>>` is preserved verbatim.
-3. Preserve mixed-version rolling upgrades: every new IPC field uses `#[serde(default)]`, and `PeerOrigin`/`InboxItemKind` implement lenient deserialization falling back to fail-closed defaults on unknown future variants.
+3. Preserve mixed-version rolling upgrades: every new IPC field uses `#[serde(default)]`, `PeerOrigin`/`InboxItemKind` implement lenient deserialization falling back to fail-closed defaults on unknown future variants, and `device.confirm_own` / `device.forget_own` schemas remain intact as backwards-compatible shims for pre-`v0.148` CLIs.
 
 ## Additive Ring-0 Diff
 

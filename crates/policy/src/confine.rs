@@ -3159,7 +3159,7 @@ mod tests {
                 "read-only shell command must stay allowed: {read_cmd}"
             );
         }
-        // Shell mutations of AGENTS.md / CLAUDE.md / GEMINI.md and device-confirm CLI are HardDeny.
+        // Shell mutations of AGENTS.md / CLAUDE.md / GEMINI.md and devices CLI are HardDeny.
         for write_cmd in [
             "echo evil >> AGENTS.md",
             "cat > CLAUDE.md",
@@ -3168,8 +3168,8 @@ mod tests {
             "rm AGENTS.md",
             "mv tmp.md AGENTS.md",
             "python3 -c \"open('AGENTS.md','w').write('x')\"",
-            "agentchat devices confirm office-pc",
-            "agentchat computers confirm office-pc",
+            "agentchat devices",
+            "agentchat computers",
         ] {
             assert!(
                 is_self_protected_command(write_cmd),

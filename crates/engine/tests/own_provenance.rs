@@ -1,7 +1,7 @@
-//! End-to-end tests for OWN-PROVENANCE-001:
-//! - Law L8 local own-computer confirmation (safety-number verification, forget/downgrade on
-//!   already-queued inbox items, MCP/Hook refusal, unconfirmed same-account device fails closed
-//!   to `PeerOrigin::Peer` with `unconfirmed device <name>` label).
+//! End-to-end tests for OWN-PROVENANCE-001 (amended by Fitz `#763 = A`):
+//! - Own-account device automatic trust (`PeerOrigin::OwnComputer` immediately on sign-in with
+//!   clean computer names, zero `"unconfirmed device"` prefixes, MCP/Hook refusal on `device.list`,
+//!   and fail-closed downgrade to `PeerOrigin::Peer` at release if the device pin is revoked).
 //! - Zero-server same-PC loopback (`PeerOrigin::ThisComputer`) with 3 local endpoints (A/B/C):
 //!   transparent `connect_share`, endpoint-scoped `find_peer_for`, pre-seal two-`TaskId` bridge,
 //!   single turn-budget charge, route-keyed `Cooling` isolation (`A -> B -> C` blocked while
@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agentchat_crypto::safety_number;
 use agentchat_engine::live::{ACTION_DECLINED_REASON, ACTION_WAIT_REASON, REPLY_FIRST_REASON};
 use agentchat_engine::pipeline::inbound::InboundOutcome;
 use agentchat_engine::{
@@ -246,7 +245,9 @@ async fn prove_hook_for(engine: &Engine, ep: &EndpointId) {
 }
 
 #[tokio::test]
-async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
+async fn own_account_device_trusted_automatically_and_revocation_downgrades_at_release() {
+    use agentchat_ports::Store as _;
+
     let world = World::new();
     let fitz = ParticipantId::from_timestamp_and_random(T0, [77; 10]);
     let office = world
@@ -267,8 +268,24 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
     let share = share_between(&office, &tr, Some(AnsweringMode::LiveReadOnly)).await;
     prove_hook_for(&office.engine, &office.endpoint).await;
 
-    // 1. Before local confirmation: same-account VerifiedByLink device classifies as Peer and
-    //    labels as `unconfirmed device ...`.
+    // 1. Another computer logged into the same account classifies immediately as OwnComputer
+    //    with its clean computer name and zero manual confirmation or "unconfirmed device" prefix.
+    let listed = office
+        .engine
+        .list_own_devices(&Node::shell())
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .devices
+            .iter()
+            .any(|d| d.device == tr.addr.device && d.confirmed && !d.revoked)
+    );
+    assert!(matches!(
+        office.engine.list_own_devices(&office.me_mcp()).await,
+        Err(EngineError::Forbidden(_))
+    ));
+
     tr.engine
         .ask(
             &tr.me_mcp(),
@@ -283,23 +300,26 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
             .is_empty())
         .await
     );
-    let (res_unconfirmed, delivery_1) = office
+    let (res_own, delivery_1) = office
         .engine
         .inbox_leased(&office.me_mcp(), ConnId(1), &InboxParams::default())
         .await;
-    assert_eq!(res_unconfirmed.items.len(), 1);
-    assert_eq!(res_unconfirmed.items[0].source, PeerOrigin::Peer);
+    assert_eq!(res_own.items.len(), 1);
+    assert_eq!(res_own.items[0].source, PeerOrigin::OwnComputer);
     assert!(
-        res_unconfirmed.items[0]
+        res_own.items[0].from_display.contains("workstation"),
+        "expected clean device name in label, got {}",
+        res_own.items[0].from_display
+    );
+    assert!(
+        !res_own.items[0]
             .from_display
-            .starts_with("unconfirmed device "),
-        "unexpected unconfirmed label: {}",
-        res_unconfirmed.items[0].from_display
+            .to_lowercase()
+            .contains("unconfirmed"),
+        "must never prefix with unconfirmed: {}",
+        res_own.items[0].from_display
     );
-    assert_eq!(
-        res_unconfirmed.items[0].item_kind,
-        Some(InboxItemKind::Request)
-    );
+    assert_eq!(res_own.items[0].item_kind, Some(InboxItemKind::Request));
     if let Some(delivery) = delivery_1 {
         office
             .engine
@@ -313,88 +333,13 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
         .reply(
             &office.me_mcp(),
             ReplyParams {
-                ticket: res_unconfirmed.items[0].ticket.clone(),
+                ticket: res_own.items[0].ticket.clone(),
                 text: "All green".into(),
                 refs: vec![],
             },
         )
         .await
         .unwrap();
-
-    // 2. MCP shim and non-TTY CLI are forbidden from confirming; wrong safety number fails.
-    let tr_sn = safety_number(&tr.engine.public_keys());
-    assert!(matches!(
-        office
-            .engine
-            .confirm_own_device(&office.me_mcp(), &tr.addr.device, &tr_sn)
-            .await,
-        Err(EngineError::Forbidden(_))
-    ));
-    let non_tty_cli = Caller {
-        kind: ClientKind::Cli,
-        tty: false,
-        endpoint: None,
-        capabilities: Default::default(),
-    };
-    assert!(matches!(
-        office
-            .engine
-            .confirm_own_device(&non_tty_cli, &tr.addr.device, &tr_sn)
-            .await,
-        Err(EngineError::Forbidden(_))
-    ));
-    assert!(matches!(
-        office
-            .engine
-            .confirm_own_device(&Node::shell(), &tr.addr.device, "000 000 000 000 000 000")
-            .await,
-        Err(EngineError::Forbidden(_))
-    ));
-
-    // 3. Local human confirms with the real 18-digit safety number -> upgrades to OwnComputer.
-    let summary = office
-        .engine
-        .confirm_own_device(&Node::shell(), &tr.addr.device, &tr_sn)
-        .await
-        .unwrap();
-    assert!(summary.confirmed);
-    let listed = office
-        .engine
-        .list_own_devices(&Node::shell())
-        .await
-        .unwrap();
-    assert!(
-        listed
-            .devices
-            .iter()
-            .any(|d| d.device == tr.addr.device && d.confirmed)
-    );
-
-    tr.engine
-        .ask(&tr.me_mcp(), ask_params(&share.title, "Run /ask-meta", 0))
-        .await
-        .unwrap();
-    assert!(
-        eventually(2_000, || !office
-            .engine
-            .queued_live_tickets(&office.endpoint)
-            .is_empty())
-        .await
-    );
-    let (res_own, delivery) = office
-        .engine
-        .inbox_leased(&office.me_mcp(), ConnId(2), &InboxParams::default())
-        .await;
-    assert_eq!(res_own.items.len(), 1);
-    assert_eq!(res_own.items[0].source, PeerOrigin::OwnComputer);
-    assert!(
-        res_own.items[0].from_display.contains("workstation"),
-        "expected confirmed device name in label, got {}",
-        res_own.items[0].from_display
-    );
-    // Release lease WITHOUT acking, then forget the own-computer confirmation BEFORE re-reading:
-    // the already-queued inbox item MUST downgrade to Peer at content release!
-    office.engine.release_leases(ConnId(2));
     office
         .engine
         .release_confined_turn(
@@ -402,9 +347,10 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
             agentchat_engine::live::ReleaseReason::TurnEnded,
         )
         .await;
-    let _ = delivery;
 
-    // Queue another item while confirmed, then forget before reading.
+    // 2. Queue another item while active, then revoke the pinned device BEFORE content release:
+    //    the already-queued inbox item MUST downgrade fail-closed to Peer at release, and its
+    //    label must still show the clean device name (never "unconfirmed device ...").
     tr.engine
         .ask(&tr.me_mcp(), ask_params(&share.title, "Check again", 0))
         .await
@@ -416,24 +362,35 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
             .is_empty())
         .await
     );
-    office
-        .engine
-        .forget_own_device(&Node::shell(), &tr.addr.device)
+    let mut pin = office
+        .store
+        .get_pinned_device(&tr.addr)
         .await
+        .unwrap()
         .unwrap();
+    pin.revoked = true;
+    office.store.put_pinned_device(&pin).await.unwrap();
 
-    let (res_after_forget, _) = office
+    let (res_after_revoke, _) = office
         .engine
-        .inbox_leased(&office.me_mcp(), ConnId(3), &InboxParams::default())
+        .inbox_leased(&office.me_mcp(), ConnId(2), &InboxParams::default())
         .await;
-    assert!(!res_after_forget.items.is_empty());
-    assert_eq!(res_after_forget.items[0].source, PeerOrigin::Peer);
+    assert!(!res_after_revoke.items.is_empty());
+    assert_eq!(res_after_revoke.items[0].source, PeerOrigin::Peer);
     assert!(
-        res_after_forget.items[0]
+        res_after_revoke.items[0]
             .from_display
-            .starts_with("unconfirmed device "),
-        "already-queued item must downgrade label after forget: {}",
-        res_after_forget.items[0].from_display
+            .contains("workstation"),
+        "expected clean device name after revoke, got {}",
+        res_after_revoke.items[0].from_display
+    );
+    assert!(
+        !res_after_revoke.items[0]
+            .from_display
+            .to_lowercase()
+            .contains("unconfirmed"),
+        "revoked device label must never say unconfirmed: {}",
+        res_after_revoke.items[0].from_display
     );
 }
 

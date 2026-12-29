@@ -1802,20 +1802,6 @@ impl Engine {
             self.forget_owner_share(share).await;
         }
         self.sync_pinned_peer_presence(&header.from).await;
-        if header.from.participant == self.me().participant
-            && header.from.device != self.me().device
-            && !self.state().own_devices.contains_key(&header.from.device)
-        {
-            let dev_name = sanitize_label(&device.name, MAX_LABEL_CHARS, "other computer");
-            self.record_local_activity(
-                format!(
-                    "{dev_name} connected under your account (treated as an external peer until confirmed with `agentchat devices confirm {dev_name}`)"
-                ),
-                Some(dev_name),
-                None,
-                0,
-            );
-        }
         let accept_proof = share_link_proof(
             &owner_share.key_auth,
             ShareRole::Owner,
@@ -2008,23 +1994,6 @@ impl Engine {
         }
         self.forget_pending_redeem(grant).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
-        if pending.owner.participant == self.me().participant
-            && pending.owner.device != self.me().device
-            && !self.state().own_devices.contains_key(&pending.owner.device)
-        {
-            let dev_name = self
-                .peer_device_label(&pending.owner)
-                .await
-                .unwrap_or_else(|| pending.owner_display.clone());
-            self.record_local_activity(
-                format!(
-                    "{dev_name} connected under your account (treated as an external peer until confirmed with `agentchat devices confirm {dev_name}`)"
-                ),
-                Some(dev_name),
-                None,
-                0,
-            );
-        }
         self.refresh_sessions_view().await;
         self.bump();
         self.complete_pending_pair(grant).await;

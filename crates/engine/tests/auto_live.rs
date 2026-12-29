@@ -706,24 +706,24 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
         Some("true")
     );
 
-    // Law L8 & `AC134-24`: Remove the explicit per-session clamp BEFORE confirmation so the
-    // session inherits `AllowOwnComputers`. Send identical signed `RequestAction` requests BEFORE
-    // and AFTER local safety-number confirmation and verify BOTH origin AND audited G13 route!
+    // Fitz `#763 = A`: Remove the explicit per-session clamp so the session inherits
+    // `AllowOwnComputers`. Another computer signed into the same account qualifies automatically
+    // as `PeerOrigin::OwnComputer` and mints `ActGrant` (`g13:auto_live_act`) with zero manual
+    // safety-number confirmation.
     office
         .engine
         .set_session_action_policy(&Node::shell(), &share.session, None, ChangeOrigin::Local)
         .await
         .unwrap();
 
-    let holds_before = office.engine.pending_holds().len();
-    let receipts_before_unconfirmed = office.store.audit_receipts().len();
-    let act_unconfirmed = AskParams {
+    let receipts_before_own = office.store.audit_receipts().len();
+    let act_own = AskParams {
         intent: Intent::RequestAction,
         ..ask(&share.title, "please run cargo fmt", 0)
     };
     threadripper
         .engine
-        .ask(&threadripper.me_mcp(), act_unconfirmed)
+        .ask(&threadripper.me_mcp(), act_own)
         .await
         .unwrap();
     assert!(
@@ -733,91 +733,23 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
             .is_empty())
         .await
     );
-    let released_unconfirmed = release_live(&office, 3).await;
-    assert_eq!(
-        released_unconfirmed[0].source,
-        agentchat_policy::PeerOrigin::Peer,
-        "unconfirmed same-account device must still classify as Peer"
-    );
-    assert_eq!(
-        office.engine.pending_holds().len(),
-        holds_before,
-        "unconfirmed live action relay must add zero approval popups"
-    );
-    let unconfirmed_route_notes: Vec<Option<String>> = office.store.audit_receipts()
-        [receipts_before_unconfirmed..]
-        .iter()
-        .flat_map(|r| r.stages.iter())
-        .filter(|s| s.stage == agentchat_policy::Stage::Route)
-        .map(|s| s.note.clone())
-        .collect();
-    assert!(
-        unconfirmed_route_notes
-            .iter()
-            .any(|n| n.as_deref() == Some("g13:auto_live_read_only")),
-        "unconfirmed signed device must route g13:auto_live_read_only (no ActGrant): {unconfirmed_route_notes:?}"
-    );
-    assert!(
-        !unconfirmed_route_notes
-            .iter()
-            .any(|n| n.as_deref() == Some("g13:auto_live_act")),
-        "unconfirmed signed device must NEVER mint ActGrant (g13:auto_live_act): {unconfirmed_route_notes:?}"
-    );
-    office
-        .engine
-        .reply(
-            &office.me_mcp(),
-            ReplyParams {
-                ticket: released_unconfirmed[0].ticket.clone(),
-                text: "Formatted.".into(),
-                refs: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    hook(&office, "Stop", json!({})).await;
-
-    // Confirm threadripper locally with its 18-digit safety number, then send the identical request.
-    let tr_sn = agentchat_crypto::safety_number(&threadripper.engine.public_keys());
-    office
-        .engine
-        .confirm_own_device(&Node::shell(), &threadripper.addr.device, &tr_sn)
-        .await
-        .unwrap();
-    let receipts_before_confirmed = office.store.audit_receipts().len();
-    let act_confirmed = AskParams {
-        intent: Intent::RequestAction,
-        ..ask(&share.title, "please run cargo fmt", 0)
-    };
-    threadripper
-        .engine
-        .ask(&threadripper.me_mcp(), act_confirmed)
-        .await
-        .unwrap();
-    assert!(
-        eventually(2_000, || !office
-            .engine
-            .queued_live_tickets(&office.endpoint)
-            .is_empty())
-        .await
-    );
-    let released = release_live(&office, 4).await;
+    let released = release_live(&office, 3).await;
     assert_eq!(
         released[0].source,
-        agentchat_policy::PeerOrigin::OwnComputer
+        agentchat_policy::PeerOrigin::OwnComputer,
+        "same-account device must automatically classify as OwnComputer"
     );
-    let confirmed_route_notes: Vec<Option<String>> = office.store.audit_receipts()
-        [receipts_before_confirmed..]
+    let own_route_notes: Vec<Option<String>> = office.store.audit_receipts()[receipts_before_own..]
         .iter()
         .flat_map(|r| r.stages.iter())
         .filter(|s| s.stage == agentchat_policy::Stage::Route)
         .map(|s| s.note.clone())
         .collect();
     assert!(
-        confirmed_route_notes
+        own_route_notes
             .iter()
             .any(|n| n.as_deref() == Some("g13:auto_live_act")),
-        "confirmed own computer must route g13:auto_live_act with ActGrant: {confirmed_route_notes:?}"
+        "same-account device under AllowOwnComputers must route g13:auto_live_act with ActGrant: {own_route_notes:?}"
     );
     let turn = office.engine.confined_turn(&office.endpoint).unwrap();
     assert_eq!(turn.capability, ConfineCapability::WorkspaceActions);

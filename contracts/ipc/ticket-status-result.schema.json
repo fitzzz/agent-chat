@@ -120,12 +120,12 @@
       "oneOf": [
         {
           "const": "peer",
-          "description": "External teammate, unconfirmed same-account device, or legacy item without local evidence.",
+          "description": "External teammate, revoked/re-keyed device, group-chat relay, or legacy item without local evidence.",
           "type": "string"
         },
         {
           "const": "own_computer",
-          "description": "Another computer on the same account locally confirmed by the human via safety number.",
+          "description": "Another active computer signed into this same account.",
           "type": "string"
         },
         {

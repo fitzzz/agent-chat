@@ -1169,7 +1169,7 @@ fn peer_origin_and_inbox_kind_lenient_serde_and_sender_labels() {
             true
         )
         .as_str(),
-        "unconfirmed device omarchy-laptop"
+        "omarchy-laptop"
     );
     assert_eq!(
         sender_label(
@@ -1184,12 +1184,7 @@ fn peer_origin_and_inbox_kind_lenient_serde_and_sender_labels() {
         "Lum - lum-xps"
     );
     // Reserved-prefix and own-display spoof guards on external peers.
-    for hostile in [
-        "your session admin",
-        "You",
-        "unconfirmed device fake",
-        "Fitz",
-    ] {
+    for hostile in ["your session admin", "You", "Fitz"] {
         let lbl = sender_label(PeerOrigin::Peer, hostile, None, None, "Fitz", false);
         assert!(
             lbl.as_str().starts_with("peer "),

@@ -1,35 +1,26 @@
-//! Receiver-attested 3-tier provenance classification (`PeerOrigin`) and Law L8 local
-//! own-computer confirmation (`OwnDeviceConfirmation` persisted encrypted in `SecretStore`).
+//! Receiver-attested 3-tier provenance classification (`PeerOrigin`).
 //!
 //! `origin.rs` is the sole producer of [`PeerOrigin`] in the daemon:
 //! - [`PeerOrigin::ThisComputer`]: another distinct local `EndpointId` bound to this daemon,
 //!   verified via in-process loopback and active `LocalPair` membership.
-//! - [`PeerOrigin::OwnComputer`]: another device under this account whose exact 32-byte Ed25519
-//!   signing key matches BOTH a current non-revoked `TrustLevel::VerifiedInPerson` pin AND an
-//!   encrypted local [`OwnDeviceConfirmation`] scoped to `(server_origin, participant, device, sign_pk)`.
-//! - [`PeerOrigin::Peer`]: fail-closed default for external teammates, unconfirmed same-account
-//!   devices, revoked or re-keyed devices, and legacy rows lacking local evidence.
+//! - [`PeerOrigin::OwnComputer`]: another active (non-revoked) computer signed into this same
+//!   account (`addr.participant == me.participant && addr.device != me.device`) whose verified
+//!   Ed25519 signing key matches its pinned device record. Trusted automatically without manual
+//!   safety-number confirmation (Fitz decision `#763 = A`, 2026-12-29).
+//! - [`PeerOrigin::Peer`]: fail-closed default for external teammates, group-chat traffic,
+//!   revoked or re-keyed devices, and legacy rows lacking local evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agentchat_crypto::{proofs_match, safety_number, verify_kem_cert};
+use agentchat_crypto::{proofs_match, safety_number};
 use agentchat_ipc_contract::{ClientKind, DeviceListResult, InboxItem, OwnDeviceSummary};
-use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{InboxItemKind, PeerOrigin, sender_label};
-use agentchat_ports::{EndpointId, PinnedPeerDevice};
-use agentchat_protocol::{
-    B64, DeviceAddr, DeviceId, GrantId, HoldId, ParticipantId, SharedSessionId, Timestamp,
-    TrustLevel,
-};
-use agentchat_viewmodel::{ActiveTurnBanner, DomainEvent};
+use agentchat_ports::EndpointId;
+use agentchat_protocol::{B64, DeviceAddr, DeviceId, GrantId, HoldId, SharedSessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, sanitize_label};
-use crate::share::canonical_origin;
 
-/// Encrypted `SecretStore` key persisting locally confirmed own computers across restarts.
-pub const OWN_DEVICES_SECRET_KEY: &str = "agentchat/own-devices";
-const OWN_DEVICES_AAD: &[u8] = b"agentchat/v1/own-devices";
 const HOLD_ORIGIN_AAD: &[u8] = b"agentchat/v1/hold-origin";
 
 /// Local cryptographic / structural proof captured at envelope acceptance and re-evaluated
@@ -44,18 +35,6 @@ pub enum OriginEvidence {
     Remote {
         signer_sign_pk: B64,
     },
-}
-
-/// Local-only confirmation binding one of the user's other computers to its exact 32-byte
-/// Ed25519 signing key under the current server origin and enrolled participant (Law L8).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnDeviceConfirmation {
-    pub server_origin: String,
-    pub participant: ParticipantId,
-    pub device: DeviceId,
-    pub sign_pk: B64,
-    pub confirmed_name: String,
-    pub confirmed_at: Timestamp,
 }
 
 /// Route key isolating 1:1 remote grants, same-PC local pairs (`A <-> B` vs `B <-> C`), and
@@ -115,83 +94,7 @@ fn hold_origin_key(hold: &HoldId) -> String {
     format!("agentchat/hold-origin/{hold}")
 }
 
-/// Normalizes an 18-digit safety number (ignoring spaces and hyphens) into 18 ASCII digit bytes.
-pub(crate) fn normalize_safety_number(raw: &str) -> Option<[u8; 18]> {
-    let mut digits = [0u8; 18];
-    let mut len = 0usize;
-    for b in raw.bytes() {
-        if b.is_ascii_whitespace() || b == b'-' {
-            continue;
-        }
-        if !b.is_ascii_digit() || len >= 18 {
-            return None;
-        }
-        digits[len] = b;
-        len += 1;
-    }
-    (len == 18).then_some(digits)
-}
-
-fn safety_numbers_match(provided: &str, expected: &str) -> bool {
-    let Some(a) = normalize_safety_number(provided) else {
-        return false;
-    };
-    let Some(b) = normalize_safety_number(expected) else {
-        return false;
-    };
-    proofs_match(&a, &b)
-}
-
 impl Engine {
-    /// Canonical server origin for scoping `OwnDeviceConfirmation` (empty string when unset).
-    pub(crate) fn canonical_server_origin(&self) -> String {
-        self.state()
-            .server_url
-            .as_deref()
-            .map(|u| canonical_origin(u).unwrap_or_else(|| u.trim().to_ascii_lowercase()))
-            .unwrap_or_default()
-    }
-
-    pub(crate) async fn load_own_devices(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let Some(map) = self
-            .get_encrypted_secret::<BTreeMap<DeviceId, OwnDeviceConfirmation>>(
-                OWN_DEVICES_SECRET_KEY,
-                OWN_DEVICES_AAD,
-            )
-            .await
-        else {
-            return;
-        };
-        self.state().own_devices = map;
-    }
-
-    pub(crate) async fn persist_own_devices(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let snapshot = self.state().own_devices.clone();
-        let _ = self
-            .put_encrypted_secret(OWN_DEVICES_SECRET_KEY, OWN_DEVICES_AAD, &snapshot)
-            .await;
-    }
-
-    pub(crate) async fn clear_own_devices(&self) {
-        self.state().own_devices.clear();
-        self.persist_own_devices().await;
-    }
-
-    pub(crate) async fn prune_own_devices_for_current_server(&self) {
-        let origin = self.canonical_server_origin();
-        let changed = {
-            let mut st = self.state();
-            let before = st.own_devices.len();
-            st.own_devices.retain(|_, rec| rec.server_origin == origin);
-            st.own_devices.len() != before
-        };
-        if changed {
-            self.persist_own_devices().await;
-        }
-    }
-
     pub(crate) async fn persist_hold_origin(
         &self,
         hold: &HoldId,
@@ -215,67 +118,33 @@ impl Engine {
             .await
     }
 
-    /// Full 5-fact Law L8 verification that `addr` + `opened_sign_pk` is a locally confirmed own
-    /// computer: same participant, distinct device, matching server origin & participant,
-    /// current non-revoked `VerifiedInPerson` pin, and constant-time Ed25519 signing key match.
-    pub(crate) async fn is_confirmed_own_device(
-        &self,
-        addr: &DeviceAddr,
-        opened_sign_pk: &[u8],
-    ) -> bool {
+    /// Verifies that `addr` + `opened_sign_pk` is another active (non-revoked) computer signed
+    /// into this same account whose Ed25519 signing key matches its pinned device record.
+    pub(crate) async fn is_own_device(&self, addr: &DeviceAddr, opened_sign_pk: &[u8]) -> bool {
         if opened_sign_pk.is_empty() {
             return false;
         }
         let me = self.me();
         if addr.participant != me.participant || addr.device == me.device {
-            return false;
-        }
-        let origin = self.canonical_server_origin();
-        let Some(rec) = self.state().own_devices.get(&addr.device).cloned() else {
-            return false;
-        };
-        if rec.server_origin != origin
-            || rec.participant != me.participant
-            || rec.device != addr.device
-        {
             return false;
         }
         let Ok(Some(pin)) = self.inner.store.get_pinned_device(addr).await else {
             return false;
         };
-        if pin.revoked || pin.trust != TrustLevel::VerifiedInPerson {
+        if pin.revoked {
             return false;
         }
-        let matches_pin = proofs_match(opened_sign_pk, pin.keys.sign.as_bytes());
-        let matches_rec = proofs_match(opened_sign_pk, rec.sign_pk.as_bytes());
-        matches_pin && matches_rec
+        proofs_match(opened_sign_pk, pin.keys.sign.as_bytes())
     }
 
-    /// Synchronous in-memory check (used by sync `Engine::inbox` fallback).
-    pub(crate) fn is_confirmed_own_device_cached(
-        &self,
-        addr: &DeviceAddr,
-        opened_sign_pk: &[u8],
-    ) -> bool {
+    /// Synchronous in-memory check (downgrade-safe fallback for sync `Engine::inbox` /
+    /// `Engine::ticket_status` where `source` was already attested asynchronously).
+    pub(crate) fn is_own_device_cached(&self, addr: &DeviceAddr, opened_sign_pk: &[u8]) -> bool {
         if opened_sign_pk.is_empty() {
             return false;
         }
         let me = self.me();
-        if addr.participant != me.participant || addr.device == me.device {
-            return false;
-        }
-        let origin = self.canonical_server_origin();
-        let st = self.state();
-        let Some(rec) = st.own_devices.get(&addr.device) else {
-            return false;
-        };
-        if rec.server_origin != origin
-            || rec.participant != me.participant
-            || rec.device != addr.device
-        {
-            return false;
-        }
-        proofs_match(opened_sign_pk, rec.sign_pk.as_bytes())
+        addr.participant == me.participant && addr.device != me.device
     }
 
     /// Receiver-attested origin classification (fail-closed default: `PeerOrigin::Peer`).
@@ -297,10 +166,7 @@ impl Engine {
                 }
             }
             Some(OriginEvidence::Remote { signer_sign_pk }) => {
-                if self
-                    .is_confirmed_own_device(addr, signer_sign_pk.as_bytes())
-                    .await
-                {
+                if self.is_own_device(addr, signer_sign_pk.as_bytes()).await {
                     PeerOrigin::OwnComputer
                 } else {
                     PeerOrigin::Peer
@@ -328,7 +194,7 @@ impl Engine {
                 }
             }
             Some(OriginEvidence::Remote { signer_sign_pk }) => {
-                if self.is_confirmed_own_device_cached(addr, signer_sign_pk.as_bytes()) {
+                if self.is_own_device_cached(addr, signer_sign_pk.as_bytes()) {
                     PeerOrigin::OwnComputer
                 } else {
                     PeerOrigin::Peer
@@ -375,14 +241,18 @@ impl Engine {
                 )
             }
             PeerOrigin::OwnComputer => {
-                let confirmed_dev = self
-                    .state()
-                    .own_devices
-                    .get(&addr.device)
-                    .map(|r| r.confirmed_name.clone());
-                let dev_label = confirmed_dev
-                    .or(self.peer_device_label(addr).await)
-                    .filter(|s| !s.is_empty());
+                let dev_label = match self.peer_device_label(addr).await.filter(|s| !s.is_empty()) {
+                    Some(label) => Some(label),
+                    None => self
+                        .inner
+                        .store
+                        .get_pinned_device(addr)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|p| sanitize_label(&p.display_name, MAX_LABEL_CHARS, ""))
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&own_display)),
+                };
                 let mut resolved_title = session_title.map(str::to_string);
                 if resolved_title.is_none()
                     && let Some(g) = grant
@@ -511,12 +381,12 @@ impl Engine {
         item
     }
 
-    /// `device.list`: lists this computer (with its safety number) and all known devices on the
-    /// same account along with their local own-computer confirmation state.
+    /// `device.list`: lists this computer and all other linked computers on this account.
+    /// Every non-revoked own-account device reports `confirmed: true` automatically.
     pub async fn list_own_devices(&self, caller: &Caller) -> Result<DeviceListResult, EngineError> {
         if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
             return Err(EngineError::Forbidden(
-                "agents cannot inspect own-device confirmations".to_string(),
+                "agents cannot inspect linked devices".to_string(),
             ));
         }
         let me = self.me();
@@ -534,12 +404,6 @@ impl Engine {
             if d.id != me.device {
                 candidate_ids.insert(d.id.clone());
                 dir_map.insert(d.id.clone(), d);
-            }
-        }
-        let own_snapshot = self.state().own_devices.clone();
-        for id in own_snapshot.keys() {
-            if *id != me.device {
-                candidate_ids.insert(id.clone());
             }
         }
         if let Ok(received) = self.inner.store.list_received_shares().await {
@@ -574,21 +438,15 @@ impl Engine {
                 .ok()
                 .flatten();
             let dir = dir_map.get(&id);
-            let rec = own_snapshot.get(&id);
             let revoked = pin.as_ref().is_some_and(|p| p.revoked) || dir.is_some_and(|d| d.revoked);
             let pinned = pin.as_ref().is_some_and(|p| !p.revoked);
-            let (confirmed, fp) = match &pin {
-                Some(p) if !p.revoked => {
-                    let ok = self
-                        .is_confirmed_own_device(&addr, p.keys.sign.as_bytes())
-                        .await;
-                    (ok, Some(safety_number(&p.keys)))
-                }
-                _ => (false, dir.map(|d| safety_number(&d.keys))),
-            };
+            let fp = pin
+                .as_ref()
+                .filter(|p| !p.revoked)
+                .map(|p| safety_number(&p.keys))
+                .or_else(|| dir.map(|d| safety_number(&d.keys)));
             let name = dir
                 .map(|d| d.name.clone())
-                .or_else(|| rec.map(|r| r.confirmed_name.clone()))
                 .or_else(|| pin.as_ref().map(|p| p.display_name.clone()))
                 .unwrap_or_else(|| id.to_string());
             let os = dir.map(|d| d.os.clone()).unwrap_or_default();
@@ -603,7 +461,7 @@ impl Engine {
                 os,
                 safety_number: fp,
                 pinned,
-                confirmed,
+                confirmed: !revoked,
                 online,
                 revoked,
             });
@@ -616,213 +474,40 @@ impl Engine {
         })
     }
 
-    /// `device.confirm_own`: local-human-only confirmation binding another computer of this
-    /// account to its exact Ed25519 signing key after verifying its 18-digit safety number
-    /// and user presence (Law L8 & L9).
-    pub async fn confirm_own_device(
+    /// Backwards-compatibility shim for legacy pre-`v0.148` CLIs calling `device.confirm_own`.
+    /// Active devices signed into this account are already trusted automatically.
+    pub(crate) async fn compat_confirm_own_device(
         &self,
         caller: &Caller,
         device: &DeviceId,
-        provided_safety_number: &str,
     ) -> Result<OwnDeviceSummary, EngineError> {
         if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
             return Err(EngineError::Forbidden(
-                "agents cannot confirm own computers".to_string(),
+                "agents cannot manage linked devices".to_string(),
             ));
         }
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
-                "confirming an own computer needs an interactive local human".to_string(),
+                "managing linked devices requires an interactive local human".to_string(),
             ));
         }
-        let me = self.me();
-        if *device == me.device {
+        if *device == self.me().device {
             return Err(EngineError::Invalid(
                 "this computer is already your local device".to_string(),
             ));
         }
-        if normalize_safety_number(provided_safety_number).is_none() {
-            return Err(EngineError::Invalid(
-                "safety_number must be 18 digits (for example `123 456 789 012 345 678`)"
-                    .to_string(),
-            ));
+        let list = self.list_own_devices(caller).await?;
+        let summary = list
+            .devices
+            .into_iter()
+            .find(|d| d.device == *device)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!("device {device} not found on your account"))
+            })?;
+        if summary.revoked {
+            return Err(EngineError::Forbidden("this device is revoked".to_string()));
         }
-        self.verify_presence("Confirm this computer as your own device")
-            .await?;
-
-        let addr = DeviceAddr {
-            participant: me.participant.clone(),
-            device: device.clone(),
-        };
-        let now = self.now();
-        let existing_pin = self.inner.store.get_pinned_device(&addr).await?;
-        let dir_device = self
-            .inner
-            .directory
-            .devices(&me.participant)
-            .await
-            .ok()
-            .and_then(|list| list.into_iter().find(|d| d.id == *device));
-
-        let (mut pin, dev_name, os) = match existing_pin {
-            Some(pin) => {
-                if pin.revoked {
-                    return Err(EngineError::Forbidden(
-                        "this device is revoked and cannot be confirmed".to_string(),
-                    ));
-                }
-                let expected_sn = safety_number(&pin.keys);
-                if !safety_numbers_match(provided_safety_number, &expected_sn) {
-                    return Err(EngineError::Forbidden(
-                        "safety number does not match the pinned key for this device".to_string(),
-                    ));
-                }
-                let name = dir_device
-                    .as_ref()
-                    .map(|d| d.name.clone())
-                    .or(self.peer_device_label(&addr).await)
-                    .unwrap_or_else(|| pin.display_name.clone());
-                let os = dir_device
-                    .as_ref()
-                    .map(|d| d.os.clone())
-                    .unwrap_or_default();
-                (pin, name, os)
-            }
-            None => {
-                let dev = dir_device.ok_or_else(|| {
-                    EngineError::NotFound(format!("device {device} not found on your account"))
-                })?;
-                if dev.revoked {
-                    return Err(EngineError::Forbidden(
-                        "this device is revoked and cannot be confirmed".to_string(),
-                    ));
-                }
-                verify_kem_cert(&dev.keys, now)?;
-                let expected_sn = safety_number(&dev.keys);
-                if !safety_numbers_match(provided_safety_number, &expected_sn) {
-                    return Err(EngineError::Forbidden(
-                        "safety number does not match this device's key".to_string(),
-                    ));
-                }
-                let name = sanitize_label(&dev.name, MAX_LABEL_CHARS, "other computer");
-                let pin = PinnedPeerDevice {
-                    addr: addr.clone(),
-                    keys: dev.keys,
-                    trust: TrustLevel::VerifiedInPerson,
-                    display_name: name.clone(),
-                    revoked: false,
-                };
-                (pin, name, dev.os)
-            }
-        };
-
-        pin.trust = TrustLevel::VerifiedInPerson;
-        self.inner.store.put_pinned_device(&pin).await?;
-
-        let confirmed_name = sanitize_label(&dev_name, MAX_LABEL_CHARS, "other computer");
-        let fp = safety_number(&pin.keys);
-        let rec = OwnDeviceConfirmation {
-            server_origin: self.canonical_server_origin(),
-            participant: me.participant,
-            device: device.clone(),
-            sign_pk: pin.keys.sign.clone(),
-            confirmed_name: confirmed_name.clone(),
-            confirmed_at: now,
-        };
-        self.state().own_devices.insert(device.clone(), rec);
-        self.persist_own_devices().await;
-        self.record_local_activity(
-            format!("Confirmed {confirmed_name} as one of your own computers"),
-            Some(confirmed_name.clone()),
-            None,
-            0,
-        );
-        self.bump();
-        Ok(OwnDeviceSummary {
-            device: device.clone(),
-            name: confirmed_name,
-            os,
-            safety_number: Some(fp),
-            pinned: true,
-            confirmed: true,
-            online: true,
-            revoked: false,
-        })
-    }
-
-    /// `device.forget_own`: immediately removes own-computer confirmation for `device`
-    /// (tightening applies freely from CLI/human surfaces, never MCP/Hook), drops `VerifiedInPerson`
-    /// back to `VerifiedByLink`, and downgrades any active `AllowOwnComputers`-upgraded turn from
-    /// that device back to `ReadOnly`.
-    pub async fn forget_own_device(
-        &self,
-        caller: &Caller,
-        device: &DeviceId,
-    ) -> Result<(), EngineError> {
-        if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
-            return Err(EngineError::Forbidden(
-                "agents cannot modify own-device confirmations".to_string(),
-            ));
-        }
-        let me = self.me();
-        let addr = DeviceAddr {
-            participant: me.participant,
-            device: device.clone(),
-        };
-        let removed = self.state().own_devices.remove(device);
-        self.persist_own_devices().await;
-        if let Ok(Some(mut pin)) = self.inner.store.get_pinned_device(&addr).await
-            && pin.trust == TrustLevel::VerifiedInPerson
-        {
-            pin.trust = TrustLevel::VerifiedByLink;
-            let _ = self.inner.store.put_pinned_device(&pin).await;
-        }
-        self.downgrade_confined_turns_for_device(&addr).await;
-        if let Some(rec) = removed {
-            self.record_local_activity(
-                format!(
-                    "Removed own-computer confirmation for {} (now treated as external peer)",
-                    rec.confirmed_name
-                ),
-                Some(rec.confirmed_name),
-                None,
-                0,
-            );
-        }
-        self.bump();
-        Ok(())
-    }
-
-    async fn downgrade_confined_turns_for_device(&self, addr: &DeviceAddr) {
-        let downgraded: Vec<crate::live::ConfinedTurn> = {
-            let mut st = self.state();
-            let mut out = Vec::new();
-            for turn in st.turns.values_mut() {
-                if turn.peer == *addr && turn.capability == ConfineCapability::WorkspaceActions {
-                    turn.capability = ConfineCapability::ReadOnly;
-                    out.push(turn.clone());
-                }
-            }
-            out
-        };
-        if downgraded.is_empty() {
-            return;
-        }
-        for turn in &downgraded {
-            let _ = self.write_marker(turn).await;
-            if let Some(session) = turn.session.clone() {
-                let (peer_display, _) = self.peer_display(&turn.peer).await;
-                self.inner
-                    .views
-                    .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
-                        session,
-                        peer_display,
-                        read_only: true,
-                        started_at: turn.started_at,
-                    })));
-            }
-        }
-        self.persist_confined_turns().await;
+        Ok(summary)
     }
 }
 
@@ -833,7 +518,7 @@ mod route_tests {
     #[test]
     fn private_routes_narrow_from_their_room_and_never_widen() {
         let host = |n: u8| DeviceAddr {
-            participant: ParticipantId::from_timestamp_and_random(1, [n; 10]),
+            participant: agentchat_protocol::ParticipantId::from_timestamp_and_random(1, [n; 10]),
             device: DeviceId::from_timestamp_and_random(1, [n; 10]),
         };
         let sid = |n: u8| SharedSessionId::from_timestamp_and_random(1, [n; 10]);

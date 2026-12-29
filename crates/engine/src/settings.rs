@@ -1558,7 +1558,6 @@ impl Engine {
         }
         self.clear_sync_caches();
         self.write_server_url_mirror(&normalized);
-        self.prune_own_devices_for_current_server().await;
         self.refresh_server_info().await;
         self.inner
             .views
@@ -1801,7 +1800,6 @@ impl Engine {
     /// or server origins (`T-22` / `CARBON-03`).
     pub(crate) async fn teardown_account_and_server_scope(&self) {
         let _ = self.inner.link.revoke_all_peers().await;
-        self.clear_own_devices().await;
         self.clear_room_state_on_sign_out().await;
         self.clear_shares_and_redeems_on_teardown().await;
         let cleared_setting_ids: Vec<String> = {

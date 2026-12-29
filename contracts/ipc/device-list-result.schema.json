@@ -5,7 +5,7 @@
       "type": "string"
     },
     "OwnDeviceSummary": {
-      "description": "Summary of another device under this account and its local own-computer confirmation state.",
+      "description": "Summary of another device linked to this account.",
       "properties": {
         "confirmed": {
           "type": "boolean"

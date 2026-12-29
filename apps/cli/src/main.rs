@@ -266,7 +266,7 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
-    /// List and confirm your own linked computers (safety-number verification).
+    /// List your linked computers on this account.
     #[command(visible_alias = "computers")]
     Devices {
         #[command(subcommand)]
@@ -387,21 +387,8 @@ enum SettingsCommand {
 
 #[derive(Debug, Subcommand)]
 enum DevicesCommand {
-    /// List this computer's safety number and your other linked computers.
+    /// List this computer and your other linked computers.
     List,
-    /// Confirm another linked computer as yours after checking its 18-digit safety number.
-    Confirm {
-        /// Computer name (for example `office-pc`) or device ID.
-        device: String,
-        /// 18-digit safety number shown by `agentchat devices` on the other computer.
-        #[arg(long)]
-        safety_number: Option<String>,
-    },
-    /// Remove local own-computer confirmation for a computer (reverts to external peer).
-    Forget {
-        /// Computer name or device ID.
-        device: String,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -573,13 +560,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         },
         Command::Devices { command } => match command.unwrap_or(DevicesCommand::List) {
             DevicesCommand::List => commands::devices_list(&target()?).await,
-            DevicesCommand::Confirm {
-                device,
-                safety_number,
-            } => commands::devices_confirm(&target()?, &device, safety_number).await,
-            DevicesCommand::Forget { device } => {
-                commands::devices_forget(&target()?, &device).await
-            }
         },
         Command::Grokbot { command } => grokbot::run(&target()?, command).await,
         Command::Dev { command } => match command {

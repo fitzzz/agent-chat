@@ -1265,20 +1265,22 @@ pub struct AccountSettingsResult {
     pub restrict_reads_to_workspace: bool,
 }
 
-/// `device.confirm_own` (local human surfaces / TTY CLI only, Law L8 & L9).
+/// Legacy `device.confirm_own` params (retained for `v0.117`/`v0.121` IPC compatibility;
+/// active devices signed into your account are trusted automatically).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceConfirmOwnParams {
     pub device: DeviceId,
     pub safety_number: String,
 }
 
-/// `device.forget_own` (local human surfaces / CLI only; tightens freely, never MCP/Hook).
+/// Legacy `device.forget_own` params (retained for `v0.117`/`v0.121` IPC compatibility;
+/// active devices signed into your account are trusted automatically).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceForgetOwnParams {
     pub device: DeviceId,
 }
 
-/// Summary of another device under this account and its local own-computer confirmation state.
+/// Summary of another device linked to this account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct OwnDeviceSummary {
     pub device: DeviceId,

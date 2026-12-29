@@ -6,7 +6,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`device.confirm_own` (local human surfaces / TTY CLI only, Law L8 & L9).",
+  "description": "Legacy `device.confirm_own` params (retained for `v0.117`/`v0.121` IPC compatibility;\nactive devices signed into your account are trusted automatically).",
   "properties": {
     "device": {
       "$ref": "#/$defs/DeviceId"
