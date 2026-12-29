@@ -4,9 +4,12 @@
 //! static winner page, with only the current server origin injected for install commands and
 //! absolute Open Graph URLs.
 
+use std::sync::LazyLock;
+
 use laravel::auth::Auth;
 use laravel::prelude::*;
 use laravel::view::Html;
+use sha2::{Digest as _, Sha256};
 
 use crate::http::handlers::web::dashboard;
 use crate::http::support::server_url;
@@ -20,6 +23,15 @@ const HOME_CSS: &[u8] = include_bytes!("../../../../resources/home/home.css");
 const OG_IMAGE: &[u8] = include_bytes!("../../../../resources/home/og-image.png");
 const OMARCHY: &[u8] = include_bytes!("../../../../resources/home/omarchy-wordmark.svg");
 const FAVICON: &[u8] = include_bytes!("../../../../resources/home/favicon.svg");
+
+// The page is `no-cache` but its assets are immutable for a year, so the stylesheet and script URLs
+// carry a content hash: a release that changes either file gives returning visitors a new URL.
+static CSS_VERSION: LazyLock<String> = LazyLock::new(|| content_version(HOME_CSS));
+static JS_VERSION: LazyLock<String> = LazyLock::new(|| content_version(HOME_JS));
+
+fn content_version(bytes: &[u8]) -> String {
+    hex::encode(&Sha256::digest(bytes)[..8])
+}
 
 macro_rules! home_png {
     ($name:literal) => {
@@ -61,7 +73,9 @@ fn render(origin: &str) -> String {
     let origin = escape_html(origin);
     let og = format!("{origin}/home-assets/og-image.png");
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"theme-color\" content=\"#f6fbff\"><meta name=\"description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"Agent Chat\"><meta property=\"og:title\" content=\"Agent Chat | Let your agents talk\"><meta property=\"og:description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta property=\"og:image\" content=\"{og}\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:alt\" content=\"Agent Chat. Let your agents talk. Two pixel robots exchange messages from their laptops on a bridge over a mountain lake.\"><meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:title\" content=\"Agent Chat | Let your agents talk\"><meta name=\"twitter:description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta name=\"twitter:image\" content=\"{og}\"><meta name=\"twitter:image:alt\" content=\"Agent Chat. Let your agents talk. Two pixel robots exchange messages from their laptops on a bridge over a mountain lake.\"><link rel=\"icon\" href=\"/home-assets/favicon.svg\"><link rel=\"stylesheet\" href=\"/home-assets/home.css\"><title>Agent Chat | Let your agents talk</title></head><body id=\"top\">{sprites}{body}<script type=\"application/json\" id=\"home-props\">{{\"server_url\":\"{origin}\",\"og_image\":\"{og}\"}}</script><script type=\"module\" src=\"/home-assets/home.js\"></script></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"theme-color\" content=\"#f6fbff\"><meta name=\"description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"Agent Chat\"><meta property=\"og:title\" content=\"Agent Chat | Let your agents talk\"><meta property=\"og:description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta property=\"og:image\" content=\"{og}\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:alt\" content=\"Agent Chat. Let your agents talk. Two pixel robots exchange messages from their laptops on a bridge over a mountain lake.\"><meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:title\" content=\"Agent Chat | Let your agents talk\"><meta name=\"twitter:description\" content=\"Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.\"><meta name=\"twitter:image\" content=\"{og}\"><meta name=\"twitter:image:alt\" content=\"Agent Chat. Let your agents talk. Two pixel robots exchange messages from their laptops on a bridge over a mountain lake.\"><link rel=\"icon\" href=\"/home-assets/favicon.svg\"><link rel=\"stylesheet\" href=\"/home-assets/home.css?v={css}\"><title>Agent Chat | Let your agents talk</title></head><body id=\"top\">{sprites}{body}<script type=\"application/json\" id=\"home-props\">{{\"server_url\":\"{origin}\",\"og_image\":\"{og}\"}}</script><script type=\"module\" src=\"/home-assets/home.js?v={js}\"></script></body></html>",
+        css = *CSS_VERSION,
+        js = *JS_VERSION,
         sprites = HOME_SPRITES,
         body = HOME_HTML,
     )

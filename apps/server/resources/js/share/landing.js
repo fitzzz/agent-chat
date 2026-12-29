@@ -235,12 +235,13 @@ export function orderInstallCommands(commands, userAgent) {
 }
 
 /**
- * Direct button labels for the 3-OS download row in "Need the app".
+ * Button label for an install command in "Need the app". The `linux` entry is the shared
+ * `/install/unix` command, so it covers macOS too.
  * @param {string} os
  * @returns {string}
  */
 export function downloadButtonLabel(os) {
-  return os === 'linux' ? 'Install on Linux' : `Install for ${os}`;
+  return os === 'linux' ? 'Install on Linux or macOS' : `Install for ${os}`;
 }
 
 /**
@@ -439,7 +440,7 @@ async function main() {
     });
   });
 
-  // Step 1: Linux install command.
+  // Step 1: the Linux and macOS install command.
   const ordered = orderInstallCommands(props.install_commands, navigator.userAgent);
   const buttonsWrap = byId('download-buttons');
   const cmdWrap = byId('selected-command-wrap');
@@ -451,7 +452,7 @@ async function main() {
   /** @param {InstallCommand} command */
   const selectCommand = (command) => {
     activeCommand = command.command;
-    cmdLabel.textContent = `${command.label} installer command`;
+    cmdLabel.textContent = command.label;
     cmdText.textContent = command.command;
     cmdWrap.hidden = false;
     copyCmdBtn.textContent = 'Copy command';

@@ -42,16 +42,16 @@ export default function Install(props: InstallPage) {
   return (
     <Layout
       title="Install"
-      subtitle="Install the local app on Linux, then sign in."
+      subtitle="Install the local app on Linux or macOS, then sign in."
       contextLabel="Local client"
     >
       <div className="walkthrough-steps">
         <section className="step-card" aria-labelledby="step-download">
           <h2 id="step-download" className="section-heading">
-            Step 1 · Install on Linux
+            Step 1 · Install on Linux or macOS
           </h2>
           <p className="muted">
-            Copy the Linux installer command, then run it in a terminal.
+            Copy the installer command, then run it in a terminal.
           </p>
           <div className="os-buttons">
             {props.install_commands.map((command) => {
@@ -64,7 +64,7 @@ export default function Install(props: InstallPage) {
                   onClick={() => selectAndCopy(command)}
                 >
                   <DownloadIcon size={15} />
-                  <span>Install on Linux</span>
+                  <span>Install on Linux or macOS</span>
                 </button>
               );
             })}
@@ -73,7 +73,7 @@ export default function Install(props: InstallPage) {
           {selectedCommand && (
             <div className="command-panel">
               <div className="command-panel-head">
-                <span className="micro">{selectedCommand.label} installer</span>
+                <span className="micro">{selectedCommand.label}</span>
                 <button
                   type="button"
                   className="btn small secondary"

@@ -4053,7 +4053,7 @@ mod tests {
                     jsonrpc: "2.0".into(),
                     id: start.id,
                     result: Some(json!({
-                        "url": "https://agent-chat-production-aqqdz8.laravel.cloud/link",
+                        "url": "https://agentchat.link/link",
                         "code": "BCDF-GHJK"
                     })),
                     error: None,

@@ -121,12 +121,13 @@ test('the handoff keeps the secret in the fragment, never the query', () => {
   );
 });
 
-test('Linux install command stays available without unverified platform claims', () => {
+test('one install command covers Linux and macOS without unverified platform claims', () => {
   const commands = [
-    { os: 'linux', label: 'Linux', command: 'a' },
+    { os: 'linux', label: 'Linux and macOS', command: 'a' },
   ];
   assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (X11; Linux x86_64)')[0].os, 'linux');
-  assert.equal(downloadButtonLabel('linux'), 'Install on Linux');
+  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')[0].command, 'a');
+  assert.equal(downloadButtonLabel('linux'), 'Install on Linux or macOS');
 });
 
 test('group-chat descriptor renders group headline and calm note locally (server blind)', async () => {

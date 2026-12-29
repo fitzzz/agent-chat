@@ -4,7 +4,7 @@ slug = "agentchat"
 url_scheme = "agentchat"
 reverse_dns = "dev.agentchat"
 env_prefix = "AGENTCHAT_"
-default_server_url = "https://agent-chat-production-aqqdz8.laravel.cloud"
+default_server_url = "https://agentchat.link"
 
 [bins]
 daemon = "agentchatd"

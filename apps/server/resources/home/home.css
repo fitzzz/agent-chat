@@ -43,8 +43,12 @@ h1{font-size:clamp(4rem,6.63vw,6.18rem);letter-spacing:-.036em;word-spacing:.017
 .pixel-text svg{height:auto;width:100%}
 .lead{color:#374961;font-weight:440;font-size:1.26rem;line-height:1.48;letter-spacing:-.014em;margin:1.27rem auto 0}
 .ctas{justify-content:center;gap:1rem;margin:1.87rem auto 0}
-.built{justify-content:center;gap:.42rem;margin:1.32rem auto 0;font-size:.828rem;letter-spacing:-.01em;font-weight:495;color:#516681}
-.omarchy{display:inline-block;width:4.4rem;height:1.05rem;background:var(--blue);mask:url("/home-assets/omarchy-wordmark.svg") center/contain no-repeat;-webkit-mask:url("/home-assets/omarchy-wordmark.svg") center/contain no-repeat}
+.built{margin:1.32rem auto 0;font-size:.828rem;line-height:1.24rem;letter-spacing:-.01em;font-weight:495;color:#516681}
+/* Both marks center on the cap height of the text beside them (Inter caps are .727em tall). */
+.platform{white-space:nowrap}
+.omarchy,.apple{display:inline-block;color:var(--blue)}
+.omarchy{width:4.4rem;height:1.05rem;vertical-align:calc(.364em - .552rem);margin-inline:.06rem .04rem;background:currentColor;mask:url("/home-assets/omarchy-wordmark.svg") center/contain no-repeat;-webkit-mask:url("/home-assets/omarchy-wordmark.svg") center/contain no-repeat}
+.apple{width:.81rem;height:.99rem;vertical-align:calc(.364em - .455rem);margin-inline:.02rem -.02rem}
 /* A tiny valley in two resolutions */
 .scene{
   position:relative;isolation:isolate;z-index:0;--terrain:17.75rem;--floor:3.56rem;--bot:11.25rem;--center:24.3%;
@@ -425,6 +429,7 @@ summary:hover{color:var(--blue)}
   .invite h2{font-size:2.75rem}
   .stars svg:nth-child(1){left:5%}.stars svg:nth-child(3){right:5%}
   .stars svg:nth-child(2){left:14%}.stars svg:nth-child(7){right:13%}
+  .stars svg:nth-child(6){left:23%}
   .section{padding:5rem 0;width:min(89%,38rem)}
   .faq h2 br{display:none}
   h2{font-size:2.5rem}
@@ -496,7 +501,7 @@ summary:hover{color:var(--blue)}
   .lead br{display:none}
   .ctas{margin-top:1.48rem;gap:.68rem;width:93%}
   .ctas .btn{font-size:.916rem;gap:.48rem;min-height:3.03rem;border-radius:.72rem;padding:.75rem .97rem}
-  .built{font-size:.772rem;margin-top:1.21rem;gap:.36rem}
+  .built{font-size:.772rem;margin-top:1.21rem}
   .scene{margin-top:1.48rem;--bot:7.4rem;--terrain:10.7rem;--center:21.2%;--floor:2.06rem;height:17.18rem}
   .lake{left:34%;width:32%}
   .birds{left:0;top:24%;width:3.3rem;scale:.7}
@@ -529,7 +534,7 @@ summary:hover{color:var(--blue)}
   .stars svg{height:1rem;width:1rem}
   .stars svg:nth-child(1){top:13%;left:7%}.stars svg:nth-child(2){top:29%;left:22%}
   .stars svg:nth-child(3){right:7%;top:13%}.stars svg:nth-child(4){right:8%;top:44%}
-  .stars svg:nth-child(6){left:21%;top:55%}.stars svg:nth-child(7){right:19%;top:53%}
+  .stars svg:nth-child(6){left:7%;top:54%}.stars svg:nth-child(7){right:7%;top:53%}
   .section{padding:4rem 0}
   h2,.security h2{font-size:2.28rem}
   .installer{padding:1.1rem}

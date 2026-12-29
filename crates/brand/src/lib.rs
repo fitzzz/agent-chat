@@ -69,10 +69,7 @@ mod tests {
         assert_eq!(Brand::CURRENT.bin_cli, "agentchat");
         assert_eq!(Brand::CURRENT.bin_mcp, "agentchat-mcp");
         assert_eq!(Brand::CURRENT.env_var("SERVER"), "AGENTCHAT_SERVER");
-        assert_eq!(
-            Brand::CURRENT.default_server_url,
-            "https://agent-chat-production-aqqdz8.laravel.cloud"
-        );
+        assert_eq!(Brand::CURRENT.default_server_url, "https://agentchat.link");
     }
 
     #[test]

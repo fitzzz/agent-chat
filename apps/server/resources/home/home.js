@@ -163,7 +163,7 @@
     mode = method;
     const agent = mode === 'agent';
     const command = commands.unix;
-    const prompt = 'Install Agent Chat on this Linux computer with this command.\n\n' + command +
+    const prompt = 'Install Agent Chat on this computer with this command. It works on Linux and macOS.\n\n' + command +
       '\n\nLet me handle sign-in and approvals. If setup needs an interactive terminal, show me the next command. Verify with agentchat status. Do not share any sessions.';
     methods.forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.mode === mode)));
     payload.className = agent ? 'prompt' : '';
@@ -171,7 +171,7 @@
     $('.snippet').scrollTop = 0;
     detail.textContent = agent ?
       'Paste this prompt into an AI agent that can run commands on your computer. Stay nearby for setup and sign-in.' :
-      'Paste into Terminal and press Enter. Follow setup to connect your AI tools and sign in.';
+      'Works on Linux and macOS. Paste into Terminal and press Enter. Follow setup to connect your AI tools and sign in.';
     resetCopy();
   }
   methods.forEach(btn => btn.addEventListener('click', () => render(btn.dataset.mode)));

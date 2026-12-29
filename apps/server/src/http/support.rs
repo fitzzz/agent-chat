@@ -20,14 +20,15 @@ fn sh_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-/// OS-specific install commands with the server URL pre-filled and shell-quoted.
+/// Install commands with the server URL pre-filled and shell-quoted. Linux and macOS share the one
+/// `/install/unix` command, which keeps the stable `linux` id.
 #[must_use]
 pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
     let unix_url = sh_quote(&format!("{origin}/install/unix"));
     let unix_origin = sh_quote(origin);
     vec![InstallCommand {
         os: "linux".into(),
-        label: "Linux".into(),
+        label: "Linux and macOS".into(),
         command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
     }]
 }

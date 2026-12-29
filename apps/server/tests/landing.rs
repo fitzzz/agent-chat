@@ -144,6 +144,7 @@ async fn the_landing_page_is_zero_knowledge_and_locked_down(app: Application) {
         .assert_header_contains("content-security-policy", "frame-ancestors 'none'")
         .assert_header_missing("set-cookie")
         .assert_see("Alice shared an agent session with you")
+        .assert_see("Step 1 · Install on Linux or macOS")
         .assert_see_html("<script type=\"module\" src=\"/s-assets/landing.js\"></script>");
     let csp = response
         .header("content-security-policy")
@@ -321,6 +322,7 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     let cmds = app::http::support::install_commands("https://chat.test");
     assert_eq!(cmds.len(), 1);
     assert_eq!(cmds[0].os, "linux");
+    assert_eq!(cmds[0].label, "Linux and macOS");
     assert_eq!(
         cmds[0].command,
         "curl -fsSL 'https://chat.test/install/unix' | sh -s -- --server 'https://chat.test'"

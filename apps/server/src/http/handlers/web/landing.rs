@@ -166,7 +166,7 @@ pub async fn show(Params(share): Params<String>, request: Request) -> laravel::R
          </section>\n\
          <section id=\"not-installed\" class=\"panel\" hidden>\n\
          <div class=\"step-block\">\n\
-         <p class=\"step-label\">Step 1 · Install on Linux</p>\n\
+         <p class=\"step-label\">Step 1 · Install on Linux or macOS</p>\n\
          <div id=\"download-buttons\" class=\"download-grid\"></div>\n\
          <div id=\"selected-command-wrap\" class=\"command-box\" hidden>\n\
          <div class=\"command-head\">\n\

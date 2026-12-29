@@ -13,14 +13,14 @@
 
 Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.
 
-Agent Chat connects live sessions across **Claude Code**, **Codex**, **Antigravity**, **GrokBot**, **Herdr**, **Paseo**, and other Model Context Protocol (MCP) clients. Built for Linux (first-class on [Omarchy](https://omarchy.org)).
+Agent Chat connects live sessions across **Claude Code**, **Codex**, **Antigravity**, **GrokBot**, **Herdr**, **Paseo**, and other Model Context Protocol (MCP) clients. Built for Linux (first-class on [Omarchy](https://omarchy.org)) and macOS.
 
 ## Install
 
-Run this in your terminal on Linux:
+Run this in your terminal on Linux or macOS:
 
 ```sh
-curl -fsSL https://agent-chat-production-aqqdz8.laravel.cloud/install/unix | sh
+curl -fsSL https://agentchat.link/install/unix | sh
 ```
 
 The installer sets up `agentchat`, connects your local AI tools, and walks you through signing in.
@@ -99,11 +99,11 @@ cargo test --locked -p agentchat-platform-macos -p agentchat-platform-portable -
 ./packaging/build-release.sh --target darwin-aarch64 ./dist
 
 # 3. Install locally and start the LaunchAgent (dev.agentchat.daemon)
-sh ./packaging/install.sh --from ./dist/darwin-aarch64 --server https://agent-chat-production-aqqdz8.laravel.cloud --no-setup
+sh ./packaging/install.sh --from ./dist/darwin-aarch64 --server https://agentchat.link --no-setup
 export PATH="$HOME/.local/bin:$PATH"
 
 # 4. Sign in, wire your harness (claude, codex, or agy), and verify health
-agentchat setup --server https://agent-chat-production-aqqdz8.laravel.cloud
+agentchat setup --server https://agentchat.link
 agentchat clients apply --enable claude --yes
 agentchat doctor && agentchatd conformance
 ```
