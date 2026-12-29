@@ -23,10 +23,11 @@ pub const LANDING_CSP: &str = "default-src 'none'; script-src 'self'; style-src 
      frame-ancestors 'none'";
 
 /// Headers on every landing-page response.
-pub const LANDING_HEADERS: [(&str, &str); 7] = [
+pub const LANDING_HEADERS: [(&str, &str); 8] = [
     ("content-security-policy", LANDING_CSP),
     ("referrer-policy", "no-referrer"),
     ("cache-control", "no-store"),
+    ("x-robots-tag", "noindex, nofollow, noarchive"),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("cross-origin-opener-policy", "same-origin"),
@@ -103,7 +104,8 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"referrer\" content=\"no-referrer\">\n<title>{title} · {product}</title>\n\
+         <meta name=\"referrer\" content=\"no-referrer\">\n\
+         <meta name=\"robots\" content=\"noindex, nofollow, noarchive\">\n<title>{title} · {product}</title>\n\
          <link rel=\"stylesheet\" href=\"/s-assets/landing.css\">\n</head>\n<body>\n{body}\n</body>\n</html>\n",
         title = escape_html(title),
         product = escape_html(brand.display_name),

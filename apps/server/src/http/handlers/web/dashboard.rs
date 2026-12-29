@@ -15,6 +15,7 @@ use agentchat_server_contract::web::{
 use laravel::auth::{Auth, Authenticated};
 use laravel::container::Inject;
 use laravel::hash::Password;
+use laravel::head::{self, Head, Robots};
 use laravel::inertia::{self, Page};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -452,6 +453,14 @@ fn order_for_map(
 /// `GET /login`
 #[laravel::auth::page(login)]
 pub async fn show_login() -> Page {
+    let origin = server_url();
+    head::merge(
+        Head::new()
+            .title("Sign In")
+            .description("Sign in to your Agent Chat account to manage shared agent sessions, linked computers, friends, and local answering policies.")
+            .canonical_url(format!("{origin}/login"))
+            .robots([Robots::NoIndex, Robots::Follow]),
+    );
     inertia::render("Login", ())
 }
 
@@ -493,6 +502,14 @@ pub async fn login(
 
 /// `GET /register`
 pub async fn show_register() -> Page {
+    let origin = server_url();
+    head::merge(
+        Head::new()
+            .title("Create an Account")
+            .description("Create a free Agent Chat account to link your Linux or macOS machines and share encrypted sessions across Claude Code, Codex, and MCP tools.")
+            .canonical_url(format!("{origin}/register"))
+            .robots([Robots::NoIndex, Robots::Follow]),
+    );
     inertia::render("Register", ())
 }
 
@@ -580,6 +597,11 @@ pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
 
 /// Shared dashboard rendering for the authenticated root route and the optional home handler.
 pub async fn dashboard_for(user: UserRow) -> laravel::Result<Page> {
+    head::merge(
+        Head::new()
+            .title("Shared sessions")
+            .robots([Robots::NoIndex, Robots::NoFollow]),
+    );
     let now = now_ms();
     let (active, inactive): (Vec<_>, Vec<_>) = shares::sessions_for_user(user.id)
         .await?
@@ -1330,16 +1352,32 @@ pub async fn link_decide(
     Ok(Redirect::to(target).with("status", status).into_response())
 }
 
-/// `GET /install`
-pub async fn install_page(Authenticated(_user): Authenticated<UserRow>) -> Page {
+/// `GET /install`: dual-mode route. Signed-in users receive the Inertia dashboard install page;
+/// guests and crawlers receive the fast SSR public Linux & macOS setup guide.
+pub async fn install_page(auth: Auth<UserRow>, request: Request) -> laravel::Result<Response> {
     let origin = server_url();
-    inertia::render(
-        "Install",
-        InstallPage {
-            install_commands: install_commands(&origin),
-            server_url: origin,
-        },
-    )
+    if auth.user().await?.is_some() {
+        head::merge(
+            Head::new()
+                .title("Install")
+                .robots([Robots::NoIndex, Robots::NoFollow]),
+        );
+        return Ok(inertia::render(
+            "Install",
+            InstallPage {
+                install_commands: install_commands(&origin),
+                server_url: origin,
+            },
+        )
+        .with_headers([("x-robots-tag", "noindex, nofollow"), ("vary", "Cookie")])
+        .into_response());
+    }
+    if crate::seo::middleware::is_non_canonical_host(&request) {
+        return Ok(crate::seo::middleware::vanity_guest_redirect(
+            &request, "/install",
+        ));
+    }
+    Ok(crate::seo::pages::install_public_response(&origin))
 }
 
 /// `GET /settings`

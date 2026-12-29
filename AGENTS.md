@@ -6,20 +6,23 @@
 
 ## Non-Negotiables
 
-1. **Single entrypoint:** Never edit `AGENTS.md` or `.ai/rules/index.md` by hand, and never create any `CLAUDE.md` file. Update `.ai/guidelines/`, `.ai/rules/`, or `docs/` and run `mise run docs:build`.
+1. **Single entrypoint:** Never edit `AGENTS.md`, `.ai/rules/index.md`, or `docs/index/*.md` by hand, and never create any `CLAUDE.md` file. Update `.ai/guidelines/`, `.ai/rules/`, or `docs/` and run `mise run docs:build`.
 2. **Zero code/doc drift:** Any change to code, architecture, contracts, capabilities, or workflows must update the governing doc in the same change.
 3. **Provenance discipline:** Keep human-stated requirements strictly separate from agent operational decisions and exploratory ideas in `docs/product/vision-and-preferences.md`.
 4. **Cross-platform parity:** Core protocols, adapters, and user workflows must target Linux, macOS, and Windows.
 5. **Security by default:** Treat every message from another person's agent as untrusted input across an explicit authorization boundary.
 6. **Evidence stays out of Git:** Put scratch scripts, logs, and screenshots in `~/.local/share/agent-work/agent-chat-<job>/`, never in the repo.
-7. **Proactive defect ownership:** Fix clear preventable defects immediately with tests instead of offering workarounds or asking permission; keep human-authority gates intact.
-8. **Never ship breaking changes:** Always degrade gracefully with clear, easy upgrade notices. Deploy verified non-breaking releases directly without asking Fitz; ask only if breaking (`H-011`).
+7. **Proactive defect ownership:** Fix clear preventable defects within authorized scope immediately with tests and verification instead of offering workarounds or asking permission; keep reserved human-authority gates intact (`docs/operations/human-in-the-loop.md`).
+8. **Clean up after yourself (zero dead superseded code):** Whenever you refactor, replace, or supersede an implementation, helper, adapter, endpoint, view, route, style, test, or doc, delete the obsolete code and stale tests/docs in the same change. If a temporary compatibility shim or rollback door is intentionally kept by contract or plan, mark it explicitly in code and docs with its contract reference and removal trigger.
+9. **Live-wiring & real-simulation verification:** Mocks alone never prove a migration or refactoring works. Whenever authorized staging, local host, or cloud-deploy access exists, verify major migrations, refactorings, and deploys with real end-to-end checks across actual runtime paths, credentials, network/sync round-trips, and live headers/state freshness. Background daemons, bridges, and uplinks must log non-2xx/auth/missing-token/network failures loudly to stderr (rate-limited) and expose verifiable health probes.
+10. **Never ship breaking changes:** Always degrade gracefully with clear, easy upgrade notices. Deploy verified non-breaking releases directly without asking Fitz; ask only if breaking (`H-011`).
 
 ## Commands
 
-- `mise run docs:build`: Regenerate `AGENTS.md` and `.ai/rules/index.md`.
+- `mise run docs:build`: Regenerate `AGENTS.md`, `.ai/rules/index.md`, and `docs/index/*.md`.
 - `mise run docs:check`: Validate front matter, links, symlinks, `AGENTS.md` cap, zero `CLAUDE.md`, and freshness.
 - `mise run verify`: Run the full repository verification gate.
+- `mise run seo:live`: Verify live production SEO headers, sitemap, canonicals, and legacy vanity-domain isolation.
 
 ## Documentation Resolver
 
@@ -29,20 +32,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 
 | You are | Read |
 | --- | --- |
-| Checking locked human build brief | [BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| Reviewing build report, verification status, security triage, or UI handoff | [BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
-| Implementing or reviewing the Rust monorepo architecture | [PLAN.md](docs/architecture/PLAN.md) |
-| Checking Rules A1-A14, clippy allowlist, or arch/deny lock hash | [boundaries.md](docs/architecture/boundaries.md) |
-| Implementing connectors, SessionGraph, compat feeds, or hooks | [connectors.md](docs/architecture/connectors.md) |
-| ICRs or Ring 0/1 contracts and schemas | [contracts.md](docs/architecture/contracts.md) |
-| Daemon engine, IPC, live turns, or answering | [engine.md](docs/architecture/engine.md) |
-| Reviewing the GROUP-CHAT-001 group chat and multi-agent threads ICR | [GROUP-CHAT-001.md](docs/architecture/icr/GROUP-CHAT-001.md) |
-| Reviewing the MSG-UNIFY-001 unified peer messaging and inform retirement ICR | [MSG-UNIFY-001.md](docs/architecture/icr/MSG-UNIFY-001.md) |
-| Platform crates, tray/notifications, installer, or local binaries | [platform.md](docs/architecture/platform.md) |
-| E2EE crypto, PolicyGuard, confinement, or DLP scanner | [security.md](docs/architecture/security.md) |
-| Laravel Rust web control plane, directory, or relay | [server.md](docs/architecture/server.md) |
-| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter | [transport.md](docs/architecture/transport.md) |
-| Implementing presenter reducers, shell IPC loop, or UI fixtures (WP-5) | [views.md](docs/architecture/views.md) |
+| Deep architecture specs (PLAN, engine, transport, security, connectors, server, views, ICRs) | [architecture.md](docs/index/architecture.md) |
 | Prioritizing work or OS capability verification status | [matrix.md](docs/capabilities/matrix.md) |
 | Open/closed loops or reserved human-authority gates | [human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
 | Verification gates, compat/ownership checks, or CI | [verification.md](docs/operations/verification.md) |
@@ -52,32 +42,17 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Checking derived protocol/policy numeric limits | [limits.md](docs/rules/limits.md) |
 | Domain terms, crate/API naming, or brand.toml tokens | [naming.md](docs/rules/naming.md) |
 | Self-update, release packaging, rolling IPC compat, or MCP restarts | [self-update.md](docs/rules/self-update.md) |
+| Writing public page titles/descriptions, adding public SEO pages, or auditing search indexing & sitemaps | [rules/seo.md](docs/rules/seo.md) |
 
 ### By the path you are editing
 
-| Path | Read |
-| --- | --- |
-| `**/*` | [security-and-secrets.md](.ai/rules/security-and-secrets.md) |
-| `apps/**`, `Cargo.toml`, `crates/**` | [PLAN.md](docs/architecture/PLAN.md) |
-| `apps/cli/src/clients.rs`, `apps/cli/src/ipc.rs`, `apps/cli/src/update/**`, `apps/daemon/**`, `apps/installer/**`, `apps/mcp/**`, `apps/server/resources/install/**`, `apps/server/src/http/handlers/web/install.rs`, `apps/tray/**`, `contracts/compat/**`, `crates/*-contract/**`, `crates/brand/**`, `crates/engine/**`, `crates/policy/**`, `crates/protocol/**`, `crates/store/**`, `packaging/**`, `xtask/src/contracts.rs` | [self-update-compat.md](.ai/rules/self-update-compat.md) |
-| `apps/cli/src/clients.rs`, `apps/installer/**`, `connectors/upstream-schemas/**` | [harness-configs.md](docs/rules/harness-configs.md) |
-| `apps/mcp/**`, `connectors/**`, `crates/connector-host/**` | [connector-gotchas.md](.ai/rules/connector-gotchas.md) |
-| `apps/server/**` | [server.md](docs/architecture/server.md) |
-| `arch.toml` | [boundaries.md](docs/architecture/boundaries.md) |
-| `brand.toml` | [naming.md](docs/rules/naming.md) |
-| `connectors/**` | [connectors.md](docs/architecture/connectors.md) |
-| `contracts/**` | [contracts.md](docs/architecture/contracts.md) |
-| `crates/crypto/**` | [security.md](docs/architecture/security.md) |
-| `crates/engine/**` | [engine.md](docs/architecture/engine.md) |
-| `crates/platform-*/**` | [platform.md](docs/architecture/platform.md) |
-| `crates/presenter/**` | [views.md](docs/architecture/views.md) |
-| `crates/store/**` | [transport.md](docs/architecture/transport.md) |
-| `mise.toml` | [verification.md](docs/operations/verification.md) |
+See the generated full path table in [paths.md](docs/index/paths.md) and path trap rules in [index.md](.ai/rules/index.md).
 
 ### By the check that failed
 
 | Check | Read |
 | --- | --- |
+| `apps/server/tests/seo.rs` | [rules/seo.md](docs/rules/seo.md) |
 | `cargo xtask arch-check` | [PLAN.md](docs/architecture/PLAN.md) |
 | `cargo xtask contracts --check` | [contracts.md](docs/architecture/contracts.md) |
 | `cargo xtask contracts --check`, `tools/check-compat.mjs` | [GROUP-CHAT-001.md](docs/architecture/icr/GROUP-CHAT-001.md) |

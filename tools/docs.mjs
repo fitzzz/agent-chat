@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// `node tools/docs.mjs build` regenerates AGENTS.md and .ai/rules/index.md.
+// `node tools/docs.mjs build` regenerates AGENTS.md, .ai/rules/index.md, and configured docs/index/*.md subindexes.
 // `node tools/docs.mjs check` verifies front matter, links, symlinks, AGENTS.md cap,
-// .ai/autonomously-agent-repo.json, absence of CLAUDE.md and .github/workflows/,
-// and generated file freshness.
+// .ai/autonomously-agent-repo.json + mandatory deliverables, absence of CLAUDE.md and
+// .github/workflows/, and generated file freshness.
 // Standard-library only (zero external dependencies).
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,6 +19,16 @@ const MAX_AGENTS_BYTES = 8000;
 const MAX_AGENTS_LINES = 200;
 const VALID_DOC_CLASSES = new Set(['guide', 'generated', 'record', 'frozen']);
 const IGNORE_DIRS = new Set(['.git', '.herdr', 'node_modules', 'target', 'build', 'dist', 'spikes', '.venv']);
+
+const MANDATORY_DELIVERABLES = [
+  '.ai/guidelines/main.md',
+  '.ai/rules/index.md',
+  'docs/operations/human-in-the-loop.md',
+  'docs/product/vision-and-preferences.md',
+  'docs/rules/naming.md',
+  'docs/rules/architecture.md',
+  'AGENTS.md',
+];
 
 function walk(dir, out = [], specialEntries = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -82,9 +92,9 @@ const { files, specialEntries } = walk(ROOT);
 const failures = [];
 const fail = (owner, msg) => failures.push({ owner, msg });
 
-function loadDocClasses() {
+function loadManifest() {
   const full = join(ROOT, MANIFEST);
-  if (!existsSync(full)) return {};
+  if (!existsSync(full)) return { classes: {}, subindexes: {} };
   try {
     const parsed = JSON.parse(readFileSync(full, 'utf8'));
     const classes = parsed.classes || parsed;
@@ -93,14 +103,15 @@ function loadDocClasses() {
         fail(MANIFEST, `${docPath}: invalid doc class "${docClass}" (expected guide|generated|record|frozen)`);
       }
     }
-    return classes;
+    const subindexes = parsed.subindexes || {};
+    return { classes, subindexes };
   } catch (err) {
     fail(MANIFEST, `invalid JSON: ${err.message}`);
-    return {};
+    return { classes: {}, subindexes: {} };
   }
 }
 
-const docClasses = loadDocClasses();
+const { classes: docClasses, subindexes } = loadManifest();
 const docClassOf = (rel) => docClasses[rel] || 'guide';
 
 const readDoc = (rel, owner) => {
@@ -135,6 +146,11 @@ for (const d of docs) {
   for (const k of ['paths', 'checks']) {
     if (!isNonEmptyStringList(d.data[k])) fail(RESOLVER, `${d.path}: invalid or blank item in ${k} list`);
   }
+  for (const checkItem of d.data.checks || []) {
+    if (!checkItem.includes(' ') && !existsSync(join(ROOT, checkItem))) {
+      fail(d.path, `checks target does not exist: ${checkItem}`);
+    }
+  }
 }
 for (const t of traps) {
   if (!isNonEmptyStringList(t.data.paths) || t.data.paths.length === 0) {
@@ -162,8 +178,22 @@ function validateRepoStamp() {
     if (parsed.schema_version !== 1) {
       fail(REPO_STAMP, `schema_version must be 1 (got ${JSON.stringify(parsed.schema_version)})`);
     }
-    if (typeof parsed.skill !== 'string' || !parsed.skill.trim()) {
-      fail(REPO_STAMP, 'missing non-empty "skill" string');
+    if (parsed.skill !== 'autonomously-agent-repo') {
+      fail(REPO_STAMP, `skill must be "autonomously-agent-repo" (got ${JSON.stringify(parsed.skill)})`);
+    }
+    if (typeof parsed.adopted_at !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(parsed.adopted_at)) {
+      fail(REPO_STAMP, `adopted_at must be an ISO YYYY-MM-DD date (got ${JSON.stringify(parsed.adopted_at)})`);
+    }
+    if (typeof parsed.skill_version !== 'string' || !parsed.skill_version.trim()) {
+      fail(REPO_STAMP, 'missing non-empty "skill_version" string');
+    }
+    if (traps.length === 0) {
+      fail(REPO_STAMP, 'at least one path-scoped rule in .ai/rules/ is required');
+    }
+    for (const deliverable of MANDATORY_DELIVERABLES) {
+      if (!existsSync(join(ROOT, deliverable))) {
+        fail(REPO_STAMP, `mandatory deliverable missing while stamp exists: ${deliverable}`);
+      }
     }
   } catch (err) {
     fail(REPO_STAMP, `invalid JSON: ${err.message}`);
@@ -194,10 +224,11 @@ function buildLinkLabels(entries) {
   };
 }
 
-function renderAgents() {
-  const labelOf = buildLinkLabels([...docs, ...traps]);
-  const byTask = docs.map((d) => `| ${d.data.read_when} | [${labelOf(d.path)}](${d.path}) |`);
+function relHref(fromFile, toFile) {
+  return relative(dirname(fromFile), toFile).replaceAll('\\', '/');
+}
 
+function computePathRows(fromFile, labelOf) {
   const pathsByDoc = new Map();
   for (const d of [...docs, ...traps]) {
     const list = (d.data.paths || []).filter(Boolean);
@@ -206,13 +237,86 @@ function renderAgents() {
     for (const p of list) set.add(p);
     pathsByDoc.set(d.path, set);
   }
-  const byPath = [...pathsByDoc.entries()]
+  return [...pathsByDoc.entries()]
     .map(([doc, set]) => {
       const sorted = [...set].sort((a, b) => a.localeCompare(b));
       return { first: sorted[0], doc, cell: sorted.map((p) => `\`${p}\``).join(', ') };
     })
     .sort((a, b) => a.first.localeCompare(b.first) || a.doc.localeCompare(b.doc))
-    .map(({ cell, doc }) => `| ${cell} | [${labelOf(doc)}](${doc}) |`);
+    .map(({ cell, doc }) => `| ${cell} | [${labelOf(doc)}](${fromFile ? relHref(fromFile, doc) : doc}) |`);
+}
+
+function renderSubindexes() {
+  const labelOf = buildLinkLabels([...docs, ...traps]);
+  const generated = new Map();
+  const groupedDocPaths = new Set();
+  const taskSubindexRows = [];
+  let pathsSubindexFile = null;
+
+  for (const [outPath, spec] of Object.entries(subindexes)) {
+    if (spec.kind === 'paths') {
+      pathsSubindexFile = outPath;
+      const rows = computePathRows(outPath, labelOf);
+      const body = [
+        '<!-- Generated by `mise run docs:build`. Do not edit directly. -->',
+        `# ${spec.title || 'Path Lookup Index'}`,
+        '',
+        '| Path | Read |',
+        '| --- | --- |',
+        ...(rows.length ? rows : ['| *(none yet)* | — |']),
+        '',
+      ].join('\n');
+      generated.set(outPath, body);
+    } else if (Array.isArray(spec.match_prefixes) && spec.match_prefixes.length > 0) {
+      const matched = docs.filter((d) =>
+        spec.match_prefixes.some((prefix) => d.path.startsWith(prefix)),
+      );
+      for (const d of matched) groupedDocPaths.add(d.path);
+      const rows = matched.map(
+        (d) => `| ${d.data.read_when} | [${labelOf(d.path)}](${relHref(outPath, d.path)}) |`,
+      );
+      const body = [
+        '<!-- Generated by `mise run docs:build`. Do not edit directly. -->',
+        `# ${spec.title || basename(outPath, '.md')}`,
+        '',
+        '| You are | Read |',
+        '| --- | --- |',
+        ...(rows.length ? rows : ['| *(none yet)* | — |']),
+        '',
+      ].join('\n');
+      generated.set(outPath, body);
+      taskSubindexRows.push(`| ${spec.read_when} | [${basename(outPath)}](${outPath}) |`);
+    }
+  }
+
+  return { generated, groupedDocPaths, taskSubindexRows, pathsSubindexFile };
+}
+
+function renderAgents(subindexInfo) {
+  const labelOf = buildLinkLabels([...docs, ...traps]);
+  const { groupedDocPaths, taskSubindexRows, pathsSubindexFile } = subindexInfo;
+
+  const directDocs = docs.filter((d) => !groupedDocPaths.has(d.path));
+  const byTask = [
+    ...taskSubindexRows,
+    ...directDocs.map((d) => `| ${d.data.read_when} | [${labelOf(d.path)}](${d.path}) |`),
+  ];
+
+  const byPathSection = pathsSubindexFile
+    ? [
+        '### By the path you are editing',
+        '',
+        `See the generated full path table in [${basename(pathsSubindexFile)}](${pathsSubindexFile}) and path trap rules in [index.md](${RULES_INDEX}).`,
+      ]
+    : [
+        '### By the path you are editing',
+        '',
+        '| Path | Read |',
+        '| --- | --- |',
+        ...(computePathRows(null, labelOf).length
+          ? computePathRows(null, labelOf)
+          : ['| *(none yet)* | — |']),
+      ];
 
   const checksByDoc = new Map();
   for (const d of docs) {
@@ -243,11 +347,7 @@ function renderAgents() {
     '| --- | --- |',
     ...byTask,
     '',
-    '### By the path you are editing',
-    '',
-    '| Path | Read |',
-    '| --- | --- |',
-    ...(byPath.length ? byPath : ['| *(none yet)* | — |']),
+    ...byPathSection,
     '',
     '### By the check that failed',
     '',
@@ -276,7 +376,8 @@ function renderRulesIndex() {
 }
 
 const cmd = process.argv[2] || 'check';
-const expectedAgents = renderAgents();
+const subindexInfo = renderSubindexes();
+const expectedAgents = renderAgents(subindexInfo);
 const expectedRulesIndex = renderRulesIndex();
 
 const agentsBytes = Buffer.byteLength(expectedAgents, 'utf8');
@@ -293,9 +394,14 @@ if (cmd === 'build') {
     for (const f of failures) console.error(`[${f.owner}] ${f.msg}`);
     process.exit(1);
   }
+  for (const [outPath, content] of subindexInfo.generated.entries()) {
+    const full = join(ROOT, outPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
   writeFileSync(join(ROOT, AGENTS), expectedAgents);
   writeFileSync(join(ROOT, RULES_INDEX), expectedRulesIndex);
-  console.log(`Built ${AGENTS} (${agentsBytes} bytes, ${agentsLines} lines) and ${RULES_INDEX} (${docs.length} docs, ${traps.length} traps, ${skills.length} skills).`);
+  console.log(`Built ${AGENTS} (${agentsBytes} bytes, ${agentsLines} lines), ${RULES_INDEX}, and ${subindexInfo.generated.size} subindex(es) (${docs.length} docs, ${traps.length} traps, ${skills.length} skills).`);
   process.exit(0);
 }
 
@@ -342,18 +448,27 @@ if (!existsSync(join(ROOT, AGENTS)) || readFileSync(join(ROOT, AGENTS), 'utf8') 
 if (!existsSync(join(ROOT, RULES_INDEX)) || readFileSync(join(ROOT, RULES_INDEX), 'utf8') !== expectedRulesIndex) {
   fail(RESOLVER, `${RULES_INDEX} is stale; run \`mise run docs:build\``);
 }
+for (const [outPath, content] of subindexInfo.generated.entries()) {
+  const full = join(ROOT, outPath);
+  if (!existsSync(full) || readFileSync(full, 'utf8') !== content) {
+    fail(RESOLVER, `${outPath} is stale or missing; run \`mise run docs:build\``);
+  }
+}
 const linkCheckedDocs = [
   AGENTS,
+  ...subindexInfo.generated.keys(),
   ...files.filter((f) => f.startsWith('docs/') && f.endsWith('.md')),
   ...traps.map((t) => t.path),
   ...skills.map((s) => s.path),
 ];
 for (const rel of [...new Set(linkCheckedDocs)]) {
-  const text = stripCodeForLinkCheck(readFileSync(join(ROOT, rel), 'utf8'));
+  const full = join(ROOT, rel);
+  if (!existsSync(full)) continue;
+  const text = stripCodeForLinkCheck(readFileSync(full, 'utf8'));
   for (const m of text.matchAll(/\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]+)?(?:\s+"[^"]*")?\)/g)) {
     const href = m[1];
     if (/^(https?:|mailto:|file:)/.test(href)) continue;
-    const target = resolve(dirname(join(ROOT, rel)), href);
+    const target = resolve(dirname(full), href);
     if (!existsSync(target)) fail(rel, `broken link: ${href}`);
   }
 }
@@ -362,4 +477,4 @@ if (failures.length) {
   for (const f of failures) console.error(`FAIL [${f.owner}]: ${f.msg}`);
   process.exit(1);
 }
-console.log(`docs:check OK (${docs.length} docs, ${traps.length} traps, ${skills.length} skills, AGENTS.md ${agentsBytes} bytes / ${agentsLines} lines).`);
+console.log(`docs:check OK (${docs.length} docs, ${traps.length} traps, ${skills.length} skills, ${subindexInfo.generated.size} subindexes, AGENTS.md ${agentsBytes} bytes / ${agentsLines} lines).`);

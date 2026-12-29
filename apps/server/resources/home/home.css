@@ -356,7 +356,11 @@ summary:hover{color:var(--blue)}
 .closing-scene .route{stroke:#2967d7}
 .closing-scene .wire{inset-inline:calc(var(--center) + var(--bot)*.55);bottom:calc(var(--floor) + var(--bot)*.58);height:calc(var(--bot)*.36);scale:1 -1;transform-origin:bottom}
 .closing-scene .transmission svg{width:3.1rem}
-.foot{padding:2rem 0 2.4rem}
+.foot{padding:2rem 0 2.4rem;gap:1.5rem}
+.foot-links{display:flex;align-items:center;gap:1.35rem;flex-wrap:wrap;font-size:.86rem;font-weight:540;color:#41516a}
+.foot-links a:hover{color:var(--blue)}
+.modal-guide-link{display:inline-flex;align-items:center;gap:.35rem;margin-top:.72rem;font-size:.86rem;font-weight:600;color:var(--blue)}
+.modal-guide-link:hover{text-decoration:underline;text-underline-offset:3px}
 .foot .logo{font-size:1.26rem}
 .credits{display:grid;justify-items:end;gap:.3rem}
 .credits small{color:#617088;font-size:.8rem;line-height:1.5;text-align:right}

@@ -5,7 +5,9 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="referrer" content="same-origin">
         <meta name="theme-color" content="#f6fbff">
-        <link rel="icon" href="/home-assets/favicon.svg">
+        <link rel="icon" href="/home-assets/favicon.svg" type="image/svg+xml">
+        <link rel="icon" href="/home-assets/icon-48.png" sizes="48x48" type="image/png">
+        <link rel="apple-touch-icon" href="/home-assets/apple-touch-icon.png">
         {{ vite_react_refresh() }}
         {{ vite(["resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx"]) }}
         {{ inertia_head }}

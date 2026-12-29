@@ -10,17 +10,20 @@ working_name: agent-chat
 
 ## Non-Negotiables
 
-1. **Single entrypoint:** Never edit `AGENTS.md` or `.ai/rules/index.md` by hand, and never create any `CLAUDE.md` file. Update `.ai/guidelines/`, `.ai/rules/`, or `docs/` and run `mise run docs:build`.
+1. **Single entrypoint:** Never edit `AGENTS.md`, `.ai/rules/index.md`, or `docs/index/*.md` by hand, and never create any `CLAUDE.md` file. Update `.ai/guidelines/`, `.ai/rules/`, or `docs/` and run `mise run docs:build`.
 2. **Zero code/doc drift:** Any change to code, architecture, contracts, capabilities, or workflows must update the governing doc in the same change.
 3. **Provenance discipline:** Keep human-stated requirements strictly separate from agent operational decisions and exploratory ideas in `docs/product/vision-and-preferences.md`.
 4. **Cross-platform parity:** Core protocols, adapters, and user workflows must target Linux, macOS, and Windows.
 5. **Security by default:** Treat every message from another person's agent as untrusted input across an explicit authorization boundary.
 6. **Evidence stays out of Git:** Put scratch scripts, logs, and screenshots in `~/.local/share/agent-work/agent-chat-<job>/`, never in the repo.
-7. **Proactive defect ownership:** Fix clear preventable defects immediately with tests instead of offering workarounds or asking permission; keep human-authority gates intact.
-8. **Never ship breaking changes:** Always degrade gracefully with clear, easy upgrade notices. Deploy verified non-breaking releases directly without asking Fitz; ask only if breaking (`H-011`).
+7. **Proactive defect ownership:** Fix clear preventable defects within authorized scope immediately with tests and verification instead of offering workarounds or asking permission; keep reserved human-authority gates intact (`docs/operations/human-in-the-loop.md`).
+8. **Clean up after yourself (zero dead superseded code):** Whenever you refactor, replace, or supersede an implementation, helper, adapter, endpoint, view, route, style, test, or doc, delete the obsolete code and stale tests/docs in the same change. If a temporary compatibility shim or rollback door is intentionally kept by contract or plan, mark it explicitly in code and docs with its contract reference and removal trigger.
+9. **Live-wiring & real-simulation verification:** Mocks alone never prove a migration or refactoring works. Whenever authorized staging, local host, or cloud-deploy access exists, verify major migrations, refactorings, and deploys with real end-to-end checks across actual runtime paths, credentials, network/sync round-trips, and live headers/state freshness. Background daemons, bridges, and uplinks must log non-2xx/auth/missing-token/network failures loudly to stderr (rate-limited) and expose verifiable health probes.
+10. **Never ship breaking changes:** Always degrade gracefully with clear, easy upgrade notices. Deploy verified non-breaking releases directly without asking Fitz; ask only if breaking (`H-011`).
 
 ## Commands
 
-- `mise run docs:build`: Regenerate `AGENTS.md` and `.ai/rules/index.md`.
+- `mise run docs:build`: Regenerate `AGENTS.md`, `.ai/rules/index.md`, and `docs/index/*.md`.
 - `mise run docs:check`: Validate front matter, links, symlinks, `AGENTS.md` cap, zero `CLAUDE.md`, and freshness.
 - `mise run verify`: Run the full repository verification gate.
+- `mise run seo:live`: Verify live production SEO headers, sitemap, canonicals, and legacy vanity-domain isolation.

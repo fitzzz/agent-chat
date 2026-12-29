@@ -40,7 +40,6 @@ pub fn routes(route: &mut Router) {
         route.post("/devices/{id}/revoke", dashboard::revoke_device);
         route.get("/link", dashboard::link_page);
         route.post("/link", dashboard::link_decide);
-        route.get("/install", dashboard::install_page);
         route.get("/settings", dashboard::settings_page);
         route.post("/settings", dashboard::update_settings);
         route.post("/settings/password", dashboard::update_password);
@@ -52,4 +51,5 @@ pub fn routes(route: &mut Router) {
 
     route.get("/", home::show);
     route.get("/home", home::public);
+    route.get("/install", dashboard::install_page);
 }

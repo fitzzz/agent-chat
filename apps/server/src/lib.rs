@@ -13,10 +13,12 @@ pub mod http;
 pub mod identity;
 pub mod relay;
 pub mod routes;
+pub mod seo;
 pub mod store;
 pub mod testing;
 
 use laravel::foundation::ApplicationBuilder;
+use laravel::head::{Head, Robots};
 use laravel::inertia;
 use laravel::prelude::*;
 
@@ -132,9 +134,19 @@ pub fn configure() -> ApplicationBuilder {
                     );
                 }
             }
+            middleware.append(crate::seo::SeoHostMiddleware);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });
+        })
+        .with_head(|head, _| {
+            head.defaults(
+                Head::new()
+                    .title_template("%s | Agent Chat")
+                    .og_site_name("Agent Chat")
+                    .theme_color("#f6fbff"),
+            );
+            head.errors(Head::new().robots([Robots::NoIndex, Robots::NoFollow]));
         })
         .with_routing(|routing, _| {
             routing
@@ -145,7 +157,7 @@ pub fn configure() -> ApplicationBuilder {
         })
 }
 
-fn host_from_origin(origin: &str) -> String {
+pub(crate) fn host_from_origin(origin: &str) -> String {
     let without_scheme = origin.split_once("://").map_or(origin, |(_, rest)| rest);
     let authority = without_scheme.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
