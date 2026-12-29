@@ -16,6 +16,25 @@ export function BrandMark({ size = 24, className }: IconProps) {
   );
 }
 
+export function BrandWordmark({ height = 18, className }: { height?: number; className?: string }) {
+  return (
+    <svg
+      height={height}
+      viewBox="0 0 110 17"
+      fill="none"
+      className={className}
+      style={{ width: 'auto', display: 'block', transform: 'translateY(1px)' }}
+      aria-hidden="true"
+    >
+      <path
+        fill="currentColor"
+        fillRule="evenodd"
+        d="M77 0h3v5h1v-1h5v1h1v1h1v8h-3v-7h-5v7h-3zM53 1h3v3h3v3h-3v4h3v3h-4v-1h-1v-1h-1v-5h-2v-3h2zM104 1h3v3h3v3h-3v4h3v3h-4v-1h-1v-1h-1v-5h-2v-3h2zM1 4h8v1h1v1h1v8h-9v-1h-1v-1h-1v-3h1v-1h1v-1h6v-1h-7zM15 4h9v12h-1v1h-8v-1h-1v-1h7v-2h-6v-1h-1v-1h-1v-5h1v-1h1zM28 4h7v1h1v1h1v4h-8v2h5v-1h3v1h-1v1h-1v1h-7v-1h-1v-1h-1v-6h1v-1h1zM39 4h3v1h1v-1h5v1h1v1h1v8h-3v-7h-5v7h-3zM67 4h7v1h1v2h-3v-1h-4v6h4v-1h3v2h-1v1h-7v-1h-1v-1h-1v-6h1v-1h1zM91 4h8v1h1v1h1v8h-9v-1h-1v-1h-1v-3h1v-1h1v-1h6v-1h-7zM17 6h-1v5h5v-5zM30 6h-1v2h5v-2zM4 10h-1v2h5v-2zM94 10h-1v2h5v-2z"
+      />
+    </svg>
+  );
+}
+
 export function SessionsIcon({ size = 16 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

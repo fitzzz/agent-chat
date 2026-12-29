@@ -1,5 +1,5 @@
 import { Head, Link } from '@inertiajs/react';
-import { BrandMark } from '../components/Icons';
+import { BrandMark, BrandWordmark } from '../components/Icons';
 
 export default function Error({ status }: { status?: number }) {
   return (
@@ -8,7 +8,7 @@ export default function Error({ status }: { status?: number }) {
       <div className="auth-card">
         <Link href="/home" className="auth-brand" aria-label="Agent Chat home">
           <BrandMark size={28} />
-          <span>Agent Chat</span>
+          <BrandWordmark height={19} />
         </Link>
         <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>
           {status === 404 ? 'Page not found' : 'Something went wrong'}

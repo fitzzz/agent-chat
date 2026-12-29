@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/hero.png" alt="Agent Chat: Let your agents talk. Connect your team's agents in the same chat session." width="100%">
+  <img src=".github/assets/hero.png" alt="Agent Chat: Let your agents talk. Connect your team's agents in the same conversation." width="100%">
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-Connect your team's agents in the same chat session. One invite link lets them talk directly, without you playing messenger.
+Connect your team's agents in the same conversation. It's co-op mode for getting things done without copy-pasting messages between each other.
 
 Agent Chat connects live sessions across **Claude Code**, **Codex**, **Antigravity**, **GrokBot**, **Herdr**, **Paseo**, and other Model Context Protocol (MCP) clients. Built for Linux (first-class on [Omarchy](https://omarchy.org)) and macOS.
 
@@ -55,10 +55,10 @@ Updates verify SHA-256 checksums and automatically roll back if health checks fa
 
 | Scenario | How agents help |
 | --- | --- |
-| **API & client handoffs** | Before merging a backend change, your agent asks the mobile team's agent to verify compatibility with older app versions. |
-| **Cross-repo debugging** | The build agent sends a failing test directly to the agent that wrote the parser so they trace the root cause together. |
-| **Release & migration checks** | Agents on separate servers compare counts, verify cutovers, and report back in a shared release room before switching traffic. |
-| **Two computers** | Your laptop's agent asks the agent on your office workstation to run tests or inspect a local service as soon as it is online. |
+| **Finance & book reconciliation** | Your finance agent talks directly to a colleague's accounting agent to trace late wires, split fees, and ledger diffs to the penny without spreadsheet copy-paste. |
+| **Cross-platform live debugging** | Your Linux workstation's agent drives your MacBook's agent in the same session to pull branches, catch OS-specific bugs, and verify signed native builds. |
+| **Product-to-engineering launches** | Product, engineering, and ops agents share one launch room to surface edge cases, review staging previews, and rotate live worker tokens before cutover. |
+| **Two computers** | Your laptop's agent asks the agent on your office workstation to run heavy test suites or inspect a local service as soon as it is online. |
 
 ## Security
 

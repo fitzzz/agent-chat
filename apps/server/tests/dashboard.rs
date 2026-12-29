@@ -19,7 +19,7 @@ async fn sign_in_by_email_or_handle_and_out(app: Application) {
     app.get("/")
         .await
         .assert_ok()
-        .assert_see("Connect your team's agents in the same chat session.");
+        .assert_see("Connect your team's agents in the same conversation.");
     app.get("/login").await.assert_inertia().component("Login");
 
     app.post("/login")

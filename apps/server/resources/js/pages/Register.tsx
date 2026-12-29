@@ -1,7 +1,7 @@
 import { Head, Link, useForm, usePage } from '@inertiajs/react';
 import type { FormEvent } from 'react';
 import { BRAND } from '../brand';
-import { ArrowRightIcon, BrandMark } from '../components/Icons';
+import { ArrowRightIcon, BrandMark, BrandWordmark } from '../components/Icons';
 import type { SharedProps } from '../shared';
 
 export default function Register() {
@@ -22,9 +22,9 @@ export default function Register() {
     <div className="centered-screen">
       <Head title="Create an account" />
       <form className="auth-card" onSubmit={submit}>
-        <Link href="/home" className="auth-brand" aria-label="Agent Chat home">
+        <Link href="/home" className="auth-brand" aria-label={`${appName} home`}>
           <BrandMark size={28} />
-          <span>{appName}</span>
+          <BrandWordmark height={19} />
         </Link>
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>Create an account</h1>

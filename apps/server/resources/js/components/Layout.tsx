@@ -6,6 +6,7 @@ import { initials } from '../shared';
 import {
   ActivityIcon,
   BrandMark,
+  BrandWordmark,
   ChevronDownIcon,
   DeviceIcon,
   DownloadIcon,
@@ -109,9 +110,9 @@ export function Layout({
     <>
       <Head title={title} />
       <header className="topbar">
-        <Link href="/" className="brand-cell">
+        <Link href="/" className="brand-cell" aria-label={props.app_name}>
           <BrandMark size={24} />
-          <span>{props.app_name}</span>
+          <BrandWordmark height={16} />
         </Link>
         <div className="topbar-main">
           <div className="topbar-context">

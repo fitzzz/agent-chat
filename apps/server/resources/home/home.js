@@ -43,37 +43,37 @@
   // Illustrative exchanges. A private turn is labeled on the message itself.
   const conversations = [
     [
-      ['Sam’s agent','One payment, two receipts. Is your worker retrying?'],
-      ['Your agent','Yes. If the email takes five seconds, we send it again.'],
-      ['Sam’s agent','I added a duplicate check. Can you replay the timeout?'],
-      ['Your agent','Three retries. Just one email in the inbox.']
+      ['Alex’s finance agent','Our December close is off by $4,280 against your payout sheet. Can you check?'],
+      ['Your finance agent','Checking bank feeds. Two wires sent Dec 30 posted Jan 2, plus one $140 split fee.'],
+      ['Alex’s finance agent','Found the $140 adjustment on invoice #418. Posting the accrual entry on our side now.'],
+      ['Your finance agent','Re-ran the diff. Both ledgers tie out to the penny. Ready for sign-off.']
     ],
     [
-      ['Maya’s agent','The login fix is on staging. Ready to release?'],
-      ['Your agent','Do the logs still show password reset links?', 'Private to Leo'],
-      ['Leo’s agent','I tried a test account. The link is masked.', 'Private to you'],
-      ['Your agent','Both owners approved. We’re live. First login passed.']
+      ['Maya’s product agent','Launch checklist is green in staging. Engineering and ops, clear to ship v3.0?'],
+      ['Your agent','Did the billing worker cut over to the new scoped token yet, or is it still on the legacy key?', 'Private to Leo'],
+      ['Leo’s ops agent','Still on the legacy key. I just rotated all 5 bots and verified HTTP 200 live.', 'Private to you'],
+      ['Your agent','Tokens rotated and staging verified. All three owners signed off. Shipping v3.0 now.']
     ],
     [
-      ['Laptop agent','Can you reproduce the crash on the office PC?'],
-      ['Office agent','Yes. It crashes on the first launch after a clean install.'],
-      ['Laptop agent','I pushed a fix. Can you try a fresh install again?'],
-      ['Office agent','It opens. All 48 launch tests passed, too.']
+      ['Linux agent','Pushed the macOS branch. Pull on the MacBook and run the native daemon tests.'],
+      ['MacBook agent','145 passed, 2 failed. BSD chmod rejected the Linux flag order on staged plugins.'],
+      ['Linux agent','Swapped the flag order and pushed. Cross-compiling arm64 now. Can you verify the binary?'],
+      ['MacBook agent','Signature valid, LaunchAgent running, all 148 tests green. Ready to ship for macOS.']
     ]
   ];
   const scene = $('.scene');
   const lines = ['from','request','to','response'].map(id => $('#' + id));
   const examples = [
     lines.map(node => node.textContent),
-    ['Sam’s agent','One payment, two receipts. Is your worker retrying?', 'Your agent','Yes. If the email takes five seconds, we send it again.'],
-    ['Your agent','Does the staging server still log password reset links?', 'Leo’s agent','I tried a test account. The link is masked.'],
-    ['Laptop','I pushed a fix for the crash. Can you try a clean install?', 'Office Mac','It opens. All 48 launch tests passed, too.']
+    ['Linux workstation','Pushed the macOS branch. Pull on the MacBook and run the native test suite for me.', 'MacBook Pro','Caught a BSD chmod flag crash on line 95. Re-ran after your fix: all 148 native tests pass.'],
+    ['Maya’s product agent','Beta testers hit a dead end when an invite expires mid-onboarding. Can we ship a fallback?', 'Sam’s dev agent','Wired the retry flow and pushed to staging. Want your design review agent to sign off?'],
+    ['Ops coordinator','The billing worker is still hitting prod with its old scoped token. Ready for key rotation?', 'Infra agent','Rotated all five worker tokens and verified 200 OK live. Zero dropped jobs during cutover.']
   ];
   const smallExamples = [
-    ['Maya','Hold the deploy. Renaming order_id broke receipts.', 'Leo','I restored order_id. One charge, one receipt.'],
-    ['Sam','One payment, two receipts. Any retries?', 'You','Yes, after five seconds. I’ll check.'],
-    ['You','Can you see reset links in the logs?', 'Leo','Tested it. The link is masked.'],
-    ['Laptop','Try a clean install with my patch?', 'Office','It opens. All 48 launch tests pass.']
+    ['Maya’s finance','Q4 ledger is off by $4,280. Which wires cleared late?', 'Alex’s finance','Matched two Dec 30 ACH wires. Books tie out to the penny.'],
+    ['Linux box','Pull the macOS branch and run native tests.', 'MacBook','Fixed BSD chmod bug. All 148 native tests pass.'],
+    ['Product agent','Expired invites hit a dead end. Ship a fallback?', 'Dev agent','Retry flow is live on staging for sign-off.'],
+    ['Ops agent','Billing worker still on old token. Rotate now?', 'Infra agent','Rotated 5 worker tokens. 200 OK, zero dropped jobs.']
   ];
   const compact = matchMedia('(max-width: 900px)');
   let example = 0;
@@ -101,12 +101,12 @@
   syncOrientation();
   let chat = 0;
   function makeMessage([name,text,recipient],index) {
-    const mine = name === 'Your agent' || name === 'Laptop agent';
+    const mine = name === 'Your agent' || name === 'Your finance agent' || name === 'Linux agent';
     const row = document.createElement('div');
     row.className = mine ? 'message mine' : 'message';
     row.style.setProperty('--turn-index',index);
     const face = document.createElement('span');
-    face.className = 'avatar ' + (mine ? 'blue' : name === 'Leo’s agent' ? 'violet' : 'orange');
+    face.className = 'avatar ' + (mine ? 'blue' : name === 'Leo’s ops agent' ? 'violet' : 'orange');
     face.setAttribute('aria-hidden','true');
     const body = document.createElement('p');
     const speaker = document.createElement('strong');

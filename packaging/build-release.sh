@@ -267,7 +267,7 @@ else
     export PATH="$HOME/.cargo/bin:$PATH"
     RUST_TARGET_UPPER="$(printf '%s' "$RUST_TARGET" | tr '[:lower:]-' '[:upper:]_')"
     RUST_TARGET_UNDERSCORE="$(printf '%s' "$RUST_TARGET" | tr '-' '_')"
-    export "CARGO_TARGET_${RUST_TARGET_UPPER}_RUSTFLAGS=-L framework=${MACOS_SDK}/System/Library/Frameworks -L native=${MACOS_SDK}/usr/lib"
+    export "CARGO_TARGET_${RUST_TARGET_UPPER}_RUSTFLAGS=-L framework=${MACOS_SDK}/System/Library/Frameworks -L native=${MACOS_SDK}/usr/lib -C link-arg=-Wl,-headerpad_max_install_names"
     export "CFLAGS_${RUST_TARGET_UNDERSCORE}=-isysroot ${MACOS_SDK}"
     if cargo-zigbuild --version >/dev/null 2>&1 && zig version >/dev/null 2>&1; then
       (cd "$REPO" && cargo zigbuild --release --locked --target "$RUST_TARGET" -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
