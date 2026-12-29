@@ -413,6 +413,12 @@ pub async fn create(
 /// Replaces a participant's password with a freshly hashed value.
 pub async fn set_password(user_id: i64, password: &str) -> laravel::Result<()> {
     let hashed = hash::make(password).await?;
+    set_password_hash(user_id, &hashed).await
+}
+
+/// Replaces a participant's stored password hash directly (used by admin console resets that pass
+/// a precomputed bcrypt hash so plaintext secrets never enter remote command logs).
+pub async fn set_password_hash(user_id: i64, hashed: &PasswordHash) -> laravel::Result<()> {
     db::query!("UPDATE users SET password = {hashed} WHERE id = {user_id}")
         .update()
         .await?;

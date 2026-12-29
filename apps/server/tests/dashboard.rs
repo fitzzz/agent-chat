@@ -1185,3 +1185,36 @@ async fn group_chat_dashboard_props_are_symmetric_isolated_from_non_group_and_ze
         .equals("inactive_sessions.0.peers.1.display_name", "Lum")
         .equals("inactive_sessions.0.peers.1.role", "member");
 }
+
+#[laravel::test]
+async fn set_password_hash_resets_login_credentials_without_plaintext_in_remote_args(
+    app: Application,
+) {
+    let lum = user("lum").await;
+    let replacement = "fresh temporary passphrase 99";
+    let hashed = laravel::hash::make(replacement).await.unwrap();
+    // Test harness uses fast bcrypt cost 4; confirm parser accepts production cost 12 and
+    // rejects weak cost 4 while login verifies the stored hash end-to-end.
+    assert!(app::console::parse_bcrypt_hash(hashed.as_str()).is_err());
+    let prod_like = hashed.as_str().replacen("$04$", "$12$", 1);
+    assert!(app::console::parse_bcrypt_hash(&prod_like).is_ok());
+
+    app::store::users::set_password_hash(lum.id, &hashed)
+        .await
+        .unwrap();
+
+    // Old password is rejected.
+    app.post("/login")
+        .from("/login")
+        .form([("email", "lum"), ("password", PASSWORD)])
+        .await
+        .assert_redirect_back_with_errors(&["email"])
+        .assert_guest();
+
+    // Replacement password signs in cleanly.
+    app.post("/login")
+        .form([("email", "lum"), ("password", replacement)])
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&lum);
+}

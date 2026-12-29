@@ -5,7 +5,7 @@
 //! Enforces Law L7 (Server Blindness): stores zero message plaintext or `#fragment` secrets.
 //! See `docs/architecture/server.md`.
 
-mod console;
+pub mod console;
 
 pub mod config;
 pub mod domain;
