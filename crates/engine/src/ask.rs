@@ -264,8 +264,12 @@ fn device_is_online(d: &DeviceRecord, participant_online: bool, now: Timestamp) 
     }
 }
 
+fn fold_peer_text(raw: &str) -> String {
+    raw.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'")
+}
+
 pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
-    let q = query.trim().to_lowercase();
+    let q = fold_peer_text(query.trim());
     if q.is_empty() {
         return true;
     }
@@ -273,7 +277,7 @@ pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
     let lowered: Vec<String> = haystacks
         .iter()
         .filter(|h| !h.trim().is_empty())
-        .map(|h| h.to_lowercase())
+        .map(|h| fold_peer_text(h))
         .collect();
     if lowered
         .iter()
@@ -733,7 +737,7 @@ impl Engine {
             .map(|d| (d.id.clone(), d.name.as_str()))
             .collect();
 
-        let q_lower = trimmed.to_lowercase();
+        let q_lower = fold_peer_text(trimmed);
         let enriched: Vec<(ReceivedShareRecord, Vec<String>, Vec<String>)> = shares
             .into_iter()
             .map(|s| {
@@ -771,9 +775,9 @@ impl Engine {
                 names
                     .iter()
                     .skip(skip_title)
-                    .any(|n| n.to_lowercase().trim_start_matches('@') == q_exact)
+                    .any(|n| fold_peer_text(n).trim_start_matches('@') == q_exact)
             } else {
-                names.iter().any(|n| n.to_lowercase() == q_lower)
+                names.iter().any(|n| fold_peer_text(n) == q_lower)
             };
             if matched && seen_sessions.insert(share.session.clone()) {
                 exact_matches.push(share);

@@ -831,9 +831,9 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
                 Some("pending") => {
                     let msg = match (title.as_deref(), owner.as_deref()) {
                         (Some(title), Some(owner)) => format!(
-                            "Connection request sent for \"{title}\" from {owner}. Waiting for the owner to approve before your local agents can message it."
+                            "Connection request sent for \"{title}\" from {owner}. Waiting for the other computer to finish connecting."
                         ),
-                        _ => "Connection request sent. Waiting for the owner to approve before your local agents can message it.".to_string(),
+                        _ => "Connection request sent. Waiting for the other computer to finish connecting.".to_string(),
                     };
                     println!("{msg}");
                     if notify_desktop {

@@ -43,7 +43,8 @@ fn clean_macos_hostname(raw: &str) -> Option<String> {
     } else {
         line
     };
-    (!stripped.is_empty()).then(|| stripped.to_string())
+    let normalized = stripped.replace(['\u{2018}', '\u{2019}'], "'");
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 #[cfg(target_os = "macos")]
@@ -903,6 +904,10 @@ mod tests {
         assert_eq!(
             clean_macos_hostname("  Fitz's MacBook Pro \n"),
             Some("Fitz's MacBook Pro".to_string())
+        );
+        assert_eq!(
+            clean_macos_hostname("Chillz\u{2019}s MacBook Pro\n"),
+            Some("Chillz's MacBook Pro".to_string())
         );
         assert_eq!(
             clean_macos_hostname("Andress-MacBook-Pro.local\n"),

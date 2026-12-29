@@ -87,6 +87,29 @@ Agent Chat is a Rust workspace (`apps/cli`, `apps/daemon`, `apps/mcp`, `apps/tra
 mise run verify
 ```
 
+### Building and installing on macOS (Apple Silicon)
+
+Prerequisites: Xcode Command Line Tools (`xcode-select --install`), Rust pinned by `rust-toolchain.toml` (via `rustup`), and Go 1.26+ (`brew install go` or the official `darwin-arm64` tarball).
+
+```sh
+# 1. Run native macOS tests
+cargo test --locked -p agentchat-platform-macos -p agentchat-platform-portable -p agentchat-daemon -p agentchat-connector-claude-code -p agentchat-connector-herdr -p agentchat-connector-host
+
+# 2. Build and ad-hoc sign the darwin-aarch64 bundle (agentchat, agentchatd, agentchat-mcp, agentchat-install)
+./packaging/build-release.sh --target darwin-aarch64 ./dist
+
+# 3. Install locally and start the LaunchAgent (dev.agentchat.daemon)
+sh ./packaging/install.sh --from ./dist/darwin-aarch64 --server https://agent-chat-production-aqqdz8.laravel.cloud --no-setup
+export PATH="$HOME/.local/bin:$PATH"
+
+# 4. Sign in, wire your harness (claude, codex, or agy), and verify health
+agentchat setup --server https://agent-chat-production-aqqdz8.laravel.cloud
+agentchat clients apply --enable claude --yes
+agentchat doctor && agentchatd conformance
+```
+
+Restart your AI tool session (for example Claude Code or Antigravity inside Herdr) after `clients apply` so it loads the new MCP server and hooks.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace conventions and checks.
 
 ## License

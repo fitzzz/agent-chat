@@ -127,7 +127,11 @@ impl SafeLabel {
     fn filter_once(raw: &str) -> String {
         let mut filtered = String::with_capacity(raw.len());
         for ch in raw.chars() {
-            let ch = if ch.is_whitespace() { ' ' } else { ch };
+            let ch = match ch {
+                c if c.is_whitespace() => ' ',
+                '\u{2018}' | '\u{2019}' => '\'',
+                other => other,
+            };
             let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
                 || matches!(ch, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')');
             if allowed {
