@@ -800,7 +800,7 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 
 // orbitTo eases the loom's orbit towards the shape that frames around (this
 // page's clearing) on Harmonica springs, and returns the shape to draw now.
-// Changing page inside the loom (Tools, Safety, Apply) therefore breathes the
+// Changing page inside the loom (Tools, Apply) therefore breathes the
 // orbit, its harnesses and their tendrils to the new size, the way a harness
 // connects or disconnects, instead of jumping in one frame. The orbit snaps
 // straight to its shape on its first frame, after a resize, with

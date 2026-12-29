@@ -16,8 +16,6 @@ type demoBackend struct {
 	pace    time.Duration // one beat; tests set it to zero
 	signed  bool
 	server  string
-	own     bool
-	reads   bool
 	clients []Client
 }
 
@@ -53,6 +51,10 @@ func (d *demoBackend) beat(ctx context.Context, n int) error {
 	}
 }
 
+func (d *demoBackend) NeedsInstall() bool { return false }
+
+func (d *demoBackend) Install(ctx context.Context) error { return nil }
+
 func (d *demoBackend) Status(ctx context.Context) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -61,13 +63,6 @@ func (d *demoBackend) Status(ctx context.Context) (Status, error) {
 		s.Running, s.Connected, s.ServerURL, s.Account = true, true, d.server, "Fitz"
 	}
 	return s, nil
-}
-
-func (d *demoBackend) Settings(ctx context.Context) (Settings, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return Settings{ContractVersion: contractVersion, DaemonRunning: d.signed,
-		AllowOwnComputerActions: d.own, RestrictReadsWorkspace: d.reads}, nil
 }
 
 func (d *demoBackend) Clients(ctx context.Context) (ClientList, error) {
@@ -143,26 +138,6 @@ func (d *demoBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error)
 	set(p.Enable, true)
 	set(p.Disable, false)
 	return ApplyResult{ContractVersion: contractVersion, TxID: "demo"}, nil
-}
-
-func (d *demoBackend) SetOwnComputerActions(ctx context.Context, on bool) (bool, error) {
-	if err := d.beat(ctx, 1); err != nil {
-		return false, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.own = on
-	return on, nil
-}
-
-func (d *demoBackend) SetWorkspaceOnlyReads(ctx context.Context, on bool) (bool, error) {
-	if err := d.beat(ctx, 1); err != nil {
-		return false, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.reads = on
-	return on, nil
 }
 
 func (d *demoBackend) Doctor(ctx context.Context) (DoctorReport, error) {

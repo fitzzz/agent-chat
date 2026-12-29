@@ -9,8 +9,8 @@ import (
 // The installer is a thin view over the installed agentchat CLI's versioned
 // JSON contract (docs/rules/harness-configs.md, Section 4). Everything it
 // knows about this PC, and everything it changes, goes through a Backend:
-// detection, planning, config edits, sign-in, safety settings and health
-// checks all live in Rust. This file only describes that contract.
+// detection, planning, config edits, sign-in and health checks all live in
+// Rust. This file only describes that contract.
 
 // contractVersion is the agentchat JSON contract this installer understands.
 const contractVersion = 1
@@ -18,16 +18,15 @@ const contractVersion = 1
 // Backend is every call the installer makes. cliBackend runs the real
 // agentchat binary; demoBackend rehearses the same calls for --demo.
 type Backend interface {
+	NeedsInstall() bool
+	Install(ctx context.Context) error
 	Status(ctx context.Context) (Status, error)
-	Settings(ctx context.Context) (Settings, error)
 	Clients(ctx context.Context) (ClientList, error)
 	// Setup signs in. An empty server means the default one. Events are
 	// delivered in order as the CLI prints them.
 	Setup(ctx context.Context, server string, emit func(SetupEvent)) error
 	Plan(ctx context.Context, enable, disable []string, claudeChannel bool) (Plan, error)
 	Apply(ctx context.Context, plan Plan) (ApplyResult, error)
-	SetOwnComputerActions(ctx context.Context, on bool) (bool, error)
-	SetWorkspaceOnlyReads(ctx context.Context, on bool) (bool, error)
 	Doctor(ctx context.Context) (DoctorReport, error)
 }
 
@@ -43,14 +42,6 @@ type Status struct {
 
 // SignedIn reports whether this PC already has a working sign-in.
 func (s Status) SignedIn() bool { return s.Connected && s.ServerURL != "" }
-
-// Settings is `agentchat settings show --json`.
-type Settings struct {
-	ContractVersion         int  `json:"contract_version"`
-	DaemonRunning           bool `json:"daemon_running"`
-	AllowOwnComputerActions bool `json:"allow_own_computer_actions"`
-	RestrictReadsWorkspace  bool `json:"restrict_reads_to_workspace"`
-}
 
 // ClientList is `agentchat clients list --json`.
 type ClientList struct {

@@ -102,6 +102,7 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
 - `agentchat update` restarts an `on_demand` daemon the same way and does not look for systemd/launchd units. It does not add `agentchat-tray` where the installer left it out.
 - A trial install with `--bin-dir` beside a live one touches neither the live daemon nor `host-profile.json`.
 - `systemctl` or `launchctl` on disk proves nothing: the installers and the updater require `systemctl --user show-environment` on Linux and `launchctl print gui/<uid>` on macOS to succeed.
+- Fresh interactive installs (`packaging/install.sh` and `apps/server/resources/install/install.sh` when a TTY is available without `--no-setup`) stage verified binaries in a private temp folder and launch `agentchat-install` before writing to `~/.local/bin`, creating LaunchAgent/systemd units, or starting a persistent daemon; aborting before Apply stops any ephemeral staged daemon and cleans newly created state/data/config directories. Re-running over an installed-but-unconfigured device (e.g. after `--no-setup`) upgrades binaries and launches `agentchat-install` (or prints the setup command if non-TTY) instead of silently exiting.
 
 ### Release ABI, macOS Signing & Multi-Target Merge Gates
 

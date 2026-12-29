@@ -20,13 +20,12 @@ const (
 	stepWelcome step = iota
 	stepSignIn
 	stepTools
-	stepSafety
 	stepApply
 	stepReady
 	stepCount
 )
 
-var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Safety", "Apply", "Go Live"}
+var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Apply", "Go Live"}
 
 // Sign-in phases.
 const (
@@ -40,18 +39,6 @@ const (
 const (
 	minWidth  = 60
 	minHeight = 18
-)
-
-// safetyTitles are the two account-wide safety settings Agent Chat has
-// today. Their values come from `agentchat settings show --json`.
-var safetyTitles = [2]string{
-	"Allow agents to run actions I request from other PCs",
-	"Allow peers to read outside the working directory",
-}
-
-const (
-	safetyOwn = iota
-	safetyReads
 )
 
 type options struct {
@@ -97,14 +84,9 @@ type model struct {
 	initialServerURL string
 	preErr           string // the first look at this PC failed
 
-	clients         []Client
-	clientsKnown    bool
-	clientsErr      string
-	settingsKnown   bool
-	settingsLive    bool
-	settingsLoading bool
-	settingsSeq     int
-	settingsErr     string
+	clients      []Client
+	clientsKnown bool
+	clientsErr   string
 
 	// springs shared by every step
 	tabX, tabW spring
@@ -188,13 +170,6 @@ type model struct {
 	knobs     map[string]*spring
 	cur       int
 
-	// safety
-	safetyCur     int
-	safety        [2]bool
-	safetyBase    [2]bool
-	settingsDirty [2]bool
-	safetyKnob    [2]spring
-
 	// apply (per-run progress and cumulative committed receipt notes)
 	apply               applyState
 	appliedApprovals    []applyNote
@@ -272,9 +247,6 @@ func newModel(be Backend, o options) *model {
 	m.installed = map[string]bool{}
 	m.disabled = map[string]bool{}
 	m.knobs = map[string]*spring{}
-	for i := range m.safetyKnob {
-		m.safetyKnob[i] = newSpring(13, 0.55)
-	}
 	for i := range m.orbit {
 		m.orbit[i] = newSpring(4.2, 0.92) // a calm breath, the feel of a harness connecting
 	}
@@ -331,12 +303,6 @@ type statusMsg struct {
 	err error
 }
 
-type settingsMsg struct {
-	seq int
-	v   Settings
-	err error
-}
-
 type clientsMsg struct {
 	v   ClientList
 	err error
@@ -383,22 +349,15 @@ func (m *model) loadStatus() tea.Cmd {
 	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Status(ctx); return statusMsg{seq, v, err} })
 }
 
-func (m *model) loadSettings() tea.Cmd {
-	m.settingsSeq++
-	m.settingsLoading = true
-	seq, be := m.settingsSeq, m.be
-	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Settings(ctx); return settingsMsg{seq, v, err} })
-}
-
 func (m *model) loadClients() tea.Cmd {
 	be := m.be
 	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Clients(ctx); return clientsMsg{v, err} })
 }
 
-// preflight looks at this PC while the Welcome screen plays. All three calls
-// are read-only.
+// preflight looks at this PC while the Welcome screen plays. Both calls are
+// read-only.
 func (m *model) preflight() tea.Cmd {
-	return tea.Batch(m.loadStatus(), m.loadSettings(), m.loadClients())
+	return tea.Batch(m.loadStatus(), m.loadClients())
 }
 
 // waitFor hands the next message from a running sign-in to Bubble Tea.
@@ -626,8 +585,6 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 
 	case statusMsg:
 		m.onStatus(msg)
-	case settingsMsg:
-		m.onSettings(msg)
 	case clientsMsg:
 		m.onClients(msg)
 
@@ -682,10 +639,6 @@ func (m *model) needsFrames() bool {
 		if !m.clientsKnown && m.clientsErr == "" {
 			return true
 		}
-	case stepSafety:
-		if m.settingsLoading || (!m.settingsKnown && m.settingsErr == "") {
-			return true
-		}
 	case stepApply:
 		if m.apply.phase == applyRunning || (m.apply.phase == applyDone && m.apply.notes == 0 && !m.noMotion) {
 			return true
@@ -711,9 +664,6 @@ func (m *model) allSprings() []*spring {
 		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock, &m.holeSpin, &m.nsSlide}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
-	}
-	for i := range m.safetyKnob {
-		out = append(out, &m.safetyKnob[i])
 	}
 	for i := range m.loomConn {
 		out = append(out, &m.loomConn[i])
@@ -908,30 +858,6 @@ func (m *model) onStatus(msg statusMsg) {
 		}
 	}
 	m.signPhase = signChoose
-}
-
-func (m *model) onSettings(msg settingsMsg) {
-	if msg.seq != m.settingsSeq {
-		return // ignore stale responses from an earlier refresh
-	}
-	m.settingsLoading = false
-	if msg.err != nil {
-		m.settingsKnown, m.settingsLive = false, false
-		m.settingsErr = msg.err.Error()
-		return
-	}
-	m.settingsKnown, m.settingsLive, m.settingsErr = true, msg.v.DaemonRunning, ""
-	// Positive UI polarity: safetyReads ON means external reads are allowed
-	// (RestrictReadsWorkspace == false).
-	m.safetyBase = [2]bool{msg.v.AllowOwnComputerActions, !msg.v.RestrictReadsWorkspace}
-	// Sync every switch the person has not explicitly flipped, even on Safety,
-	// so a late live baseline never turns an untouched switch into a diff.
-	for i := range m.safety {
-		if !m.settingsDirty[i] {
-			m.safety[i] = m.safetyBase[i]
-			m.safetyKnob[i].set(b2f(m.safety[i]))
-		}
-	}
 }
 
 func (m *model) onClients(msg clientsMsg) {
@@ -1169,11 +1095,7 @@ func (m *model) onSignDone(err error) tea.Cmd {
 	m.wire.target = 0.5
 	m.wireFill.target = 1
 	m.pops["signin"] = 1
-	// Signing in starts the background service, so any preflight defaults are
-	// now stale. Invalidate them and load the real live settings before Safety.
-	m.settingsKnown, m.settingsLive, m.settingsErr = false, false, ""
-	m.settingsDirty = [2]bool{}
-	return tea.Batch(m.loadStatus(), m.loadSettings())
+	return m.loadStatus()
 }
 
 type signMismatchError struct{ msg string }
@@ -1276,9 +1198,6 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	case stepTools:
 		return m.keyTools(k)
 
-	case stepSafety:
-		return m.keySafety(k)
-
 	case stepApply:
 		switch k {
 		case "enter":
@@ -1294,7 +1213,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		case "esc", "backspace":
 			if m.apply.phase != applyRunning {
-				m.goTo(stepSafety)
+				m.goTo(stepTools)
 			}
 		}
 
@@ -1441,40 +1360,9 @@ func (m *model) keyTools(k string) tea.Cmd {
 			toggle(c.ID, !all)
 		}
 	case "enter":
-		m.goTo(stepSafety)
-	case "esc", "backspace":
-		m.goTo(stepSignIn)
-	}
-	return nil
-}
-
-func (m *model) keySafety(k string) tea.Cmd {
-	n := len(m.safety)
-	switch k {
-	case "up", "k":
-		m.safetyCur = (m.safetyCur + n - 1) % n
-	case "down", "j", "tab":
-		m.safetyCur = (m.safetyCur + 1) % n
-	case "space", "x":
-		m.setSafety(m.safetyCur, !m.safety[m.safetyCur])
-	case "left", "h":
-		m.setSafety(m.safetyCur, false)
-	case "right", "l":
-		m.setSafety(m.safetyCur, true)
-	case "r":
-		if m.settingsErr != "" {
-			m.settingsErr = ""
-			return m.loadSettings()
-		}
-	case "enter":
-		if m.settingsLoading {
-			m.nudge()
-			m.say("Reading your settings...")
-			return nil
-		}
 		m.goTo(stepApply)
 	case "esc", "backspace":
-		m.goTo(stepTools)
+		m.goTo(stepSignIn)
 	}
 	return nil
 }
@@ -1484,21 +1372,6 @@ func b2f(b bool) float64 {
 		return 1
 	}
 	return 0
-}
-
-// setSafety flips a switch on screen only. Nothing is written until Apply.
-func (m *model) setSafety(i int, on bool) {
-	if !m.settingsKnown || m.settingsLoading {
-		m.nudge()
-		return
-	}
-	m.safety[i] = on
-	m.settingsDirty[i] = true
-	m.safetyKnob[i].target = b2f(on)
-	if m.noMotion {
-		m.safetyKnob[i].snap()
-	}
-	m.pops["safety"] = 1
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1539,9 +1412,7 @@ func (m *model) bindings() []key.Binding {
 			}
 			return []key.Binding{kb("esc", "back"), quit}
 		}
-		return []key.Binding{kb("↑/↓", "move"), kb("space", "switch"), kb("a", "all"), kb("enter", "continue"), kb("esc", "back"), quit}
-	case stepSafety:
-		return []key.Binding{kb("↑/↓", "move"), kb("space", "switch"), kb("enter", "apply"), kb("esc", "back"), quit}
+		return []key.Binding{kb("↑/↓", "move"), kb("space", "switch"), kb("a", "all"), kb("enter", "apply"), kb("esc", "back"), quit}
 	case stepApply:
 		switch m.apply.phase {
 		case applyDone:

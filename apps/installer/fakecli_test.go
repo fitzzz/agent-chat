@@ -34,8 +34,6 @@ type fakeState struct {
 	Running        bool                `json:"running"`
 	Server         string              `json:"server"`
 	Default        string              `json:"default"`
-	Own            bool                `json:"own"`
-	Reads          bool                `json:"reads"`
 	Clients        []fakeClient        `json:"clients"`
 	Setup          string              `json:"setup"`        // ok, error, hang, manual
 	Blocked        []string            `json:"blocked"`      // harnesses whose files are read-only
@@ -51,7 +49,6 @@ type fakeState struct {
 	PlanWarnings   map[string][]string `json:"plan_warnings,omitempty"`
 	PlanFixes      map[string]string   `json:"plan_fixes,omitempty"`
 	RestartNote    string              `json:"restart_note,omitempty"`
-	OwnRefused     bool                `json:"own_refused"` // the presence check is declined
 	LastPlan       string              `json:"last_plan"`
 }
 
@@ -99,8 +96,8 @@ func saveFake(dir string, s fakeState) {
 }
 
 // stdinKind says what the fake was handed on stdin: the installer must pass
-// its own terminal to sign-in and settings, a pipe to clients apply, and
-// nothing to the read-only commands.
+// its own terminal to sign-in, a pipe to clients apply, and nothing to the
+// read-only commands.
 func stdinKind() string {
 	st, err := os.Stdin.Stat()
 	if err != nil {
@@ -178,31 +175,6 @@ func fakeCLI(dir string, args []string) int {
 			"server_url": server, "default_server_url": s.Default, "account": account,
 			"active_sessions": 0, "pending_holds": 0, "paused": false,
 		})
-
-	case cmd == "settings show --json":
-		return out(map[string]interface{}{
-			"contract_version": s.Contract, "daemon_running": s.Running,
-			"allow_own_computer_actions": s.Own, "restrict_reads_to_workspace": s.Reads,
-		})
-
-	case len(args) == 4 && args[0] == "settings" && args[1] == "own-computer-actions":
-		if stdinKind() == "null" || stdinKind() == "pipe" {
-			return fail(2, "`agentchat settings own-computer-actions` needs an interactive terminal: approvals and settings can't be scripted")
-		}
-		if s.OwnRefused && args[2] == "on" {
-			return fail(1, "user presence was not verified")
-		}
-		s.Own = args[2] == "on"
-		saveFake(dir, s)
-		return out(map[string]interface{}{"contract_version": s.Contract, "allow_own_computer_actions": s.Own})
-
-	case len(args) == 4 && args[0] == "settings" && args[1] == "workspace-only-reads":
-		if stdinKind() == "null" || stdinKind() == "pipe" {
-			return fail(2, "`agentchat settings workspace-only-reads` needs an interactive terminal: approvals and settings can't be scripted")
-		}
-		s.Reads = args[2] == "on"
-		saveFake(dir, s)
-		return out(map[string]interface{}{"contract_version": s.Contract, "restrict_reads_to_workspace": s.Reads})
 
 	case cmd == "clients list --json":
 		var clients []map[string]interface{}
@@ -499,8 +471,7 @@ func (f *fake) calls() []string {
 func (f *fake) mutating() []string {
 	var out []string
 	for _, c := range f.calls() {
-		if strings.HasPrefix(c, "setup") || strings.HasPrefix(c, "clients apply") ||
-			strings.HasPrefix(c, "settings own-computer-actions") || strings.HasPrefix(c, "settings workspace-only-reads") {
+		if strings.HasPrefix(c, "setup") || strings.HasPrefix(c, "clients apply") {
 			out = append(out, c)
 		}
 	}

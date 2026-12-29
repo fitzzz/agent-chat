@@ -11,11 +11,12 @@ import (
 // Apply is the only step that changes this PC. It runs the real CLI, one
 // command at a time, in a fixed order:
 //
-//  1. agentchat clients plan + clients apply, when a harness was switched
-//  2. agentchat settings ..., for each safety switch that was changed
+//  1. Commit staged binaries & background service (on fresh consent-first installs)
+//  2. agentchat clients plan + clients apply, when a harness was switched
 //  3. agentchat doctor
 //
-// and then stops at 100% until the person presses enter.
+// and then stops at 100% until the person presses enter (or moves on to Go Live
+// cleanly when there are no notes).
 
 const (
 	applyIdle = iota
@@ -46,10 +47,9 @@ type applyRow struct {
 type applyKind int
 
 const (
-	kindPlan applyKind = iota
+	kindInstall applyKind = iota
+	kindPlan
 	kindApply
-	kindOwn
-	kindReads
 	kindDoctor
 )
 
@@ -159,9 +159,23 @@ func (a *applyState) recordFailure(harness, msg, fix string) {
 	})
 }
 
+const codexHooksApprovalNote = "Approve the Codex hooks the next time you launch it."
+
+func normalizeApprovalNote(harness, msg string) string {
+	msg = oneLine(msg)
+	if msg == "" {
+		return ""
+	}
+	if strings.EqualFold(oneLine(harness), "codex") &&
+		strings.HasPrefix(strings.ToLower(msg), "codex prompts once on next launch") {
+		return codexHooksApprovalNote
+	}
+	return msg
+}
+
 // recordApproval stores a non-empty PlanEdit.notes instruction once.
 func (a *applyState) recordApproval(harness, msg string) {
-	msg = oneLine(msg)
+	msg = normalizeApprovalNote(harness, msg)
 	if msg == "" {
 		return
 	}
@@ -182,7 +196,6 @@ type applyMsg struct {
 	kind   applyKind
 	err    error
 	plan   Plan
-	value  bool
 	report DoctorReport
 }
 
@@ -190,24 +203,16 @@ type applyMsg struct {
 const minDwell = 20
 
 // writing reports whether an already-issued command is currently changing files
-// or settings. Pending steps that have not started yet can stop immediately.
+// or installing binaries. Pending steps that have not started yet can stop immediately.
 func (a *applyState) writing() bool {
 	if !a.inFlight || a.idx >= len(a.steps) {
 		return false
 	}
 	switch a.steps[a.idx].kind {
-	case kindApply, kindOwn, kindReads:
+	case kindInstall, kindApply:
 		return true
 	}
 	return false
-}
-
-// stateWord is the word shown beside a setting.
-func stateWord(on bool) string {
-	if on {
-		return "On"
-	}
-	return "Off"
 }
 
 func cmdline(args ...string) string { return brandCLI + " " + strings.Join(args, " ") }
@@ -220,6 +225,10 @@ func (m *model) startApply() {
 	m.quitting = false
 	m.progress.set(0)
 
+	if m.be.NeedsInstall() {
+		a.steps = append(a.steps, applyStep{kindInstall, "install"})
+		a.rows = append(a.rows, applyRow{key: "install", label: "Installing " + brandName})
+	}
 	if len(a.enable)+len(a.disable) == 0 {
 		a.rows = append(a.rows, applyRow{key: "harness", label: "Coding harnesses already up to date", state: rowOK})
 	} else {
@@ -231,16 +240,6 @@ func (m *model) startApply() {
 		}
 		for _, id := range a.disable {
 			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id), detail: "disconnect"})
-		}
-	}
-	if m.settingsKnown && !m.settingsLoading {
-		if m.settingsDirty[safetyOwn] && m.safety[safetyOwn] != m.safetyBase[safetyOwn] {
-			a.steps = append(a.steps, applyStep{kindOwn, cmdline("settings", "own-computer-actions", onOff(m.safety[safetyOwn]))})
-			a.rows = append(a.rows, applyRow{key: "own", label: safetyTitles[safetyOwn], detail: stateWord(m.safety[safetyOwn])})
-		}
-		if m.settingsDirty[safetyReads] && m.safety[safetyReads] != m.safetyBase[safetyReads] {
-			a.steps = append(a.steps, applyStep{kindReads, cmdline("settings", "workspace-only-reads", onOff(!m.safety[safetyReads]))})
-			a.rows = append(a.rows, applyRow{key: "reads", label: safetyTitles[safetyReads], detail: stateWord(m.safety[safetyReads])})
 		}
 	}
 	a.steps = append(a.steps, applyStep{kindDoctor, cmdline("doctor")})
@@ -256,6 +255,13 @@ func (m *model) runStep() tea.Cmd {
 	st := a.steps[a.idx]
 	a.dwell, a.result, a.inFlight = 0, nil, true
 	switch st.kind {
+	case kindInstall:
+		m.mutated = true
+		a.row("install").state = rowRunning
+		return m.call(func(ctx context.Context) tea.Msg {
+			err := be.Install(ctx)
+			return applyMsg{run: run, kind: kindInstall, err: err}
+		})
 	case kindPlan:
 		a.setHarnessRows(rowRunning)
 		enable, disable := a.enable, a.disable
@@ -270,25 +276,6 @@ func (m *model) runStep() tea.Cmd {
 		return m.call(func(ctx context.Context) tea.Msg {
 			_, err := be.Apply(ctx, plan)
 			return applyMsg{run: run, kind: kindApply, err: err}
-		})
-	case kindOwn:
-		m.mutated = true
-		a.row("own").state = rowRunning
-		on := m.safety[safetyOwn]
-		if on {
-			m.say("Confirm on this PC if it asks.")
-		}
-		return m.call(func(ctx context.Context) tea.Msg {
-			v, err := be.SetOwnComputerActions(ctx, on)
-			return applyMsg{run: run, kind: kindOwn, err: err, value: v}
-		})
-	case kindReads:
-		m.mutated = true
-		a.row("reads").state = rowRunning
-		restrict := !m.safety[safetyReads]
-		return m.call(func(ctx context.Context) tea.Msg {
-			v, err := be.SetWorkspaceOnlyReads(ctx, restrict)
-			return applyMsg{run: run, kind: kindReads, err: err, value: !v}
 		})
 	default:
 		a.row("service").state = rowRunning
@@ -423,6 +410,15 @@ func (m *model) finishStep(res applyMsg) {
 	a := &m.apply
 	a.inFlight = false
 	switch res.kind {
+	case kindInstall:
+		if res.err != nil {
+			m.failApply(res.err.Error())
+			return
+		}
+		a.row("install").state = rowOK
+		m.pops["task:install"] = 1
+		m.next()
+
 	case kindPlan:
 		if res.err != nil {
 			m.failApply(res.err.Error())
@@ -561,28 +557,6 @@ func (m *model) finishStep(res applyMsg) {
 		}
 		m.next()
 
-	case kindOwn, kindReads:
-		i, key := safetyOwn, "own"
-		if res.kind == kindReads {
-			i, key = safetyReads, "reads"
-		}
-		m.settingsDirty[i] = false
-		r := a.row(key)
-		if res.err != nil {
-			// Not fatal: the setting stays as it was, and the refusal is kept
-			// for the exit receipt so it is never hidden.
-			r.state, r.detail = rowWarn, "not changed: "+res.err.Error()
-			a.recordWarning("", safetyTitles[i]+" was not changed: "+res.err.Error(), "")
-			m.safety[i] = m.safetyBase[i]
-			m.safetyKnob[i].target = b2f(m.safety[i])
-		} else {
-			r.state, r.detail = rowOK, stateWord(res.value)
-			m.safety[i], m.safetyBase[i] = res.value, res.value
-			m.safetyKnob[i].target = b2f(res.value)
-			m.pops["task:"+key] = 1
-		}
-		m.next()
-
 	case kindDoctor:
 		m.showDoctor(res)
 		m.next()
@@ -631,7 +605,7 @@ func (m *model) commitHarnesses() {
 // across Apply passes (deduped by harness and message).
 func (m *model) recordAppliedApproval(harness, msg string) {
 	harness = oneLine(harness)
-	msg = oneLine(msg)
+	msg = normalizeApprovalNote(harness, msg)
 	if msg == "" {
 		return
 	}
@@ -786,6 +760,11 @@ func (m *model) showDoctor(res applyMsg) {
 				continue
 			}
 			if f.Severity == "warn" {
+				// Keep the macOS owner-only file secret store diagnostic inside
+				// `agentchat doctor` only so a healthy setup finishes cleanly.
+				if f.Code == "secret_store" {
+					continue
+				}
 				a.recordWarning(f.Harness, f.Message, f.FixCommand)
 			}
 		}

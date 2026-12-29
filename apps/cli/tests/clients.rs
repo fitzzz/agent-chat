@@ -634,7 +634,7 @@ fn unix_agy_1_5_24_compat_and_stale_override_cleanup_preserve_symlink_siblings_a
     assert!(
         plan_doc["restart_note"]
             .as_str()
-            .is_some_and(|n| n.contains("Restart open sessions")),
+            .is_some_and(|n| n.contains("Restart open agent sessions")),
         "missing restart_note: {plan_doc}"
     );
     let mcp_edit = plan_doc["edits"]

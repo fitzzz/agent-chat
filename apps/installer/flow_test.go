@@ -174,14 +174,6 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	if m.selected["claude"] {
 		t.Fatal("space should switch the focused harness off")
 	}
-	press(m, "enter") // Safety
-	if m.step != stepSafety {
-		t.Fatal("expected the Safety step")
-	}
-	press(m, "down", "space") // turn off external reads (workspace-only reads on)
-	if m.safety[safetyReads] || f.called("settings workspace-only-reads") {
-		t.Fatal("a switch must change on screen only, with nothing written before Apply")
-	}
 	if got := f.mutating(); len(got) != 1 {
 		t.Fatalf("only sign-in may have run before Apply, got %v", got)
 	}
@@ -193,20 +185,13 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	}
 	wantCall(t, f, "clients plan --enable agy,codex,opencode,cursor --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
-	wantCall(t, f, "settings workspace-only-reads on --json\tstdin=handle")
 	wantCall(t, f, "doctor --json\tstdin=null")
-	if f.called("settings own-computer-actions") {
-		t.Fatal("an unchanged setting must not be written")
-	}
 	st := f.state()
 	for _, c := range st.Clients {
 		want := c.Detected && c.ID != "claude"
 		if c.Configured != want {
 			t.Errorf("%s configured=%v, want %v", c.ID, c.Configured, want)
 		}
-	}
-	if !st.Reads || st.Own {
-		t.Fatalf("safety settings on the CLI side: %+v", st)
 	}
 
 	// A clean finish rests at 100% (enter moves on at once; a moment later
@@ -242,9 +227,8 @@ func TestQuitBeforeApplyChangesNothing(t *testing.T) {
 	press(m, "enter")                  // Tools
 	press(m, "down", "space", "space") // fiddle
 	press(m, "down", "space")
-	press(m, "enter")          // Safety
-	press(m, "space", "enter") // flip a switch, open Apply ...
-	press(m, "esc")            // ... and back out before its first frame runs
+	press(m, "enter") // open Apply ...
+	press(m, "esc")   // ... and back out before its first frame runs
 	if !press(m, "q") {
 		t.Fatal("q should quit")
 	}
@@ -255,7 +239,7 @@ func TestQuitBeforeApplyChangesNothing(t *testing.T) {
 		t.Fatalf("the receipt would be wrong: mutated=%v completed=%v signedNow=%v", m.mutated, m.completed, m.signedNow)
 	}
 	for _, c := range f.calls() {
-		if !strings.HasPrefix(c, "status ") && !strings.HasPrefix(c, "settings show ") && !strings.HasPrefix(c, "clients list ") {
+		if !strings.HasPrefix(c, "status ") && !strings.HasPrefix(c, "clients list ") {
 			t.Errorf("only read-only commands may run before Apply, saw %q", c)
 		}
 	}
@@ -265,7 +249,6 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 	f := newFake(t, func(s *fakeState) {
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
 		s.Clients[0].Configured, s.Clients[2].Configured = true, true
-		s.Own = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
 	for _, c := range m.clients {
@@ -273,10 +256,7 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 			t.Errorf("a later run should pre-select what is connected: %s=%v", c.ID, m.selected[c.ID])
 		}
 	}
-	if !m.safety[safetyOwn] || !m.safety[safetyReads] {
-		t.Fatalf("the switches should show the live settings: %v", m.safety)
-	}
-	press(m, "enter", "enter", "enter", "enter") // straight through to Apply
+	press(m, "enter", "enter", "enter") // straight through to Apply
 	finishApply(t, m)
 	if got := f.mutating(); len(got) != 0 {
 		t.Fatalf("with nothing changed, Apply must write nothing: %v", got)
@@ -301,7 +281,7 @@ func TestDisconnectingAHarness(t *testing.T) {
 	press(m, "enter", "enter")                // Tools
 	press(m, "space")                         // Antigravity off
 	press(m, "down", "down", "down", "space") // OpenCode on
-	press(m, "enter", "enter")                // Safety, Apply
+	press(m, "enter")                         // Apply
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable opencode --disable agy --json\tstdin=null")
 	st := f.state()
@@ -424,7 +404,7 @@ func TestBlockedHarnessIsSetAsideNotFatal(t *testing.T) {
 		s.Blocked = []string{"cursor"}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("a blocked harness must not fail setup: %s", m.apply.failure)
@@ -453,7 +433,7 @@ func TestStalePlanIsPlannedAgain(t *testing.T) {
 		s.StaleOnce = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("one stale plan should be retried, got: %s", m.apply.failure)
@@ -481,34 +461,13 @@ func TestDoctorFailureShowsFixAndStillWaits(t *testing.T) {
 		s.DoctorFail = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	s := screen(m)
 	for _, want := range []string{"Setup finished, with a note", "✗ Background service", "connected to peers", "$ agentchat setup", "Press enter to continue"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("a failed check should show %q:\n%s", want, s)
 		}
-	}
-}
-
-func TestRefusedSettingStaysAsItWas(t *testing.T) {
-	f := newFake(t, func(s *fakeState) {
-		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
-		s.Clients[0].Configured = true
-		s.OwnRefused = true
-	})
-	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Safety
-	press(m, "space", "enter")          // own-computer actions on, Apply
-	finishApply(t, m)
-	if m.apply.phase != applyDone {
-		t.Fatal("a refused setting is a note, not a failure")
-	}
-	if m.safety[safetyOwn] || f.state().Own {
-		t.Fatal("a refused setting must read Off again")
-	}
-	if s := screen(m); !strings.Contains(s, "! Allow agents to run actions I request from other PCs") {
-		t.Fatalf("the refused setting should be flagged:\n%s", s)
 	}
 }
 
@@ -551,7 +510,7 @@ func TestDemoBackendJourneyTouchesNothing(t *testing.T) {
 	if m.signPhase != signDone {
 		t.Fatalf("demo sign-in should finish, phase %d", m.signPhase)
 	}
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	if m.step != stepReady {
@@ -576,14 +535,14 @@ func TestPreflightFailureIsShownWithRetry(t *testing.T) {
 	st.Contract = 1
 	saveFake(f.dir, st)
 	press(m, "enter")
-	if m.signPhase != signChoose || !m.clientsKnown || !m.settingsKnown {
+	if m.signPhase != signChoose || !m.clientsKnown {
 		t.Fatalf("retry should look at this PC again (phase %d)", m.signPhase)
 	}
 }
 
 func TestHarnessVersionWarningSurfacesOnApplyAndDedupesWithDoctor(t *testing.T) {
 	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions."
-	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	const restartMsg = "Restart open agent sessions to load Agent Chat."
 	f := newFake(t, func(s *fakeState) {
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
 		s.PlanWarnings = map[string][]string{"agy": {warnMsg}}
@@ -602,7 +561,7 @@ func TestHarnessVersionWarningSurfacesOnApplyAndDedupesWithDoctor(t *testing.T) 
 		}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("version warning must not fail setup: %s", m.apply.failure)
@@ -636,10 +595,138 @@ func TestPlanOnlyWarningWithoutDoctorWarningStillSurfaces(t *testing.T) {
 		s.PlanWarnings = map[string][]string{"claude": {warnMsg}}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	s := screen(m)
 	if !strings.Contains(s, "Setup finished, with a note") || !strings.Contains(s, "! Claude Code disableAllHooks") {
 		t.Fatalf("plan-only warning must never be swallowed:\n%s", s)
+	}
+}
+
+func TestMacOSSecretStoreWarningHiddenInInstaller(t *testing.T) {
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.DoctorWarnings = []Finding{{
+			OK:       true,
+			Severity: "warn",
+			Category: "daemon",
+			Code:     "secret_store",
+			Message:  "secret store: owner-only file store at /Users/fitz/.local/state/agent-chat/secrets (macOS Keychain pending Developer ID signing)",
+		}}
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+	press(m, "enter", "enter", "enter") // Welcome -> Sign in -> Tools -> Apply
+	finishApply(t, m)
+	if m.apply.phase != applyDone {
+		t.Fatalf("apply failed: %s", m.apply.failure)
+	}
+	if m.apply.notes != 0 || len(m.apply.warnings) != 0 {
+		t.Fatalf("macOS secret_store warning must not produce installer notes/warnings: notes=%d warnings=%+v", m.apply.notes, m.apply.warnings)
+	}
+	s := screen(m)
+	if !strings.Contains(s, "Setup complete") || strings.Contains(s, "Setup finished, with a note") {
+		t.Fatalf("healthy macOS install should show clean green Setup complete headline:\n%s", s)
+	}
+	if strings.Contains(strings.ToLower(s), "secret store") || strings.Contains(s, "Keychain") {
+		t.Fatalf("installer Apply screen must contain zero secret-store lines:\n%s", s)
+	}
+	// Clean finish auto-advances to Go Live with Ready headline.
+	frames(m, applyAutoFrames+2)
+	if m.step != stepReady {
+		t.Fatalf("expected clean macOS finish to auto-advance to Go Live, got step %d", m.step)
+	}
+	rec := strings.Join(receipt(m), "\n")
+	if strings.Contains(strings.ToLower(rec), "secret store") || strings.Contains(rec, "Keychain") {
+		t.Fatalf("exit receipt must contain zero secret-store lines:\n%s", rec)
+	}
+	if !strings.Contains(rec, "Agent Chat is ready on this PC") {
+		t.Fatalf("exit receipt should report Ready:\n%s", rec)
+	}
+}
+
+func TestCodexApprovalNoteUsesPlainEnglishCopy(t *testing.T) {
+	const verboseLegacy = "Codex prompts once on next launch to review newly added hooks; approve the Agent Chat hooks to enable live confinement and automatic standalone wake."
+	const wantNote = "Approve the Codex hooks the next time you launch it."
+	for _, rawNote := range []string{wantNote, verboseLegacy} {
+		f := newFake(t, func(s *fakeState) {
+			s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+			s.PlanNotes = map[string][]string{"codex": {rawNote}}
+		})
+		m := newTestModel(t, f.be, 120, 38, options{})
+		press(m, "enter", "enter", "enter")
+		finishApply(t, m)
+		s := screen(m)
+		if !strings.Contains(s, wantNote) {
+			t.Fatalf("Apply screen missing crisp Codex note %q (input %q):\n%s", wantNote, rawNote, s)
+		}
+		if strings.Contains(s, "live confinement") {
+			t.Fatalf("Apply screen should not show verbose legacy Codex note:\n%s", s)
+		}
+		press(m, "enter")
+		rec := strings.Join(strings.Fields(strings.Join(receipt(m), "\n")), " ")
+		if !strings.Contains(rec, wantNote) {
+			t.Fatalf("exit receipt missing crisp Codex note %q:\n%s", wantNote, rec)
+		}
+	}
+}
+
+func TestStagedConsentFirstInstallCommitsOnlyOnApply(t *testing.T) {
+	// Quitting on Welcome or Tools before Apply must NEVER run the commit script.
+	f1 := newFake(t, nil)
+	marker1 := filepath.Join(t.TempDir(), "committed")
+	commit1 := filepath.Join(t.TempDir(), "commit.sh")
+	if err := os.WriteFile(commit1, []byte("#!/bin/sh\necho 1 > '"+marker1+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f1.be.commitCmd = commit1
+	f1.be.installedBin = f1.be.bin
+
+	m1 := newTestModel(t, f1.be, 120, 38, options{})
+	press(m1, "enter", "enter", "enter") // Welcome -> Sign in (done) -> Tools
+	if m1.step != stepTools {
+		t.Fatalf("expected stepTools, got %d", m1.step)
+	}
+	if !press(m1, "q") {
+		t.Fatal("q should quit before Apply")
+	}
+	if _, err := os.Stat(marker1); err == nil {
+		t.Fatal("commit script must NOT run when quitting before Apply")
+	}
+
+	// Proceeding through Apply runs commit script FIRST, switches cliBackend.bin
+	// to installedBin, then wires harnesses and runs doctor.
+	f2 := newFake(t, nil)
+	tmp := t.TempDir()
+	marker2 := filepath.Join(tmp, "committed")
+	installedBin := filepath.Join(tmp, "installed-agentchat")
+	commit2 := filepath.Join(tmp, "commit.sh")
+	commitBody := "#!/bin/sh\nset -eu\ncp '" + f2.be.bin + "' '" + installedBin + "'\nchmod 0755 '" + installedBin + "'\necho 1 > '" + marker2 + "'\n"
+	if err := os.WriteFile(commit2, []byte(commitBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f2.be.commitCmd = commit2
+	f2.be.installedBin = installedBin
+
+	m2 := newTestModel(t, f2.be, 120, 38, options{})
+	press(m2, "enter", "enter") // Welcome -> Sign in -> done
+	if _, err := os.Stat(marker2); err == nil {
+		t.Fatal("commit script must NOT run before Apply")
+	}
+	press(m2, "enter", "enter") // Tools -> Apply
+	finishApply(t, m2)
+	if m2.apply.phase != applyDone {
+		t.Fatalf("staged apply failed: %s", m2.apply.failure)
+	}
+	if _, err := os.Stat(marker2); err != nil {
+		t.Fatalf("commit script did not run during Apply: %v", err)
+	}
+	if f2.be.currentBin() != installedBin {
+		t.Fatalf("cliBackend did not switch to installedBin %q, got %q", installedBin, f2.be.currentBin())
+	}
+	if f2.be.NeedsInstall() {
+		t.Fatal("NeedsInstall() must be false after commit succeeds")
+	}
+	if s := screen(m2); !strings.Contains(s, "✓ Installing Agent Chat") || !strings.Contains(s, "Setup complete") {
+		t.Fatalf("staged Apply screen missing install row or completion:\n%s", s)
 	}
 }

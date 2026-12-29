@@ -14,7 +14,7 @@ func readyModel(t *testing.T, w, h int, o options) *model {
 	t.Helper()
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, w, h, o)
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	if m.step != stepReady {
@@ -339,7 +339,7 @@ func TestGoLiveEntersCalmly(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 120, 38, options{})
 	m.backdrop = backdropOff
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	s := screen(m)
@@ -455,7 +455,7 @@ func TestReadyShowsGuideAndAlphabeticalInstalledHarnesses(t *testing.T) {
 		}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{noMotion: true})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	s := screen(m)

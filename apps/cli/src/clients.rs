@@ -1090,13 +1090,32 @@ pub struct ClientPlanDocument {
     pub restart_note: Option<String>,
 }
 
-fn plan_restart_note(enabling: bool, edits: &[PlannedEdit]) -> Option<String> {
+fn paseo_detected(ctx: &ClientContext) -> bool {
+    if ctx.home.join(".paseo").is_dir() {
+        return true;
+    }
+    if ctx.probe_binaries {
+        if env_path("PASEO_HOME").is_some_and(|p| p.exists()) {
+            return true;
+        }
+        if which::which("paseo").is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn plan_restart_note(ctx: &ClientContext, enabling: bool, edits: &[PlannedEdit]) -> Option<String> {
     if enabling
         && edits
             .iter()
             .any(|e| e.blocked.is_none() && e.action != EditAction::Delete)
     {
-        Some("Restart open sessions (or Paseo daemon) to load Agent Chat.".to_string())
+        if paseo_detected(ctx) {
+            Some("Restart open agent sessions (or Paseo daemon) to load Agent Chat.".to_string())
+        } else {
+            Some("Restart open agent sessions to load Agent Chat.".to_string())
+        }
     } else {
         None
     }
@@ -2486,10 +2505,7 @@ fn upsert_hook_file(
     }
 
     if harness == "codex" {
-        notes.push(
-            "Codex prompts once on next launch to review newly added hooks; approve the Agent Chat hooks to enable live confinement and automatic standalone wake."
-                .to_string(),
-        );
+        notes.push("Approve the Codex hooks the next time you launch it.".to_string());
     }
 
     let snippet = manual_json_snippet(&["hooks"], &Value::Object(snippet_hooks));
@@ -3943,7 +3959,7 @@ pub fn run_client_setup(
                 Vec::new()
             },
             has_blocked: edits.iter().any(|e| e.blocked.is_some()),
-            restart_note: plan_restart_note(!opts.remove, &edits),
+            restart_note: plan_restart_note(ctx, !opts.remove, &edits),
             edits: edits.iter().map(PlannedEdit::summary).collect(),
         };
         let line = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
@@ -4360,7 +4376,7 @@ pub fn plan_clients_delta(
         enable: enable_set.iter().map(|h| h.slug().to_string()).collect(),
         disable: disable_set.iter().map(|h| h.slug().to_string()).collect(),
         has_blocked: edits.iter().any(|e| e.blocked.is_some()),
-        restart_note: plan_restart_note(!enable_set.is_empty(), &edits),
+        restart_note: plan_restart_note(ctx, !enable_set.is_empty(), &edits),
         edits: edits.iter().map(PlannedEdit::summary).collect(),
     };
     Ok((doc, edits))
@@ -5992,13 +6008,21 @@ mod tests {
         let (plan_doc, _) =
             plan_clients_delta(&ctx, &["agy".to_string()], &[], false, false).unwrap();
         assert_eq!(plan_doc.contract_version, CLIENTS_CONTRACT_VERSION);
-        assert!(
-            plan_doc
-                .restart_note
-                .as_deref()
-                .is_some_and(|n| n.contains("Restart open sessions")),
-            "expected restart_note in plan_doc: {plan_doc:?}"
+        assert_eq!(
+            plan_doc.restart_note.as_deref(),
+            Some("Restart open agent sessions to load Agent Chat."),
+            "expected plain restart_note without Paseo in plan_doc: {plan_doc:?}"
         );
+
+        // When ~/.paseo is present, restart_note includes the Paseo daemon hint.
+        std::fs::create_dir_all(ctx.home.join(".paseo")).unwrap();
+        let (paseo_plan_doc, _) =
+            plan_clients_delta(&ctx, &["agy".to_string()], &[], false, false).unwrap();
+        assert_eq!(
+            paseo_plan_doc.restart_note.as_deref(),
+            Some("Restart open agent sessions (or Paseo daemon) to load Agent Chat."),
+        );
+        std::fs::remove_dir_all(ctx.home.join(".paseo")).unwrap();
         assert!(!plan_doc.edits.is_empty());
         for edit in &plan_doc.edits {
             assert!(

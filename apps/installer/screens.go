@@ -432,65 +432,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 4 · Safety: the two real account-wide settings, and nothing else
-// ─────────────────────────────────────────────────────────────────────────────
-
-func (m *model) viewSafety(cw, bodyH int) block {
-	th := m.th
-	bw := min(cw, 66)
-	out := []string{center(th.title.Render("Safety"), bw), ""}
-
-	if m.settingsLoading || !m.settingsKnown {
-		body := center(m.spin()+" "+th.mute.Render("Reading your settings…"), bw)
-		if !m.settingsLoading && m.settingsErr != "" {
-			body = center(th.warn.Render(clip("Could not read your settings. Press r to try again.", bw)), bw)
-		}
-		return block{lines: append(out, body), w: bw}
-	}
-
-	for i, title := range safetyTitles {
-		focused := i == m.safetyCur
-		titleStyle := th.body
-		if focused {
-			titleStyle = th.strong
-		}
-		// The word and the switch always agree, and both flip with space.
-		state := th.mute.Render("Off")
-		if m.safety[i] {
-			state = th.gradientText(" On", true)
-		}
-		right := state + "  " + pill(th, m.safetyKnob[i].pos, true)
-		rightW := lipgloss.Width(right)
-		// Reserve space for the arrow (2), minimum gap (2), and state+pill so
-		// the On/Off label is never clipped at the minimum 60-column width.
-		avail := max(12, bw-4-rightW)
-		parts := []string{title}
-		if ansi.StringWidth(title) > avail {
-			parts = wrap(title, avail)
-		}
-		for idx, part := range parts {
-			var l string
-			if idx == 0 {
-				left := m.arrow(focused) + titleStyle.Render(part)
-				gap := max(2, bw-lipgloss.Width(left)-rightW)
-				l = left + strings.Repeat(" ", gap) + right
-			} else {
-				l = "  " + titleStyle.Render(part)
-			}
-			if focused {
-				l = shiftLine(l, int(math.Round(m.shake.pos)), bw)
-			}
-			out = append(out, l)
-		}
-		if i < len(safetyTitles)-1 {
-			out = append(out, "")
-		}
-	}
-	return block{lines: out, w: bw}
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 5 · Apply
+// 4 · Apply
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (m *model) viewApply(cw, bodyH int) block {

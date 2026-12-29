@@ -36,17 +36,19 @@ var (
 
 func main() {
 	var (
-		demo     = flag.Bool("demo", false, "rehearse setup without changing this PC")
-		cliPath  = flag.String("agentchat-bin", "", "path to the "+brandCLI+" binary")
-		server   = flag.String("server", "", "offer this self-hosted server on the Sign in step")
-		reduced  = flag.Bool("reduced-motion", false, "turn animations off")
-		noMotion = flag.Bool("no-motion", false, "same as --reduced-motion")
-		light    = flag.Bool("light", false, "use the light-terminal palette")
-		dark     = flag.Bool("dark", false, "use the dark-terminal palette")
-		plain    = flag.Bool("plain", false, "print what was found on this PC and exit")
-		showVer  = flag.Bool("version", false, "print the version")
-		backdrop = flag.String("backdrop", "auto", "the picture behind the pages: auto, wave, singularity, loom or matrix")
-		introF   = flag.String("intro", "spring", "the Welcome intro: spring (the sweep, then the wordmark on springs) or pulse")
+		demo          = flag.Bool("demo", false, "rehearse setup without changing this PC")
+		cliPath       = flag.String("agentchat-bin", "", "path to the "+brandCLI+" binary")
+		installCommit = flag.String("install-commit", "", "")
+		installedBin  = flag.String("installed-bin", "", "")
+		server        = flag.String("server", "", "offer this self-hosted server on the Sign in step")
+		reduced       = flag.Bool("reduced-motion", false, "turn animations off")
+		noMotion      = flag.Bool("no-motion", false, "same as --reduced-motion")
+		light         = flag.Bool("light", false, "use the light-terminal palette")
+		dark          = flag.Bool("dark", false, "use the dark-terminal palette")
+		plain         = flag.Bool("plain", false, "print what was found on this PC and exit")
+		showVer       = flag.Bool("version", false, "print the version")
+		backdrop      = flag.String("backdrop", "auto", "the picture behind the pages: auto, wave, singularity, loom or matrix")
+		introF        = flag.String("intro", "spring", "the Welcome intro: spring (the sweep, then the wordmark on springs) or pulse")
 	)
 	flag.Usage = usage
 	flag.Parse()
@@ -76,7 +78,28 @@ func main() {
 			printMissing(th, err)
 			os.Exit(1)
 		}
-		be = &cliBackend{bin: bin, tty: os.Stdin}
+		var commitPath, destBin string
+		if strings.TrimSpace(*installCommit) != "" {
+			absCommit, err := filepath.Abs(strings.TrimSpace(*installCommit))
+			if err != nil {
+				printMissing(th, fmt.Errorf("install commit path %s could not be resolved: %v", *installCommit, err))
+				os.Exit(1)
+			}
+			if err := checkExecutable(absCommit); err != nil {
+				printMissing(th, fmt.Errorf("install commit script at %s %v", *installCommit, err))
+				os.Exit(1)
+			}
+			commitPath = absCommit
+			if strings.TrimSpace(*installedBin) != "" {
+				absDest, err := filepath.Abs(strings.TrimSpace(*installedBin))
+				if err != nil {
+					printMissing(th, fmt.Errorf("installed binary path %s could not be resolved: %v", *installedBin, err))
+					os.Exit(1)
+				}
+				destBin = absDest
+			}
+		}
+		be = &cliBackend{bin: bin, installedBin: destBin, commitCmd: commitPath, tty: os.Stdin}
 	}
 
 	interactive := term.IsTerminal(os.Stdout.Fd()) && term.IsTerminal(os.Stdin.Fd())
@@ -295,9 +318,9 @@ func receiptLines(m *model) []string {
 				}
 			}
 		}
-	case !m.completed && m.signedNow:
+	case !m.completed && m.signedNow && !m.be.NeedsInstall():
 		p(shellRow(th, dot, "Closed", "Signed in. Nothing else was changed. Run it again any time."))
-	case !m.completed && m.serverSwitched:
+	case !m.completed && m.serverSwitched && !m.be.NeedsInstall():
 		p(shellRow(th, dot, "Closed", "Server changed; sign-in did not finish. Run again to sign in."))
 	case !m.completed:
 		p(shellRow(th, dot, "Closed", "Nothing was changed. Run it again any time."))

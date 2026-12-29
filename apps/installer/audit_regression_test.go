@@ -12,58 +12,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// IP-02: A late Safety refresh must never silently remove workspace-only read
-// protection, and stale preflight results must be ignored.
-func TestLateSafetyRefreshPreservesRestrictedReads(t *testing.T) {
-	f := newFake(t, func(s *fakeState) {
-		s.Running = false
-		s.SignedIn = false
-		s.Reads = true
-	})
-	m := newTestModel(t, f.be, 120, 38, options{})
-
-	// Simulate sign-in completing, which invalidates preflight defaults and
-	// launches a sequenced live settings refresh.
-	press(m, "enter")
-	m.signAttempted = true
-	m.signedNow = true
-	cmd := m.onSignDone(nil)
-	if m.settingsKnown || !m.settingsLoading {
-		t.Fatalf("onSignDone must invalidate preflight defaults and start loading live settings")
-	}
-	staleSeq := m.settingsSeq - 1
-
-	// Reach Safety before the live refresh arrives.
-	m.goTo(stepSafety)
-	if m.step != stepSafety {
-		t.Fatal("expected stepSafety")
-	}
-	// Enter must be blocked while live settings are still loading.
-	press(m, "enter")
-	if m.step != stepSafety {
-		t.Fatal("enter must not advance to Apply while live settings are still loading")
-	}
-	// A stale preflight response with older sequence must be ignored.
-	m.onSettings(settingsMsg{seq: staleSeq, v: Settings{ContractVersion: 1, DaemonRunning: false, RestrictReadsWorkspace: false}})
-	if m.settingsKnown {
-		t.Fatal("stale settings response must be ignored")
-	}
-	// Now deliver the live settings response (workspace-only reads = true -> UI switch = false).
-	pump(m, cmd)
-	if !m.settingsKnown || m.settingsLoading {
-		t.Fatalf("live settings should now be known")
-	}
-	if m.safety[safetyReads] {
-		t.Fatal("untouched external-reads switch must update to Off even when already on Safety")
-	}
-	// Applying without touching either switch must not call either setter.
-	press(m, "enter")
-	finishApply(t, m)
-	if f.called("settings workspace-only-reads") || f.called("settings own-computer-actions") {
-		t.Fatalf("untouched switches must never write settings, calls: %v", f.calls())
-	}
-}
-
 // IP-04: Managed server selection from a connected self-hosted PC must select
 // Agent Chat (cloud) and reject a wrong-server sign-in response.
 func TestManagedServerSelectionBothDirectionsAndValidation(t *testing.T) {
@@ -98,7 +46,7 @@ func TestPlanNotesSurfaceOnApplyAndReceipt(t *testing.T) {
 		s.PlanNotes = map[string][]string{"cursor": {note}}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if s := screen(m); !strings.Contains(s, "cursor-agent mcp enable agent-chat") {
 		t.Fatalf("Apply screen missing approval note:\n%s", s)
@@ -110,12 +58,11 @@ func TestPlanNotesSurfaceOnApplyAndReceipt(t *testing.T) {
 	}
 }
 
-// IP-06: Failed health checks (even > 3), refused safety changes, and zero
-// connected harnesses must remain visible in Ready and the exit receipt.
-func TestDegradedReadyAndReceiptPreserveFailuresAndRefusals(t *testing.T) {
+// IP-06: Failed health checks (even > 3) and zero connected harnesses must
+// remain visible in Ready and the exit receipt.
+func TestDegradedReadyAndReceiptPreserveFailures(t *testing.T) {
 	f := newFake(t, func(s *fakeState) {
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
-		s.OwnRefused = true
 		s.DoctorFailures = []Finding{
 			{OK: false, Severity: "fail", Category: "daemon", Code: "f1", Message: "daemon check 1 failed", FixCommand: "agentchat setup"},
 			{OK: false, Severity: "fail", Category: "client", Code: "f2", Message: "client check 2 failed", FixCommand: "agentchat doctor"},
@@ -124,8 +71,7 @@ func TestDegradedReadyAndReceiptPreserveFailuresAndRefusals(t *testing.T) {
 		}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Safety
-	press(m, "space", "enter")          // refuse own-computer-actions, Apply
+	press(m, "enter", "enter", "enter") // Tools -> Apply
 	finishApply(t, m)
 	press(m, "enter") // Ready
 
@@ -140,7 +86,6 @@ func TestDegradedReadyAndReceiptPreserveFailuresAndRefusals(t *testing.T) {
 		"Action",
 		"daemon check 1 failed",
 		"client check 4 failed",
-		"was not changed: user presence was not verified",
 	} {
 		if !strings.Contains(flatRec, want) {
 			t.Fatalf("receipt missing %q:\n%s", want, rec)
@@ -205,7 +150,7 @@ func TestApplyRetriesOnlyConfirmedStalePlanWhenNotQuitting(t *testing.T) {
 		s.ApplyBadJSON = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyFailed {
 		t.Fatalf("malformed apply reply must fail, got phase %d", m.apply.phase)
@@ -226,7 +171,7 @@ func TestApplyRetriesOnlyConfirmedStalePlanWhenNotQuitting(t *testing.T) {
 		s.ApplyError = "permission denied writing config"
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter", "enter")
+	press(m2, "enter", "enter", "enter")
 	finishApply(t, m2)
 	if m2.apply.phase != applyFailed || !strings.Contains(m2.apply.failure, "permission denied") {
 		t.Fatalf("permission error must fail with diagnostic, phase=%d err=%q", m2.apply.phase, m2.apply.failure)
@@ -257,23 +202,21 @@ func TestApplyRetriesOnlyConfirmedStalePlanWhenNotQuitting(t *testing.T) {
 }
 
 // IP-09: Esc in a shrunk window respects in-flight writes, and q during the
-// 14-frame initial dwell for a settings-only change stops before starting it.
-func TestSmallWindowEscWaitsForWriteAndEarlyQuitSkipsPendingSetting(t *testing.T) {
+// 14-frame initial dwell stops before issuing any mutating command.
+func TestSmallWindowEscWaitsForWriteAndEarlyQuitSkipsPendingApply(t *testing.T) {
 	f := newFake(t, func(s *fakeState) {
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
-		s.Clients[0].Configured = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Safety
-	press(m, "space", "enter")          // flip setting, enter Apply (not started yet)
+	press(m, "enter", "enter", "enter") // Tools -> Apply (not started yet)
 	if m.apply.writing() {
-		t.Fatal("pending settings step must not report writing() before it is issued")
+		t.Fatal("pending apply step must not report writing() before it is issued")
 	}
 	if !press(m, "q") {
 		t.Fatal("q during initial 14-frame dwell should quit immediately")
 	}
-	if f.called("settings own-computer-actions") {
-		t.Fatal("q before the step started must not issue the setter")
+	if f.called("clients apply") {
+		t.Fatal("q before the step started must not issue clients apply")
 	}
 
 	// Shrunk window Esc during an in-flight write must defer quit like normal q.
@@ -281,7 +224,7 @@ func TestSmallWindowEscWaitsForWriteAndEarlyQuitSkipsPendingSetting(t *testing.T
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter", "enter")
+	press(m2, "enter", "enter", "enter")
 	asked, quit := false, false
 	for i := 0; i < 2000 && !quit; i++ {
 		cmd := m2.handle(frameMsg(time.Time{}))
@@ -311,7 +254,7 @@ func TestDemoModeSimulatesClipboardAndAppliesInventory(t *testing.T) {
 		t.Fatal("demo mode must not emit clipboard commands")
 	}
 	press(m, "enter", "enter") // Sign in
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter")
 	finishApply(t, m)
 	list, err := d.Clients(context.Background())
 	if err != nil {
@@ -371,7 +314,7 @@ func TestBlockedHarnessIncludesCompanionSkipNote(t *testing.T) {
 		s.BlockedPaired = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	rec := strings.Join(receipt(m), "\n")
@@ -380,27 +323,6 @@ func TestBlockedHarnessIncludesCompanionSkipNote(t *testing.T) {
 		if !strings.Contains(flatRec, want) {
 			t.Fatalf("blocked receipt missing %q:\n%s", want, rec)
 		}
-	}
-}
-
-// IP-64: Minimum supported window (60x18) keeps Safety On/Off and pill visible.
-func TestSafetyVisibleAtMinimum60x18(t *testing.T) {
-	f := newFake(t, func(s *fakeState) {
-		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
-		s.Reads = true
-	})
-	m := newTestModel(t, f.be, minWidth, minHeight, options{noMotion: true})
-	press(m, "enter", "enter", "enter") // Safety
-	checkFrame(t, m, "60x18 safety initial")
-	s := screen(m)
-	if strings.Count(s, "Off") < 2 || strings.Count(s, "●━━━") < 2 {
-		t.Fatalf("60x18 Safety must show both Off labels and pills:\n%s", s)
-	}
-	press(m, "space") // flip first switch On
-	checkFrame(t, m, "60x18 safety toggled")
-	s = screen(m)
-	if !strings.Contains(s, "On") || !strings.Contains(s, "━━━●") {
-		t.Fatalf("60x18 Safety must show On label and pill after toggle:\n%s", s)
 	}
 }
 
@@ -528,8 +450,8 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 		t.Fatalf("untouched disabled inventory must have empty delta, got enable=%v disable=%v", en, dis)
 	}
 
-	// Walk straight through Tools -> Safety -> Apply without touching switches.
-	press(m, "enter", "enter", "enter", "enter")
+	// Walk straight through Tools -> Apply without touching switches.
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	if f.called("clients plan") || f.called("clients apply") {
 		t.Fatalf("untouched disabled Cursor/Codex must trigger zero edits, calls: %v", f.calls())
@@ -540,7 +462,7 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 	}
 
 	// Go back to Tools, toggle Codex ON, and Apply: Codex should now be enabled/repaired.
-	press(m, "esc", "esc") // Safety -> Tools
+	press(m, "esc") // Apply -> Tools
 	if m.step != stepTools {
 		t.Fatalf("expected stepTools, got %d", m.step)
 	}
@@ -549,7 +471,7 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 	if !m.selected["codex"] {
 		t.Fatal("expected codex to be selected after space")
 	}
-	press(m, "enter", "enter") // Safety -> Apply
+	press(m, "enter") // Tools -> Apply
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable codex --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
@@ -642,7 +564,7 @@ func TestClaudeChannelPreservedInPlanArgs(t *testing.T) {
 		s.Clients[1].ClaudeChannel = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable claude --claude-channel --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
@@ -790,7 +712,7 @@ func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *t
 		t.Fatalf("first apply failed: %s", m.apply.failure)
 	}
 
-	// Back out to Safety and Apply again with no harness changes.
+	// Back out to Tools and Apply again with no harness changes.
 	press(m, "esc", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
@@ -831,12 +753,12 @@ func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *t
 		s.RestartNote = restartNote
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter", "enter") // enable agy + cursor
+	press(m2, "enter", "enter", "enter") // enable agy + cursor
 	finishApply(t, m2)
 
 	m2.goTo(stepTools)
 	press(m2, "down", "space") // toggle cursor OFF, keep agy ON
-	press(m2, "enter", "enter")
+	press(m2, "enter")
 	finishApply(t, m2)
 	press(m2, "enter") // Ready
 	recAfterCursorOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")
@@ -849,7 +771,7 @@ func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *t
 
 	m2.goTo(stepTools)
 	press(m2, "up", "space") // toggle agy OFF too
-	press(m2, "enter", "enter")
+	press(m2, "enter")
 	finishApply(t, m2)
 	press(m2, "enter") // Ready
 	recAfterAllOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")

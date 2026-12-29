@@ -24,7 +24,7 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 // backdropStyle is which picture is behind the page. auto plays the wave on
-// Welcome, the singularity on Sign in, the loom on Tools, Safety and Apply,
+// Welcome, the singularity on Sign in, the loom on Tools and Apply,
 // and the rain on Go Live.
 type backdropStyle uint8
 

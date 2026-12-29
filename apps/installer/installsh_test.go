@@ -1601,3 +1601,447 @@ func TestMergeReleaseScript(t *testing.T) {
 		t.Fatalf("expected SHA-256 mismatch failure: %v\n%s", err, out)
 	}
 }
+
+// runScriptPTY executes a shell script with a real controlling terminal so
+// `[ -t 1 ]` and `/dev/tty` behave identically to an interactive terminal.
+func (e *shEnv) runScriptPTY(script string, args ...string) (string, error) {
+	e.t.Helper()
+	py := ""
+	for _, cand := range []string{"/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			py = cand
+			break
+		}
+	}
+	if py == "" {
+		var err error
+		py, err = exec.LookPath("python3")
+		if err != nil {
+			e.t.Skip("no python3 on this machine for PTY test")
+		}
+	}
+	helper := `import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh"] + sys.argv[1:])
+chunks = []
+while True:
+    r, _, _ = select.select([fd], [], [], 30.0)
+    if not r:
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+sys.stdout.buffer.write(b"".join(chunks))
+if os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+sys.exit(1)
+`
+	cmdArgs := append([]string{"-c", helper, script}, args...)
+	cmd := exec.Command(py, cmdArgs...)
+	cmd.Env = append([]string{
+		"HOME=" + e.home,
+		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(e.home, ".local", "share"),
+		"XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
+		"PATH=" + e.stubs + ":/usr/bin:/bin",
+		"NO_COLOR=1",
+	}, e.extra...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestConsentFirstParityBetweenInstallScripts(t *testing.T) {
+	extractFn := func(path, name string) string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, ok1 := strings.Cut(string(raw), "\n"+name+"() {\n")
+		body, _, ok2 := strings.Cut(rest, "\n}\n")
+		if !ok1 || !ok2 {
+			t.Fatalf("%s has no %s()", path, name)
+		}
+		return body
+	}
+	for _, fn := range []string{"stop_staged_daemon", "is_device_configured", "is_interactive_tty"} {
+		if extractFn(installScript, fn) != extractFn(hostedScript, fn) {
+			t.Errorf("%s() differs between packaging/install.sh and apps/server/resources/install/install.sh", fn)
+		}
+	}
+}
+
+func TestConsentFirstInteractiveFlow(t *testing.T) {
+	type scenario struct {
+		name string
+		mode string // "quit_welcome", "cancel_signin", "commit"
+	}
+	for _, sc := range []scenario{
+		{"quit_before_signin", "quit_welcome"},
+		{"cancel_during_signin_cleans_ephemeral_daemon", "cancel_signin"},
+		{"complete_signin_and_commit_install", "commit"},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			for _, kind := range []string{"packaging", "hosted"} {
+				t.Run(kind, func(t *testing.T) {
+					e := newShEnv(t)
+					e.bin = filepath.Join(e.home, ".local", "bin")
+					root := filepath.Dir(e.stubs)
+					markerLog := filepath.Join(root, "installer-args.log")
+					ephemeralPIDFile := filepath.Join(root, "ephemeral.pid")
+					commitDirFile := filepath.Join(root, "commit.dir")
+
+					// Stand-in agentchat-install that verifies it runs from a temp
+					// staging folder with ZERO writes to ~/.local/bin, optionally
+					// starts an ephemeral staged daemon, and either aborts or commits.
+					fakeInstaller := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" > '%s'
+agentchat_bin=""
+commit_script=""
+installed_bin=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --agentchat-bin) agentchat_bin="$2"; shift 2 ;;
+    --install-commit) commit_script="$2"; shift 2 ;;
+    --installed-bin) installed_bin="$2"; shift 2 ;;
+    --server) shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$commit_script" ] || { echo "missing --install-commit" >&2; exit 2; }
+[ -x "$commit_script" ] || { echo "commit script not executable" >&2; exit 2; }
+[ ! -e "$installed_bin" ] || { echo "installed binary already exists before consent!" >&2; exit 3; }
+dirname "$commit_script" > '%s'
+stage_dir=$(dirname "$agentchat_bin")
+mode='%s'
+if [ "$mode" = "quit_welcome" ]; then
+  exit 0
+fi
+# Simulate Sign-in spawning the ephemeral staged daemon and creating state/data dirs.
+mkdir -p "$XDG_STATE_HOME/agent-chat" "$XDG_DATA_HOME/agent-chat" "$XDG_CONFIG_HOME/agent-chat"
+echo "ephemeral" > "$XDG_STATE_HOME/agent-chat/ephemeral.marker"
+"$stage_dir/agentchatd" --ephemeral-test >/dev/null 2>&1 &
+echo "$!" > '%s'
+sleep 0.1
+if [ "$mode" = "cancel_signin" ]; then
+  exit 0
+fi
+# Commit mode: run the commit hook, then verify installed_bin now exists!
+"$commit_script"
+[ -x "$installed_bin" ] || { echo "installed binary missing after commit" >&2; exit 4; }
+exit 0
+`, markerLog, commitDirFile, sc.mode, ephemeralPIDFile)
+
+					fakeDaemon := "#!/bin/sh\nif [ \"$1\" = \"--ephemeral-test\" ]; then\n  sleep 60\n  exit 0\nfi\n" + e.daemonScript()
+
+					var out string
+					var err error
+					if kind == "packaging" {
+						e.archiveWith(map[string]string{
+							"agentchat-install": fakeInstaller,
+							"agentchatd":        fakeDaemon,
+						})
+						e.write(filepath.Join(e.release, "version.txt"), "0.148\n", 0o644)
+						out, err = e.runScriptPTY(installScript, "--releases", "file://"+e.release, "--server", "https://chat.acme.test")
+					} else {
+						if _, lookErr := exec.LookPath("curl"); lookErr != nil {
+							t.Skip("no curl on this machine")
+						}
+						e.archiveWith(map[string]string{
+							"agentchat-install": fakeInstaller,
+							"agentchatd":        fakeDaemon,
+						})
+						e.write(filepath.Join(e.release, "version.txt"), "0.148\n", 0o644)
+						srv := httptest.NewServer(http.FileServer(http.Dir(e.release)))
+						t.Cleanup(srv.Close)
+						hosted := e.renderHostedFor(srv.URL)
+						out, err = e.runScriptPTY(hosted)
+					}
+					if err != nil {
+						t.Fatalf("interactive %s (%s) failed: %v\n%s", kind, sc.mode, err, out)
+					}
+
+					// Temp staging dir must always be cleaned up after install.sh exits.
+					if stageTmpRaw, rerr := os.ReadFile(commitDirFile); rerr == nil {
+						stageTmp := strings.TrimSpace(string(stageTmpRaw))
+						if stageTmp != "" {
+							if _, serr := os.Stat(stageTmp); serr == nil {
+								t.Errorf("temp staging dir %s was not cleaned up", stageTmp)
+							}
+						}
+					}
+
+					if sc.mode == "quit_welcome" || sc.mode == "cancel_signin" {
+						// Machine must be 100% untouched!
+						if _, serr := os.Stat(e.bin); serr == nil {
+							t.Errorf("~/.local/bin must not exist when aborted (%s), found %v", sc.mode, e.installed())
+						}
+						for _, p := range []string{
+							filepath.Join(e.home, ".config", "systemd", "user", "agentchatd.service"),
+							filepath.Join(e.home, "Library", "LaunchAgents", "dev.agentchat.daemon.plist"),
+							filepath.Join(e.home, ".config", "agent-chat"),
+							filepath.Join(e.home, ".local", "state", "agent-chat"),
+							filepath.Join(e.home, ".local", "share", "agent-chat"),
+						} {
+							if _, serr := os.Stat(p); serr == nil {
+								t.Errorf("aborted install (%s) left behind %s", sc.mode, p)
+							}
+						}
+						if log := e.systemctlLog(); strings.Contains(log, "enable") || strings.Contains(log, "restart") || strings.Contains(log, "daemon-reload") {
+							t.Errorf("aborted install (%s) mutated systemd:\n%s", sc.mode, log)
+						}
+						if sc.mode == "cancel_signin" {
+							pidRaw, perr := os.ReadFile(ephemeralPIDFile)
+							if perr != nil {
+								t.Fatalf("expected ephemeral daemon PID file: %v", perr)
+							}
+							if pid := atoi(string(pidRaw)); pid != 0 && processAlive(pid) {
+								t.Fatalf("ephemeral staged daemon (pid %d) survived abort", pid)
+							}
+						}
+						return
+					}
+
+					// Commit mode: ephemeral daemon stopped, binaries + receipt + service installed!
+					pidRaw, perr := os.ReadFile(ephemeralPIDFile)
+					if perr != nil {
+						t.Fatalf("expected ephemeral daemon PID file: %v", perr)
+					}
+					if pid := atoi(string(pidRaw)); pid != 0 && processAlive(pid) {
+						t.Fatalf("ephemeral staged daemon (pid %d) should be stopped before persistent service starts", pid)
+					}
+					for _, b := range expectedInstallBins() {
+						if _, serr := os.Stat(filepath.Join(e.bin, b)); serr != nil {
+							t.Errorf("missing committed binary %s: %v", b, serr)
+						}
+					}
+					if kind == "hosted" {
+						if _, serr := os.Stat(filepath.Join(e.bin, "agentchat-update")); serr != nil {
+							t.Errorf("hosted commit missing agentchat-update wrapper: %v", serr)
+						}
+					}
+					r := e.receipt()
+					if r.BinDir != e.bin || len(r.Binaries) != len(expectedInstallBins()) {
+						t.Errorf("unexpected committed receipt: %+v", r)
+					}
+					if runtime.GOOS == "linux" {
+						if _, serr := os.Stat(filepath.Join(e.home, ".config", "systemd", "user", "agentchatd.service")); serr != nil {
+							t.Errorf("expected systemd unit after commit: %v", serr)
+						}
+						if log := e.systemctlLog(); !strings.Contains(log, "restart agentchatd.service") {
+							t.Errorf("expected systemctl restart after commit:\n%s", log)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestConsentFirstDarwinLaunchAgentNotWrittenBeforeCommit(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		name := "abort_leaves_mac_untouched"
+		if commit {
+			name = "commit_installs_launchagent"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, kind := range []string{"packaging", "hosted"} {
+				t.Run(kind, func(t *testing.T) {
+					e := newShEnv(t)
+					e.bin = filepath.Join(e.home, ".local", "bin")
+					root := filepath.Dir(e.stubs)
+					launchLog := filepath.Join(root, "launchctl.log")
+					launchStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + launchLog + "'\nexit 0\n"
+					e.darwinStubs("arm64", "1", "0", launchStub)
+
+					installerBody := "#!/bin/sh\nexit 0\n"
+					if commit {
+						installerBody = `#!/bin/sh
+set -eu
+commit_script=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-commit) commit_script="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+"$commit_script"
+`
+					}
+					e.buildTargetArchive("darwin", "aarch64", map[string]string{
+						"agentchat-install": installerBody,
+						"agentchatd":        e.daemonScript(),
+					}, true)
+					e.write(filepath.Join(e.release, "version.txt"), "0.148\n", 0o644)
+
+					var out string
+					var err error
+					if kind == "packaging" {
+						out, err = e.runScriptPTY(installScript, "--releases", "file://"+e.release, "--server", "https://chat.acme.test")
+					} else {
+						if _, lookErr := exec.LookPath("curl"); lookErr != nil {
+							t.Skip("no curl on this machine")
+						}
+						srv := httptest.NewServer(http.FileServer(http.Dir(e.release)))
+						t.Cleanup(srv.Close)
+						hosted := e.renderHostedFor(srv.URL)
+						out, err = e.runScriptPTY(hosted)
+					}
+					if err != nil {
+						t.Fatalf("darwin consent-first (%s/%v) failed: %v\n%s", kind, commit, err, out)
+					}
+
+					plistPath := filepath.Join(e.home, "Library", "LaunchAgents", "dev.agentchat.daemon.plist")
+					llogRaw, _ := os.ReadFile(launchLog)
+					llog := string(llogRaw)
+					if !commit {
+						if _, serr := os.Stat(plistPath); serr == nil {
+							t.Fatal("aborted macOS install must NOT create LaunchAgent plist")
+						}
+						if _, serr := os.Stat(e.bin); serr == nil {
+							t.Fatalf("aborted macOS install must NOT create ~/.local/bin, found %v", e.installed())
+						}
+						if strings.Contains(llog, "bootstrap") || strings.Contains(llog, "kickstart") {
+							t.Fatalf("aborted macOS install must NOT load LaunchAgent:\n%s", llog)
+						}
+						return
+					}
+
+					if _, serr := os.Stat(plistPath); serr != nil {
+						t.Fatalf("committed macOS install missing LaunchAgent plist: %v", serr)
+					}
+					for _, want := range []string{"bootstrap gui/501 " + plistPath, "kickstart -k gui/501/dev.agentchat.daemon"} {
+						if !strings.Contains(llog, want) {
+							t.Errorf("committed macOS install missing launchctl %q:\n%s", want, llog)
+						}
+					}
+					for _, b := range darwinInstallBins {
+						if _, serr := os.Stat(filepath.Join(e.bin, b)); serr != nil {
+							t.Errorf("missing committed macOS binary %s: %v", b, serr)
+						}
+					}
+					if _, serr := os.Stat(filepath.Join(e.bin, "agentchat-tray")); serr == nil {
+						t.Error("agentchat-tray must still be skipped on Day-1 macOS")
+					}
+					if r := e.receipt(); r.Supervisor != "launchd-user" {
+						t.Errorf("supervisor = %q, want launchd-user", r.Supervisor)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRerunOnUnconfiguredVsConfiguredInstall(t *testing.T) {
+	for _, kind := range []string{"packaging", "hosted"} {
+		t.Run(kind, func(t *testing.T) {
+			setupStubs := func(t *testing.T, connected bool) (*shEnv, string, string) {
+				t.Helper()
+				e := newShEnv(t)
+				e.bin = filepath.Join(e.home, ".local", "bin")
+				root := filepath.Dir(e.stubs)
+				instMarker := filepath.Join(root, "setup-launched")
+				statusJSON := `{"contract_version":1,"running":false,"connected":false,"server_url":null}`
+				if connected {
+					statusJSON = `{"contract_version":1,"running":true,"connected":true,"server_url":"https://chat.acme.test"}`
+				}
+				cliBody := "#!/bin/sh\nif [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '%s\\n' '" + statusJSON + "'\n  exit 0\nfi\necho cli \"$@\"\n"
+				instBody := "#!/bin/sh\necho \"$*\" > '" + instMarker + "'\nexit 0\n"
+				// Pre-install binaries (simulating --no-setup or an earlier install).
+				for _, b := range expectedInstallBins() {
+					body := "#!/bin/sh\necho old\n"
+					if b == "agentchat" {
+						body = cliBody
+					}
+					e.write(filepath.Join(e.bin, b), body, 0o755)
+				}
+				e.archiveWith(map[string]string{
+					"agentchat":         cliBody,
+					"agentchat-install": instBody,
+				})
+				e.write(filepath.Join(e.release, "version.txt"), "0.148\n", 0o644)
+				var script string
+				if kind == "packaging" {
+					script = installScript
+				} else {
+					if _, err := exec.LookPath("curl"); err != nil {
+						t.Skip("no curl on this machine")
+					}
+					srv := httptest.NewServer(http.FileServer(http.Dir(e.release)))
+					t.Cleanup(srv.Close)
+					script = e.renderHostedFor(srv.URL)
+				}
+				return e, script, instMarker
+			}
+
+			// 1. Unconfigured + TTY -> upgrades AND launches agentchat-install!
+			e1, script1, marker1 := setupStubs(t, false)
+			var args1 []string
+			if kind == "packaging" {
+				args1 = []string{"--releases", "file://" + e1.release, "--server", "https://chat.acme.test"}
+			}
+			out, err := e1.runScriptPTY(script1, args1...)
+			if err != nil {
+				t.Fatalf("unconfigured TTY re-run failed: %v\n%s", err, out)
+			}
+			if _, serr := os.Stat(marker1); serr != nil {
+				t.Fatalf("unconfigured TTY re-run MUST launch agentchat-install instead of silently exiting:\n%s", out)
+			}
+
+			// 2. Unconfigured + non-TTY -> upgrades AND prints Next step setup command!
+			e2, script2, marker2 := setupStubs(t, false)
+			var args2 []string
+			if kind == "packaging" {
+				args2 = []string{"--releases", "file://" + e2.release, "--server", "https://chat.acme.test"}
+			}
+			out, err = e2.runScript(script2, args2...)
+			if err != nil {
+				t.Fatalf("unconfigured non-TTY re-run failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "Run this in a terminal window to finish setup:") {
+				t.Fatalf("unconfigured non-TTY re-run must print exact setup command:\n%s", out)
+			}
+			if _, serr := os.Stat(marker2); serr == nil {
+				t.Fatal("non-TTY re-run must not execute agentchat-install")
+			}
+
+			// 3. Unconfigured + --no-setup -> upgrades cleanly without launching setup!
+			e3, script3, marker3 := setupStubs(t, false)
+			args3 := []string{"--no-setup"}
+			if kind == "packaging" {
+				args3 = append([]string{"--releases", "file://" + e3.release}, args3...)
+			}
+			out, err = e3.runScriptPTY(script3, args3...)
+			if err != nil {
+				t.Fatalf("unconfigured --no-setup re-run failed: %v\n%s", err, out)
+			}
+			if _, serr := os.Stat(marker3); serr == nil {
+				t.Fatal("--no-setup must never launch agentchat-install")
+			}
+
+			// 4. Configured/signed-in + TTY -> upgrades smoothly WITHOUT launching setup!
+			e4, script4, marker4 := setupStubs(t, true)
+			var args4 []string
+			if kind == "packaging" {
+				args4 = []string{"--releases", "file://" + e4.release, "--server", "https://chat.acme.test"}
+			}
+			out, err = e4.runScriptPTY(script4, args4...)
+			if err != nil {
+				t.Fatalf("configured TTY re-run failed: %v\n%s", err, out)
+			}
+			if _, serr := os.Stat(marker4); serr == nil {
+				t.Fatalf("configured TTY re-run must NOT reopen agentchat-install:\n%s", out)
+			}
+			if !strings.Contains(out, "Updated") {
+				t.Errorf("configured TTY re-run should print Updated summary:\n%s", out)
+			}
+		})
+	}
+}

@@ -46,41 +46,6 @@ func TestStatusStoppedAndSignedIn(t *testing.T) {
 	}
 }
 
-func TestSettingsShowAndSetters(t *testing.T) {
-	f := newFake(t, func(s *fakeState) { s.Reads = true })
-	s, err := f.be.Settings(bg())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.AllowOwnComputerActions || !s.RestrictReadsWorkspace {
-		t.Fatalf("settings were not read from the CLI: %+v", s)
-	}
-	wantCall(t, f, "settings show --json\tstdin=null")
-
-	on, err := f.be.SetOwnComputerActions(bg(), true)
-	if err != nil || !on {
-		t.Fatalf("own-computer-actions on: %v %v", on, err)
-	}
-	off, err := f.be.SetWorkspaceOnlyReads(bg(), false)
-	if err != nil || off {
-		t.Fatalf("workspace-only-reads off: %v %v", off, err)
-	}
-	// Both setters must see the person's own terminal on stdin (Law L9).
-	wantCall(t, f, "settings own-computer-actions on --json\tstdin=handle")
-	wantCall(t, f, "settings workspace-only-reads off --json\tstdin=handle")
-	if st := f.state(); !st.Own || st.Reads {
-		t.Fatalf("the CLI did not record the settings: %+v", st)
-	}
-}
-
-func TestSetterRefusalIsReported(t *testing.T) {
-	f := newFake(t, func(s *fakeState) { s.OwnRefused = true })
-	_, err := f.be.SetOwnComputerActions(bg(), true)
-	if err == nil || err.Error() != "user presence was not verified" {
-		t.Fatalf("expected the CLI's own reason, got %v", err)
-	}
-}
-
 func TestClientsListDrivesEverything(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.Clients[1].Configured = true })
 	l, err := f.be.Clients(bg())
@@ -346,7 +311,7 @@ func TestOneLineScrubsOutsideText(t *testing.T) {
 
 func TestPlanWarningsFixAndRestartNoteAreParsed(t *testing.T) {
 	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo; upgrade to >= 1.5.27."
-	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	const restartMsg = "Restart open agent sessions to load Agent Chat."
 	f := newFake(t, func(s *fakeState) {
 		s.PlanWarnings = map[string][]string{"agy": {warnMsg}}
 		s.PlanFixes = map[string]string{"agy": "agy update"}

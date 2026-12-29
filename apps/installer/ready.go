@@ -14,7 +14,7 @@ import (
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 6 · Ready
+// 5 · Ready
 //
 // Top to bottom: the headline, the three-step tracker, the looping
 // two-terminal miniature joined by the line messages travel on, and the Next

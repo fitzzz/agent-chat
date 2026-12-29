@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,20 +21,22 @@ import (
 // harness config files, formats or paths: it passes arguments, reads the
 // CLI's JSON, and nothing more.
 type cliBackend struct {
-	bin string
-	// tty is handed to the commands that must see the person's own terminal
-	// on stdin (sign-in and the safety settings). The CLI only checks that it
-	// is a real terminal; it never reads from it, so the installer keeps
-	// receiving every key.
+	mu           sync.Mutex
+	bin          string
+	installedBin string // path to switch to after commitCmd installs the binaries
+	commitCmd    string // optional staged install commit script from install.sh
+	committed    bool
+	// tty is handed to sign-in so it sees the person's own terminal on stdin.
+	// The CLI only checks that it is a real terminal; it never reads from it,
+	// so the installer keeps receiving every key.
 	tty *os.File
 }
 
 // How long each kind of call may take before it is stopped.
 const (
-	readTimeout    = 30 * time.Second // status, settings show, clients list
+	readTimeout    = 30 * time.Second // status, clients list
 	planTimeout    = 45 * time.Second // clients plan
-	applyTimeout   = 90 * time.Second // clients apply
-	settingTimeout = 3 * time.Minute  // a setting may wait for a local confirmation
+	applyTimeout   = 90 * time.Second // install commit, clients apply
 	doctorTimeout  = 60 * time.Second // doctor
 	setupTimeout   = 15 * time.Minute // sign-in waits for the browser
 	killGrace      = 2 * time.Second  // after an interrupt, before a hard stop
@@ -114,10 +117,61 @@ func (c *capped) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// command builds one child process that stops cleanly when ctx ends: first an
-// interrupt, then a hard stop if it has not gone within killGrace.
-func (b *cliBackend) command(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, b.bin, args...)
+func (b *cliBackend) currentBin() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bin
+}
+
+// NeedsInstall reports whether this run started from a staged download whose
+// binaries and background service have not been committed to this PC yet.
+func (b *cliBackend) NeedsInstall() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.commitCmd != "" && !b.committed
+}
+
+// Install executes the staged install commit helper prepared by install.sh
+// and switches subsequent CLI calls to the permanently installed binary.
+func (b *cliBackend) Install(ctx context.Context) error {
+	b.mu.Lock()
+	if b.commitCmd == "" || b.committed {
+		b.mu.Unlock()
+		return nil
+	}
+	commitCmd := b.commitCmd
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
+	defer cancel()
+	cmd := b.commandBin(ctx, commitCmd)
+	out := &capped{max: maxErrorBytes}
+	errOut := &capped{max: maxErrorBytes}
+	cmd.Stdout, cmd.Stderr = out, errOut
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctxError(ctx, []string{"install"})
+		}
+		detail := strings.TrimSpace(errOut.buf.String())
+		if detail == "" {
+			detail = strings.TrimSpace(out.buf.String())
+		}
+		return cliError([]string{"install"}, detail, err)
+	}
+
+	b.mu.Lock()
+	b.committed = true
+	if b.installedBin != "" {
+		b.bin = b.installedBin
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+// commandBin builds one child process that stops cleanly when ctx ends: first
+// an interrupt, then a hard stop if it has not gone within killGrace.
+func (b *cliBackend) commandBin(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Cancel = func() error {
 		if runtime.GOOS == "windows" {
 			return cmd.Process.Kill()
@@ -126,6 +180,10 @@ func (b *cliBackend) command(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	cmd.WaitDelay = killGrace
 	return cmd
+}
+
+func (b *cliBackend) command(ctx context.Context, args ...string) *exec.Cmd {
+	return b.commandBin(ctx, b.currentBin(), args...)
 }
 
 // run executes one command and returns what it printed. stdin is the
@@ -238,15 +296,6 @@ func (b *cliBackend) Status(ctx context.Context) (Status, error) {
 	return s, decode(brandCLI+" status", out, &s, &s.ContractVersion)
 }
 
-func (b *cliBackend) Settings(ctx context.Context) (Settings, error) {
-	var s Settings
-	out, err := b.run(ctx, readTimeout, false, nil, "settings", "show", "--json")
-	if err != nil {
-		return s, err
-	}
-	return s, decode(brandCLI+" settings", out, &s, &s.ContractVersion)
-}
-
 func (b *cliBackend) Clients(ctx context.Context) (ClientList, error) {
 	var l ClientList
 	out, err := b.run(ctx, readTimeout, false, nil, "clients", "list", "--json")
@@ -301,37 +350,6 @@ func (b *cliBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error) 
 		return r, err
 	}
 	return r, decode(brandCLI+" clients apply", out, &r, &r.ContractVersion)
-}
-
-func onOff(on bool) string {
-	if on {
-		return "on"
-	}
-	return "off"
-}
-
-func (b *cliBackend) SetOwnComputerActions(ctx context.Context, on bool) (bool, error) {
-	var r struct {
-		ContractVersion int  `json:"contract_version"`
-		Value           bool `json:"allow_own_computer_actions"`
-	}
-	out, err := b.run(ctx, settingTimeout, true, nil, "settings", "own-computer-actions", onOff(on), "--json")
-	if err != nil {
-		return false, err
-	}
-	return r.Value, decode(brandCLI+" settings", out, &r, &r.ContractVersion)
-}
-
-func (b *cliBackend) SetWorkspaceOnlyReads(ctx context.Context, on bool) (bool, error) {
-	var r struct {
-		ContractVersion int  `json:"contract_version"`
-		Value           bool `json:"restrict_reads_to_workspace"`
-	}
-	out, err := b.run(ctx, settingTimeout, true, nil, "settings", "workspace-only-reads", onOff(on), "--json")
-	if err != nil {
-		return false, err
-	}
-	return r.Value, decode(brandCLI+" settings", out, &r, &r.ContractVersion)
 }
 
 // Doctor exits non-zero when a check fails but still prints its report, so

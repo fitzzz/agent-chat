@@ -280,9 +280,6 @@ func TestBackdropNeverTouchesThePage(t *testing.T) {
 				frames(m, 30)
 				check("tools", false)
 				press(m, "enter")
-				frames(m, 30)
-				check("safety", true)
-				press(m, "enter")
 				finishApply(t, m)
 				check("apply", false)
 				press(m, "enter")
@@ -706,12 +703,12 @@ func TestSplicePreservesExactWidthWithDoubleWidthRobot(t *testing.T) {
 // expands or surges while dissolving into Matrix rain.
 func TestLoomFreezesOnApplyToGoLiveTransition(t *testing.T) {
 	m := newTestModel(t, newDemoBackend(), 148, 46, options{})
-	press(m, "enter", "enter", "enter", "enter", "enter") // Welcome -> Sign in -> done -> Tools -> Safety -> Apply
+	press(m, "enter", "enter", "enter", "enter") // Welcome -> Sign in -> done -> Tools -> Apply
 	for i := 0; i < 300 && m.step != stepApply; i++ {
 		frames(m, 1)
 		if m.step == stepSignIn && m.signPhase == signDone {
 			press(m, "enter")
-		} else if m.step == stepTools || m.step == stepSafety {
+		} else if m.step == stepTools {
 			press(m, "enter")
 		}
 	}
@@ -909,7 +906,7 @@ func TestSingularityFadesToBackgroundBeforeLoom(t *testing.T) {
 	}
 }
 
-// Changing page inside the Loom (Tools -> Safety -> Apply) breathes the orbit
+// Changing page inside the Loom (Tools -> Apply) breathes the orbit
 // to its new shape on springs, like a harness connecting, instead of snapping
 // it in one frame.
 func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
@@ -919,7 +916,7 @@ func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
 	_ = m.View()
 	frames(m, 120)
 	_ = m.View()
-	for _, next := range []step{stepSafety, stepApply} {
+	for _, next := range []step{stepApply} {
 		before := m.lastOrbit
 		press(m, "enter")
 		if m.step != next {
@@ -949,14 +946,6 @@ func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
 		}
 		if moved < 6 {
 			t.Fatalf("step %d: the orbit should be easing every frame, moved on %d of 8", next, moved)
-		}
-		if next == stepApply {
-			break // Apply auto-advances; easing has been shown
-		}
-		frames(m, 150)
-		_ = m.View()
-		if got := m.lastOrbit; math.Abs(got.rx-target.rx) > 0.05 || math.Abs(got.ry-target.ry) > 0.05 {
-			t.Fatalf("step %d: the orbit should settle at %+v, got %+v", next, target, got)
 		}
 	}
 	// With motion off the orbit is simply at each page's shape.

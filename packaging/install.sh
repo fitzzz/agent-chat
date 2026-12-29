@@ -104,14 +104,36 @@ LOCK_DIR=""
 LOCK_OWNED=0
 PRESERVE_ROLLBACK=0
 INSTALLED=0
+CONSENT_DEFERRED=0
+HAD_STATE=1
+HAD_DATA=1
+HAD_CONFIG=1
+STAGED=""
+STATE_DIR=""
+DATA_DIR=""
+CONFIG_DIR=""
 cleanup() {
+  if [ "$CONSENT_DEFERRED" -eq 1 ] && [ -n "$TMP" ] && [ ! -f "$TMP/committed" ]; then
+    if [ -n "$STAGED" ]; then
+      stop_staged_daemon "$STAGED/agentchatd"
+    fi
+    if [ "$HAD_STATE" -eq 0 ] && [ -n "$STATE_DIR" ] && [ -e "$STATE_DIR" ]; then
+      rm -rf "$STATE_DIR" 2>/dev/null || true
+    fi
+    if [ "$HAD_DATA" -eq 0 ] && [ -n "$DATA_DIR" ] && [ -e "$DATA_DIR" ]; then
+      rm -rf "$DATA_DIR" 2>/dev/null || true
+    fi
+    if [ "$HAD_CONFIG" -eq 0 ] && [ -n "$CONFIG_DIR" ] && [ -e "$CONFIG_DIR" ]; then
+      rm -rf "$CONFIG_DIR" 2>/dev/null || true
+    fi
+  fi
   if [ "$LOCK_OWNED" -eq 1 ] && [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
     LOCK_OWNED=0
     rmdir "$LOCK_DIR" 2>/dev/null || true
   fi
   if [ -n "$TMP" ] && [ -d "$TMP" ]; then
     if [ "$PRESERVE_ROLLBACK" -eq 1 ] && [ -d "$TMP/rollback" ]; then
-      rm -rf "$TMP/unpack" "$TMP/staged" "$TMP/SHA256SUMS" "$TMP/version.txt" "$TMP/update.stdout" "$TMP/update.stderr" 2>/dev/null || true
+      rm -rf "$TMP/unpack" "$TMP/staged" "$TMP/meta" "$TMP/SHA256SUMS" "$TMP/version.txt" "$TMP/update.stdout" "$TMP/update.stderr" 2>/dev/null || true
     else
       rm -rf "$TMP"
     fi
@@ -299,14 +321,30 @@ canon_path() {
   p="$1"
   if [ -d "$p" ]; then
     (CDPATH= cd -- "$p" && pwd)
-  else
-    parent=$(dirname -- "$p")
-    base=$(basename -- "$p")
-    if [ -d "$parent" ]; then
-      printf '%s/%s\n' "$(CDPATH= cd -- "$parent" && pwd)" "$base"
+    return 0
+  fi
+  tail=""
+  cur="$p"
+  while [ "$cur" != "/" ] && [ "$cur" != "." ] && [ ! -d "$cur" ]; do
+    b=$(basename -- "$cur")
+    if [ -n "$tail" ]; then
+      tail="$b/$tail"
     else
-      printf '%s\n' "$p"
+      tail="$b"
     fi
+    cur=$(dirname -- "$cur")
+  done
+  if [ -d "$cur" ]; then
+    base=$(CDPATH= cd -- "$cur" && pwd)
+    if [ "$base" = "/" ]; then
+      printf '/%s\n' "$tail"
+    elif [ -n "$tail" ]; then
+      printf '%s/%s\n' "$base" "$tail"
+    else
+      printf '%s\n' "$base"
+    fi
+  else
+    printf '%s\n' "$p"
   fi
 }
 
@@ -425,16 +463,19 @@ JS
 # host-profile.json describes the computer, so profiles share it.
 choose_instance_dirs() {
   CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-chat"
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/agent-chat"
   LIVE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
   if [ -n "${AGENTCHAT_HOME:-}" ]; then
     case "$AGENTCHAT_HOME/" in */../*) return 1 ;; /*) ;; *) return 1 ;; esac
     instance_root="${AGENTCHAT_HOME%/}"
     case "$instance_root" in */agent-chat) ;; *) instance_root="$instance_root/agent-chat" ;; esac
     CONFIG_DIR="$instance_root/config"
+    DATA_DIR="$instance_root/data"
     LIVE_STATE_DIR="$instance_root/state"
   fi
   if [ -n "${AGENTCHAT_PROFILE:-}" ]; then
     case "$AGENTCHAT_PROFILE" in *[!a-z0-9_-]*|[!a-z0-9]*) return 1 ;; esac
+    DATA_DIR="$DATA_DIR/profiles/$AGENTCHAT_PROFILE"
     LIVE_STATE_DIR="$LIVE_STATE_DIR/profiles/$AGENTCHAT_PROFILE"
   fi
 }
@@ -560,6 +601,192 @@ daemon_listens() {
     sleep 0.1 2>/dev/null || sleep 1
   done
   return 1
+}
+
+# Stop an ephemeral daemon started from the temporary staging folder. Matches
+# only the exact unique staging binary path so no unrelated process is touched.
+stop_staged_daemon() {
+  target_bin="$1"
+  [ -n "$target_bin" ] || return 0
+  pids=$(ps -eo pid=,args= 2>/dev/null | awk -v bin="$target_bin" -v self="$$" '
+    {
+      pid = $1
+      if (pid == self) next
+      $1 = ""
+      sub(/^[ \t]+/, "")
+      if (index(" " $0 " ", " " bin " ") > 0) print pid
+    }
+  ' || true)
+  [ -n "$pids" ] || return 0
+  for p in $pids; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  tries=0
+  while [ "$tries" -lt 30 ]; do
+    alive=0
+    for p in $pids; do
+      if kill -0 "$p" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    [ "$alive" -eq 0 ] && return 0
+    tries=$(( tries + 1 ))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  for p in $pids; do
+    kill -KILL "$p" 2>/dev/null || true
+  done
+}
+
+# Read-only check for whether this device is already signed in / configured.
+# Returns 0 when configured (or when a legacy/stub CLI emits non-JSON output)
+# and 1 when the CLI explicitly reports an unconfigured device.
+is_device_configured() {
+  cli_bin="$1"
+  [ -x "$cli_bin" ] || return 1
+  st_json=$("$cli_bin" status --json 2>/dev/null || true)
+  case "$st_json" in
+    *'"contract_version"'*) ;;
+    *) return 0 ;;
+  esac
+  if printf '%s' "$st_json" | awk '{ s = s $0 } END { gsub(/[ \t\r\n]+/, "", s); exit((s ~ /"connected":true/ && s ~ /"server_url":"[^"]+"/) ? 0 : 1) }'; then
+    return 0
+  fi
+  if printf '%s' "$st_json" | awk '{ s = s $0 } END { gsub(/[ \t\r\n]+/, "", s); exit((s ~ /"running":true/) ? 0 : 1) }'; then
+    return 1
+  fi
+  if [ -f "$DATA_DIR/store.db" ] && [ -f "$STATE_DIR/server_url" ]; then
+    return 0
+  fi
+  return 1
+}
+
+is_interactive_tty() {
+  [ -t 1 ] && (exec </dev/tty) 2>/dev/null
+}
+
+print_path_hint() {
+  case ":$PATH:" in
+    *":$BIN_DIR:"*)
+      active_cli=$(command -v agentchat 2>/dev/null || true)
+      if [ -n "$active_cli" ] && [ "$active_cli" != "$BIN_DIR/agentchat" ]; then
+        warn "PATH" "$active_cli appears before $BIN_DIR/agentchat on PATH."
+        more "Put $BIN_DIR earlier in PATH so the newly installed CLI is used."
+      fi
+      ;;
+    *)
+      if [ "$os" = "darwin" ]; then
+        if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
+          warn "PATH" "Add ~/.local/bin to your zsh PATH: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+        else
+          warn "PATH" "Add $BIN_DIR to your zsh PATH: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+        fi
+      else
+        warn "PATH" "Add $BIN_DIR to your PATH."
+      fi
+      ;;
+  esac
+}
+
+stage_linux_units() {
+  out_dir="$1"
+  mkdir -p "$out_dir"
+  EXEC_DAEMON=$(systemd_escape_arg "$BIN_DIR/agentchatd")
+  EXEC_TRAY=$(systemd_escape_arg "$BIN_DIR/agentchat-tray")
+  EXEC_CLI=$(desktop_escape_arg "$BIN_DIR/agentchat")
+
+  cat > "$out_dir/agentchatd.service" <<UNIT_DAEMON
+[Unit]
+Description=Agent Chat daemon
+Documentation=https://github.com/agent-chat/agent-chat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$EXEC_DAEMON
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+UNIT_DAEMON
+
+  cat > "$out_dir/agentchat-tray.service" <<UNIT_TRAY
+[Unit]
+Description=Agent Chat tray
+PartOf=graphical-session.target
+After=graphical-session.target agentchatd.service
+Wants=agentchatd.service
+
+[Service]
+Type=simple
+ExecStart=$EXEC_TRAY
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+UNIT_TRAY
+
+  cat > "$out_dir/agentchat-url-handler.desktop" <<URL_HANDLER
+[Desktop Entry]
+Type=Application
+Name=Agent Chat
+Comment=Open Agent Chat share links
+Exec=$EXEC_CLI open-url %u
+Icon=agentchat-idle-symbolic
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/agentchat;
+Categories=Network;Chat;
+URL_HANDLER
+}
+
+stage_macos_plist() {
+  out_plist="$1"
+  XML_DAEMON=$(xml_escape "$BIN_DIR/agentchatd")
+  LAUNCHD_PATH=$(build_macos_launchd_path "$BIN_DIR")
+  XML_PATH=$(xml_escape "$LAUNCHD_PATH")
+  XML_LOG=$(xml_escape "$STATE_DIR/daemon.log")
+  cat > "$out_plist" <<PLIST_DAEMON
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.agentchat.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$XML_DAEMON</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>$XML_PATH</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>$XML_LOG</string>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>
+PLIST_DAEMON
 }
 
 validate_releases_url() {
@@ -814,6 +1041,335 @@ if [ "$os" = "darwin" ] && have xattr; then
 fi
 pause 0.3
 
+RECEIPT_ORIGIN=""
+RECEIPT_RELEASES=""
+if [ "$CHANNEL" = "script" ]; then
+  RECEIPT_RELEASES="$RELEASES"
+  case "$RELEASES" in
+    file://*) RECEIPT_ORIGIN="$RELEASES" ;;
+    *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
+  esac
+fi
+
+BIN_DIR=$(canon_path "$BIN_DIR")
+if [ "$ISOLATED_STATE" -eq 1 ]; then
+  STATE_DIR="$BIN_DIR/.agentchat-state"
+fi
+
+IS_UPGRADE=0
+if [ -x "$BIN_DIR/agentchat" ]; then
+  IS_UPGRADE=1
+fi
+
+# Fresh interactive installs stay consent-first: ZERO writes outside $TMP and
+# ZERO background services until the user signs in and commits in the TUI.
+if [ "$IS_UPGRADE" -eq 0 ] && [ "$SETUP" -eq 1 ] && [ "$MANAGED_HOST" -eq 0 ] && [ "$ISOLATED_STATE" -eq 0 ] && is_interactive_tty; then
+  CONSENT_DEFERRED=1
+  HAD_STATE=0; [ -e "$STATE_DIR" ] && HAD_STATE=1
+  HAD_DATA=0; [ -e "$DATA_DIR" ] && HAD_DATA=1
+  HAD_CONFIG=0; [ -e "$CONFIG_DIR" ] && HAD_CONFIG=1
+
+  META="$TMP/meta"
+  mkdir -p "$META"
+  chmod 0700 "$META"
+
+  COMMIT_SUPERVISOR=$(detect_supervisor)
+  if [ "$os" = "linux" ] && has_user_systemd; then
+    stage_linux_units "$META"
+  elif [ "$os" = "darwin" ] && [ "${AGENTCHAT_NO_LAUNCHD:-0}" != "1" ] && has_gui_launchd; then
+    stage_macos_plist "$META/dev.agentchat.daemon.plist"
+  fi
+
+  cat > "$TMP/commit-env.sh" <<COMMIT_ENV
+TMP=$(sh_quote "$TMP")
+STAGED=$(sh_quote "$STAGED")
+META=$(sh_quote "$META")
+BIN_DIR=$(sh_quote "$BIN_DIR")
+STATE_DIR=$(sh_quote "$STATE_DIR")
+OS_KIND=$(sh_quote "$os")
+REQUIRED=$(sh_quote "$REQUIRED")
+OPTIONAL=$(sh_quote "$OPTIONAL")
+CHANNEL=$(sh_quote "$CHANNEL")
+SERVER=$(sh_quote "$SERVER")
+RECEIPT_RELEASES=$(sh_quote "$RECEIPT_RELEASES")
+RECEIPT_ORIGIN=$(sh_quote "$RECEIPT_ORIGIN")
+VERSION_STR=$(sh_quote "$VERSION_STR")
+ARCHIVE_SHA=$(sh_quote "$ARCHIVE_SHA")
+SUPERVISOR=$(sh_quote "$COMMIT_SUPERVISOR")
+CUSTOM_BIN_DIR=$(sh_quote "$CUSTOM_BIN_DIR")
+COMMIT_ENV
+  chmod 0600 "$TMP/commit-env.sh"
+
+  cat > "$TMP/commit-install.sh" <<'COMMIT_SCRIPT'
+#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$SCRIPT_DIR/commit-env.sh"
+
+LOCK_DIR=""
+LOCK_OWNED=0
+commit_cleanup() {
+  if [ "$LOCK_OWNED" -eq 1 ] && [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+    LOCK_OWNED=0
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
+}
+trap commit_cleanup EXIT
+trap 'commit_cleanup; exit 130' INT TERM
+
+json_escape() {
+  printf '%s' "$1" | awk '
+    BEGIN { ORS = "" }
+    {
+      if (NR > 1) printf "\\n"
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      printf "%s", $0
+    }
+  '
+}
+
+stop_staged_daemon() {
+  target_bin="$1"
+  [ -n "$target_bin" ] || return 0
+  pids=$(ps -eo pid=,args= 2>/dev/null | awk -v bin="$target_bin" -v self="$$" '
+    {
+      pid = $1
+      if (pid == self) next
+      $1 = ""
+      sub(/^[ \t]+/, "")
+      if (index(" " $0 " ", " " bin " ") > 0) print pid
+    }
+  ' || true)
+  [ -n "$pids" ] || return 0
+  for p in $pids; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  tries=0
+  while [ "$tries" -lt 30 ]; do
+    alive=0
+    for p in $pids; do
+      if kill -0 "$p" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    [ "$alive" -eq 0 ] && return 0
+    tries=$(( tries + 1 ))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  for p in $pids; do
+    kill -KILL "$p" 2>/dev/null || true
+  done
+}
+
+start_daemon_detached() {
+  daemon_bin="$1"
+  set -- env -i
+  for name in HOME USER LOGNAME SHELL PATH LANG LC_ALL TZ TMPDIR \
+    XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
+    XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY TERMINAL \
+    SSL_CERT_FILE SSL_CERT_DIR \
+    AGENTCHAT_HOME AGENTCHAT_PROFILE AGENTCHAT_RUNTIME_PROFILE AGENTCHAT_SECRET_STORE \
+    AGENTCHAT_SERVER AGENTCHAT_ALLOW_INSECURE_HTTP AGENTCHAT_DEVICE_NAME AGENTCHAT_LOG AGENTCHAT_RELAY_ONLY \
+    CODEX_HOME PASEO_HOME; do
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then set -- "$@" "$name=$value"; fi
+  done
+  for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+    eval "value=\${$name:-}"
+    case "$value" in ""|*@*) ;; *) set -- "$@" "$name=$value" ;; esac
+  done
+  for name in GROKBOT_SANDBOX GROKBOT_BOX_ID XAI_BOT_ID; do
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then set -- "$@" "$name=1"; fi
+  done
+  "$@" "$daemon_bin" --daemonize </dev/null >/dev/null 2>&1
+}
+
+daemon_listens() {
+  tries=0
+  while [ "$tries" -lt 30 ]; do
+    socket=$(cat "$STATE_DIR/daemon.endpoint" 2>/dev/null || true)
+    if [ -n "$socket" ] && [ -S "$socket" ]; then return 0; fi
+    tries=$(( tries + 1 ))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 1
+}
+
+write_receipt() {
+  r_sup="$1"
+  mkdir -p "$STATE_DIR"
+  if [ -n "$SERVER" ]; then
+    printf '%s\n' "$SERVER" > "$STATE_DIR/.server_url.new.$$"
+    chmod 0600 "$STATE_DIR/.server_url.new.$$"
+    mv -f "$STATE_DIR/.server_url.new.$$" "$STATE_DIR/server_url"
+  fi
+  INSTALLED_AT_MS=$(( $(date +%s) * 1000 ))
+  J_CHANNEL=$(json_escape "$CHANNEL")
+  J_BIN_DIR=$(json_escape "$BIN_DIR")
+  J_SERVER=$(json_escape "$SERVER")
+  J_RELEASES=$(json_escape "$RECEIPT_RELEASES")
+  J_ORIGIN=$(json_escape "$RECEIPT_ORIGIN")
+  J_VER=$(json_escape "$VERSION_STR")
+  {
+    printf '{\n'
+    printf '  "receipt_version": 1,\n'
+    printf '  "channel": "%s",\n' "$J_CHANNEL"
+    printf '  "bin_dir": "%s",\n' "$J_BIN_DIR"
+    if [ -n "$SERVER" ]; then
+      printf '  "server_url": "%s",\n' "$J_SERVER"
+    fi
+    if [ -n "$RECEIPT_RELEASES" ]; then
+      printf '  "releases_url": "%s",\n' "$J_RELEASES"
+    fi
+    if [ -n "$RECEIPT_ORIGIN" ]; then
+      printf '  "releases_origin": "%s",\n' "$J_ORIGIN"
+    fi
+    if [ -n "$r_sup" ]; then
+      printf '  "supervisor": "%s",\n' "$r_sup"
+    fi
+    printf '  "installed_at_ms": %s,\n' "$INSTALLED_AT_MS"
+    if [ -n "$VERSION_STR" ] || [ -n "$ARCHIVE_SHA" ]; then
+      printf '  "current": {\n'
+      printf '    "version": "%s"' "$J_VER"
+      if [ -n "$ARCHIVE_SHA" ]; then
+        printf ',\n    "archive_sha256": "%s"\n' "$ARCHIVE_SHA"
+      else
+        printf '\n'
+      fi
+      printf '  },\n'
+    fi
+    printf '  "binaries": [%s]\n' "$INSTALLED_JSON"
+    printf '}\n'
+  } > "$STATE_DIR/.install.json.new.$$"
+  chmod 0600 "$STATE_DIR/.install.json.new.$$"
+  mv -f "$STATE_DIR/.install.json.new.$$" "$STATE_DIR/install.json"
+}
+
+stop_staged_daemon "$STAGED/agentchatd"
+
+mkdir -p "$BIN_DIR"
+BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
+
+LOCK_DIR="$BIN_DIR/.agentchat-install.lock"
+lock_tries=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  lock_tries=$(( lock_tries + 1 ))
+  if [ "$lock_tries" -ge 50 ]; then
+    printf 'Another installation into %s is already running.\n' "$BIN_DIR" >&2
+    exit 1
+  fi
+  sleep 0.1 2>/dev/null || true
+done
+LOCK_OWNED=1
+
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$STAGED/$bin" ] || continue
+  if [ -d "$BIN_DIR/$bin" ]; then
+    printf '%s/%s is a directory, not a binary.\n' "$BIN_DIR" "$bin" >&2
+    exit 1
+  fi
+done
+
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$STAGED/$bin" ] || continue
+  if ! cp "$STAGED/$bin" "$BIN_DIR/.$bin.new.$$" || ! chmod 0755 "$BIN_DIR/.$bin.new.$$"; then
+    for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
+    printf 'Could not stage %s/%s.\n' "$BIN_DIR" "$bin" >&2
+    exit 1
+  fi
+done
+
+PROMOTED=""
+INSTALLED_JSON=""
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$BIN_DIR/.$bin.new.$$" ] || continue
+  if ! mv -f "$BIN_DIR/.$bin.new.$$" "$BIN_DIR/$bin"; then
+    for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
+    for b2 in $PROMOTED; do rm -f "$BIN_DIR/$b2" 2>/dev/null || true; done
+    printf 'Could not write %s/%s.\n' "$BIN_DIR" "$bin" >&2
+    exit 1
+  fi
+  PROMOTED="$PROMOTED $bin"
+  if [ -n "$INSTALLED_JSON" ]; then
+    INSTALLED_JSON="$INSTALLED_JSON,\"$bin\""
+  else
+    INSTALLED_JSON="\"$bin\""
+  fi
+done
+
+write_receipt "$SUPERVISOR"
+
+if [ "$OS_KIND" = "linux" ] && [ -f "$META/agentchatd.service" ]; then
+  UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$UNIT_DIR" "$APP_DIR"
+  cp "$META/agentchatd.service" "$UNIT_DIR/agentchatd.service"
+  cp "$META/agentchat-tray.service" "$UNIT_DIR/agentchat-tray.service"
+  cp "$META/agentchat-url-handler.desktop" "$APP_DIR/agentchat-url-handler.desktop"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user enable agentchatd.service >/dev/null 2>&1 || true
+  systemctl --user restart agentchatd.service >/dev/null 2>&1 || true
+  if [ -x "$BIN_DIR/agentchat-tray" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    systemctl --user enable agentchat-tray.service >/dev/null 2>&1 || true
+    systemctl --user restart agentchat-tray.service >/dev/null 2>&1 || true
+  fi
+  if command -v xdg-mime >/dev/null 2>&1; then
+    xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat >/dev/null 2>&1 || true
+  fi
+  daemon_listens || true
+elif [ "$OS_KIND" = "darwin" ] && [ -f "$META/dev.agentchat.daemon.plist" ]; then
+  PLIST_DIR="$HOME/Library/LaunchAgents"
+  PLIST="$PLIST_DIR/dev.agentchat.daemon.plist"
+  mkdir -p "$PLIST_DIR" "$STATE_DIR"
+  cp "$META/dev.agentchat.daemon.plist" "$PLIST.new.$$"
+  chmod 0644 "$PLIST.new.$$"
+  mv -f "$PLIST.new.$$" "$PLIST"
+  if [ ! -e "$STATE_DIR/daemon.disabled" ]; then
+    mac_uid=$(id -u)
+    launchctl bootout "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1 || true
+    boot_ok=0
+    boot_tries=0
+    while [ "$boot_tries" -lt 3 ]; do
+      if launchctl bootstrap "gui/$mac_uid" "$PLIST" >/dev/null 2>&1; then
+        boot_ok=1
+        break
+      fi
+      boot_tries=$(( boot_tries + 1 ))
+      sleep 0.3 2>/dev/null || sleep 1
+    done
+    if [ "$boot_ok" -eq 1 ]; then
+      launchctl enable "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/$mac_uid/dev.agentchat.daemon" >/dev/null 2>&1 || true
+    else
+      write_receipt "on_demand"
+      start_daemon_detached "$BIN_DIR/agentchatd" || true
+    fi
+    daemon_listens || true
+  fi
+elif [ ! -e "$STATE_DIR/daemon.disabled" ]; then
+  start_daemon_detached "$BIN_DIR/agentchatd" || true
+  daemon_listens || true
+fi
+
+printf '1\n' > "$TMP/committed"
+COMMIT_SCRIPT
+  chmod 0700 "$TMP/commit-install.sh"
+
+  set -- "$STAGED/agentchat-install" --agentchat-bin "$STAGED/agentchat" --install-commit "$TMP/commit-install.sh" --installed-bin "$BIN_DIR/agentchat"
+  if [ -n "$SERVER" ]; then set -- "$@" --server "$SERVER"; fi
+  inst_rc=0
+  "$@" </dev/tty || inst_rc=$?
+  if [ -f "$TMP/committed" ]; then
+    print_path_hint
+  fi
+  exit "$inst_rc"
+fi
+
 # 3. Install for this user. Canonicalize BIN_DIR, acquire an exclusive lock,
 # preflight all destinations, stage every new file on the destination
 # filesystem, then promote with rollback on any error.
@@ -834,16 +1390,6 @@ while ! mkdir "$LOCK_DIR" 2>/dev/null; do
   sleep 0.1 2>/dev/null || true
 done
 LOCK_OWNED=1
-
-RECEIPT_ORIGIN=""
-RECEIPT_RELEASES=""
-if [ "$CHANNEL" = "script" ]; then
-  RECEIPT_RELEASES="$RELEASES"
-  case "$RELEASES" in
-    file://*) RECEIPT_ORIGIN="$RELEASES" ;;
-    *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
-  esac
-fi
 
 DELEGATED_UPGRADE=0
 if [ -x "$BIN_DIR/agentchat" ] && [ -x "$STAGED/agentchat" ]; then
@@ -1061,58 +1607,10 @@ elif [ "$os" = "linux" ] && has_user_systemd; then
   fi
   if [ "$SKIP_UNITS" -eq 0 ]; then
   mkdir -p "$UNIT_DIR" "$APP_DIR"
-
-  EXEC_DAEMON=$(systemd_escape_arg "$BIN_DIR/agentchatd")
-  EXEC_TRAY=$(systemd_escape_arg "$BIN_DIR/agentchat-tray")
-  EXEC_CLI=$(desktop_escape_arg "$BIN_DIR/agentchat")
-
-  cat > "$UNIT_DIR/agentchatd.service" <<UNIT_DAEMON
-[Unit]
-Description=Agent Chat daemon
-Documentation=https://github.com/agent-chat/agent-chat
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=$EXEC_DAEMON
-Restart=on-failure
-RestartSec=2
-NoNewPrivileges=yes
-
-[Install]
-WantedBy=default.target
-UNIT_DAEMON
-
-  cat > "$UNIT_DIR/agentchat-tray.service" <<UNIT_TRAY
-[Unit]
-Description=Agent Chat tray
-PartOf=graphical-session.target
-After=graphical-session.target agentchatd.service
-Wants=agentchatd.service
-
-[Service]
-Type=simple
-ExecStart=$EXEC_TRAY
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=graphical-session.target
-UNIT_TRAY
-
-  cat > "$APP_DIR/agentchat-url-handler.desktop" <<URL_HANDLER
-[Desktop Entry]
-Type=Application
-Name=Agent Chat
-Comment=Open Agent Chat share links
-Exec=$EXEC_CLI open-url %u
-Icon=agentchat-idle-symbolic
-Terminal=false
-NoDisplay=true
-MimeType=x-scheme-handler/agentchat;
-Categories=Network;Chat;
-URL_HANDLER
+  stage_linux_units "$TMP/meta"
+  cp "$TMP/meta/agentchatd.service" "$UNIT_DIR/agentchatd.service"
+  cp "$TMP/meta/agentchat-tray.service" "$UNIT_DIR/agentchat-tray.service"
+  cp "$TMP/meta/agentchat-url-handler.desktop" "$APP_DIR/agentchat-url-handler.desktop"
 
   if ! systemctl --user daemon-reload >/dev/null 2>&1; then
     warn "Service" "Could not reload systemd user units."
@@ -1160,45 +1658,7 @@ elif [ "$ISOLATED_STATE" -eq 0 ] && [ "$os" = "darwin" ]; then
     fi
     if [ "$SKIP_UNITS" -eq 0 ]; then
       mkdir -p "$PLIST_DIR" "$STATE_DIR"
-      LAUNCHD_PATH=$(build_macos_launchd_path "$BIN_DIR")
-      XML_PATH=$(xml_escape "$LAUNCHD_PATH")
-      XML_LOG=$(xml_escape "$STATE_DIR/daemon.log")
-      cat > "$PLIST.new.$$" <<PLIST_DAEMON
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>dev.agentchat.daemon</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$XML_DAEMON</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>ThrottleInterval</key>
-  <integer>2</integer>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>$XML_PATH</string>
-  </dict>
-  <key>StandardErrorPath</key>
-  <string>$XML_LOG</string>
-  <key>StandardOutPath</key>
-  <string>/dev/null</string>
-</dict>
-</plist>
-PLIST_DAEMON
+      stage_macos_plist "$PLIST.new.$$"
       chmod 0644 "$PLIST.new.$$"
       mv -f "$PLIST.new.$$" "$PLIST"
       if [ "$DELEGATED_UPGRADE" -eq 0 ] && [ ! -e "$STATE_DIR/daemon.disabled" ]; then
@@ -1244,26 +1704,7 @@ PLIST_DAEMON
   fi
 fi
 
-case ":$PATH:" in
-  *":$BIN_DIR:"*)
-    active_cli=$(command -v agentchat 2>/dev/null || true)
-    if [ -n "$active_cli" ] && [ "$active_cli" != "$BIN_DIR/agentchat" ]; then
-      warn "PATH" "$active_cli appears before $BIN_DIR/agentchat on PATH."
-      more "Put $BIN_DIR earlier in PATH so the newly installed CLI is used."
-    fi
-    ;;
-  *)
-    if [ "$os" = "darwin" ]; then
-      if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
-        warn "PATH" "Add ~/.local/bin to your zsh PATH: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-      else
-        warn "PATH" "Add $BIN_DIR to your zsh PATH: echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-      fi
-    else
-      warn "PATH" "Add $BIN_DIR to your PATH."
-    fi
-    ;;
-esac
+print_path_hint
 
 # No interactive setup here: a bot runs commands without a terminal, and the
 # owner approves the sign-in from their own browser.
@@ -1283,13 +1724,27 @@ if [ "$MANAGED_HOST" -eq 1 ]; then
   exit 0
 fi
 
+if [ "$SETUP" -eq 0 ]; then
+  printf '\n'
+  exit 0
+fi
+
+# Already installed AND configured/signed in: finish the upgrade smoothly
+# without reopening the first-run wizard. If binaries exist on disk (e.g. from
+# --no-setup) but the device is not signed in yet, continue to setup!
+if [ "$IS_UPGRADE" -eq 1 ] && is_device_configured "$BIN_DIR/agentchat"; then
+  row "Updated" "${VERSION_STR:-latest} in $BIN_DIR"
+  printf '\n'
+  exit 0
+fi
+
 # 5. Hand over to the interactive setup. Piped through sh, stdin is the
 # script itself, so the setup reads the terminal directly. With no terminal
 # (CI, a container build) it says what to run and stops, cleanly.
 set -- "$BIN_DIR/agentchat-install"
 if [ -n "$SERVER" ]; then set -- "$@" --server "$SERVER"; fi
 
-if [ "$SETUP" -eq 1 ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
+if is_interactive_tty; then
   cleanup
   trap - EXIT INT TERM
   exec "$@" </dev/tty

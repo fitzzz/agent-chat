@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"image/color"
 	"math"
 	"strings"
@@ -145,7 +146,7 @@ func (m *model) viewHeader(cw int) []string {
 		}
 		line1 = b.String()
 	} else {
-		right := th.mute.Render("Step "+string(rune('1'+int(m.step)))+" of 6 · ") + th.gradientText(stepNames[m.step], true)
+		right := th.mute.Render(fmt.Sprintf("Step %d of %d · ", int(m.step)+1, int(stepCount))) + th.gradientText(stepNames[m.step], true)
 		gap := max(1, cw-lipgloss.Width(brand)-lipgloss.Width(right))
 		line1 = brand + strings.Repeat(" ", gap) + right
 	}
@@ -212,8 +213,6 @@ func (m *model) viewPage(cw, bodyH int) block {
 		return m.viewSignIn(cw, bodyH)
 	case stepTools:
 		return m.viewTools(cw, bodyH)
-	case stepSafety:
-		return m.viewSafety(cw, bodyH)
 	case stepApply:
 		return m.viewApply(cw, bodyH)
 	default:

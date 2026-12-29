@@ -98,13 +98,6 @@ func walk(t *testing.T, w, h int, o options, visit func(m *model, where string))
 		at("tools switching")
 	}
 	press(m, "enter")
-	at("safety")
-	press(m, "space", "down", "space")
-	for i := 0; i < 40; i++ {
-		frames(m, 1)
-		at("safety switching")
-	}
-	press(m, "enter")
 	for i := 0; i < 4000 && m.apply.phase == applyRunning; i++ {
 		frames(m, 1)
 		at("apply running")
@@ -365,46 +358,13 @@ func TestPillIsARainbowWhenOn(t *testing.T) {
 	}
 }
 
-func TestSafetyShowsOnlyTheTwoRealSettings(t *testing.T) {
-	f := newFake(t, func(s *fakeState) {
-		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
-		s.Reads = true
-	})
-	for _, sz := range [][2]int{{120, 38}, {80, 24}} {
-		m := newTestModel(t, f.be, sz[0], sz[1], options{})
-		press(m, "enter", "enter", "enter")
-		frames(m, 30)
-		s := pageScreen(m)
-		body := strings.Split(s, "\n")
-		body = body[2 : len(body)-2] // the page, without header and key bar
-		var text []string
-		for _, l := range body {
-			if strings.TrimSpace(l) != "" {
-				text = append(text, strings.TrimSpace(l))
-			}
-		}
-		if len(text) != 3 {
-			t.Fatalf("%v: Safety should be a heading and two rows, with no subtext, got %d lines:\n%s", sz, len(text), strings.Join(text, "\n"))
-		}
-		if text[0] != "Safety" {
-			t.Errorf("%v: heading %q", sz, text[0])
-		}
-		if !strings.Contains(text[1], "Allow agents to run actions I request from other PCs") || !strings.Contains(text[1], "Off") || !strings.Contains(text[1], "●━━━") {
-			t.Errorf("%v: first row should read Off from the CLI: %q", sz, text[1])
-		}
-		if !strings.Contains(text[2], "Allow peers to read outside the working directory") || !strings.Contains(text[2], "Off") || !strings.Contains(text[2], "●━━━") {
-			t.Errorf("%v: second row should read Off when workspace-only reads is true on the CLI: %q", sz, text[2])
-		}
-	}
-}
-
 func TestApplyMovesOnOnlyWhenClean(t *testing.T) {
 	// A clean finish rests a moment at 100%, then moves on to Go Live by
 	// itself; enter must do nothing while it runs, and there is no command
 	// preview line any more.
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 80, 24, options{})
-	press(m, "enter", "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	for i := 0; i < 4000 && m.apply.phase == applyRunning; i++ {
 		frames(m, 1)
 		if s := screen(m); strings.Contains(s, "$ agentchat") {
@@ -431,7 +391,7 @@ func TestApplyMovesOnOnlyWhenClean(t *testing.T) {
 		s.DoctorFail = true
 	})
 	w := newTestModel(t, g.be, 80, 24, options{})
-	press(w, "enter", "enter", "enter", "enter")
+	press(w, "enter", "enter", "enter")
 	finishApply(t, w)
 	frames(w, 900)
 	if w.step != stepApply || !strings.Contains(screen(w), "Press enter to continue") {
@@ -458,7 +418,7 @@ func TestUpdateKeepsFramesRunningOnlyWhenNeeded(t *testing.T) {
 
 func TestApplyWarningAndRestartNoteFitAllWindowSizes(t *testing.T) {
 	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions."
-	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	const restartMsg = "Restart open agent sessions to load Agent Chat."
 	for _, sz := range [][2]int{{120, 38}, {80, 24}, {64, 20}} {
 		f := newFake(t, func(s *fakeState) {
 			s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
@@ -471,7 +431,7 @@ func TestApplyWarningAndRestartNoteFitAllWindowSizes(t *testing.T) {
 			}}
 		})
 		m := newTestModel(t, f.be, sz[0], sz[1], options{noMotion: true})
-		press(m, "enter", "enter", "enter", "enter")
+		press(m, "enter", "enter", "enter")
 		finishApply(t, m)
 		checkFrame(t, m, fmt.Sprintf("%dx%d apply with warning", sz[0], sz[1]))
 	}

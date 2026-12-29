@@ -60,6 +60,14 @@ func TestShellExitSummaries(t *testing.T) {
 		t.Fatalf("signed-in summary: %q", got)
 	}
 
+	// Staged install quit before Apply commits: install.sh cleans up the ephemeral session.
+	m = newModel(&cliBackend{bin: "/tmp/staged/agentchat", commitCmd: "/tmp/commit.sh"}, options{})
+	t.Cleanup(m.cancel)
+	m.signedNow = true
+	if got := receipt(m)[1]; got != "  · Closed     Nothing was changed. Run it again any time." {
+		t.Fatalf("staged uncommitted summary: %q", got)
+	}
+
 	// Quit after Apply started writing.
 	m = bare(t, options{})
 	m.mutated = true
@@ -87,7 +95,7 @@ func TestShellExitSummaries(t *testing.T) {
 	// Harness version warnings and restart note appear calmly in the receipt.
 	m = bare(t, options{})
 	m.completed, m.mutated = true, true
-	m.apply.restartNote = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	m.apply.restartNote = "Restart open agent sessions to load Agent Chat."
 	m.apply.warnings = []applyWarning{{
 		harness: "agy",
 		message: "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo; upgrade to >= 1.5.27.",
@@ -96,7 +104,7 @@ func TestShellExitSummaries(t *testing.T) {
 	got = receipt(m)
 	joined = strings.Join(got, "\n")
 	for _, want := range []string{
-		"  · Restart    Restart open sessions (or Paseo daemon) to load Agent Chat.",
+		"  · Restart    Restart open agent sessions to load Agent Chat.",
 		"  ! Warning    Antigravity 1.5.24",
 		"               agy update",
 	} {
@@ -116,7 +124,7 @@ func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
 		func(m *model) { m.demo = true },
 		func(m *model) {
 			m.completed, m.mutated = true, true
-			m.apply.restartNote = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+			m.apply.restartNote = "Restart open agent sessions to load Agent Chat."
 			m.apply.warnings = []applyWarning{{
 				harness: "agy",
 				message: "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions.",

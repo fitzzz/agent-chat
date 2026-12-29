@@ -101,14 +101,11 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.Clients[2].Configured = true })
 	m := newTestModel(t, f.be, 120, 38, options{})
 	press(m, "enter", "enter", "enter")
-	press(m, "down", "down", "space", "enter") // Codex off
-	press(m, "space", "down", "space", "enter")
+	press(m, "down", "down", "space", "enter") // Codex off, straight to Apply
 	finishApply(t, m)
 	allowed := []*regexp.Regexp{
 		regexp.MustCompile(`^status --json$`),
 		regexp.MustCompile(`^setup( --server \S+)? --json$`),
-		regexp.MustCompile(`^settings show --json$`),
-		regexp.MustCompile(`^settings (own-computer-actions|workspace-only-reads) (on|off) --json$`),
 		regexp.MustCompile(`^clients list --json$`),
 		regexp.MustCompile(`^clients plan( --enable [a-z,]+)?( --disable [a-z,]+)?( --claude-channel)? --json$`),
 		regexp.MustCompile(`^clients apply --plan-stdin --yes --json$`),
@@ -126,7 +123,7 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 		}
 		seen[strings.Join(strings.Fields(line)[:min(2, len(strings.Fields(line)))], " ")] = true
 	}
-	for _, want := range []string{"status --json", "setup --server", "settings show", "settings own-computer-actions", "settings workspace-only-reads", "clients list", "clients plan", "clients apply", "doctor --json"} {
+	for _, want := range []string{"status --json", "setup --server", "clients list", "clients plan", "clients apply", "doctor --json"} {
 		if !seen[want] {
 			t.Errorf("the journey never sent %q (saw %v)", want, fmt.Sprint(seen))
 		}
