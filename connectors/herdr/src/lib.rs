@@ -165,6 +165,15 @@ impl HerdrConnector {
             .get("address")
             .and_then(Value::as_str)
             .ok_or_else(|| ConnectorError::Drift("terminal without `address`".to_string()))?;
+        // Skip remote-machine terminals bridged over Herdr SSH (e.g. "omarchy-threadripper/t19bn").
+        // Only local terminals running on this computer belong to this daemon's SessionGraph.
+        if address.contains('/')
+            || t.get("machine")
+                .and_then(Value::as_str)
+                .is_some_and(|m| !m.is_empty())
+        {
+            return Ok(None);
+        }
         if t.get("state").and_then(Value::as_str) != Some("live") {
             return Ok(None);
         }
@@ -1015,5 +1024,28 @@ mod tests {
             c.terminal_endpoints.lock().unwrap().is_empty(),
             "stale terminal bindings must be cleared when discovery succeeds with 0 sessions"
         );
+    }
+
+    #[tokio::test]
+    async fn discover_skips_remote_machine_herdr_terminals() {
+        struct StaticListDoor;
+        #[async_trait]
+        impl Door for StaticListDoor {
+            async fn call(&self, _method: &str, _params: Value) -> Result<Value, DoorError> {
+                Ok(json!({
+                    "terminals": [
+                        {"address": "t1", "state": "live", "title": "local-tab", "status": {"state": "idle"}},
+                        {"address": "workstation/t19bn", "state": "live", "title": "remote-slash", "status": {"state": "idle"}},
+                        {"address": "t2", "machine": "office-pc", "state": "live", "title": "remote-field", "status": {"state": "idle"}}
+                    ]
+                }))
+            }
+        }
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c =
+            HerdrConnector::with_door(bundled_manifest().unwrap(), env, Arc::new(StaticListDoor));
+        let found = Connector::discover(&c).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].native_id.0, "t1");
     }
 }
