@@ -24,6 +24,11 @@ pub struct ServerSettings {
     #[env("AGENTCHAT_TRUSTED_PROXIES")]
     pub trusted_proxies: Option<String>,
 
+    /// Comma-separated list of additional trusted hostnames (for example a legacy vanity domain
+    /// kept active alongside `APP_URL`, such as `agent-chat-production-aqqdz8.laravel.cloud`).
+    #[env("AGENTCHAT_EXTRA_TRUSTED_HOSTS")]
+    pub extra_trusted_hosts: Option<String>,
+
     /// Base64url 32-byte seed for the server's Ed25519 signing identity (`ServerInfo`).
     #[env("SERVER_SIGNING_KEY")]
     pub signing_key: Option<String>,

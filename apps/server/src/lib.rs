@@ -95,11 +95,29 @@ pub fn configure() -> ApplicationBuilder {
             auth.session::<store::users::Users>();
         })
         .with_middleware(|middleware, config| {
-            if let Some(raw_proxies) = config
-                .section::<ServerSettings>()
-                .trusted_proxies
-                .as_deref()
-            {
+            let settings = config.section::<ServerSettings>();
+            if let Some(raw_hosts) = settings.extra_trusted_hosts.as_deref() {
+                let extra: Vec<String> = raw_hosts
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "*")
+                    .collect();
+                if !extra.is_empty() {
+                    let mut hosts = Vec::with_capacity(extra.len() + 2);
+                    let app_host = host_from_origin(&config.app.url);
+                    if !app_host.is_empty() {
+                        hosts.push(app_host.to_owned());
+                        hosts.push(format!("*.{app_host}"));
+                    }
+                    for host in extra {
+                        if !hosts.contains(&host) {
+                            hosts.push(host);
+                        }
+                    }
+                    middleware.trust_hosts(hosts);
+                }
+            }
+            if let Some(raw_proxies) = settings.trusted_proxies.as_deref() {
                 let proxies: Vec<&str> = raw_proxies
                     .split(',')
                     .map(str::trim)
@@ -125,4 +143,38 @@ pub fn configure() -> ApplicationBuilder {
                 .api_prefix("/api/v1")
                 .routes(routes::bare::routes);
         })
+}
+
+fn host_from_origin(origin: &str) -> String {
+    let without_scheme = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_from_origin;
+
+    #[test]
+    fn host_from_origin_extracts_lowercase_host() {
+        assert_eq!(host_from_origin("https://AgentChat.Link"), "agentchat.link");
+        assert_eq!(
+            host_from_origin("https://agentchat.link:8443/path"),
+            "agentchat.link"
+        );
+        assert_eq!(host_from_origin("http://[::1]:8000"), "::1");
+    }
 }
