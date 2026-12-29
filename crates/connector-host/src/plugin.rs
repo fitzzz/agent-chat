@@ -93,8 +93,8 @@ fn set_staged_executable_perms(path: &Path, os: Os) -> Result<(), ConnectorError
     match os {
         Os::Linux | Os::Macos => {
             let status = std::process::Command::new("chmod")
-                .arg("0500")
                 .arg("--")
+                .arg("0500")
                 .arg(path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

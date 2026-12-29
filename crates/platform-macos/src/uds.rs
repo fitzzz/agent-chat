@@ -262,8 +262,9 @@ mod tests {
             "unexpected connect error: {connect_err}"
         );
 
-        // Multibyte UTF-8 path: fewer than 104 chars, but > 104 UTF-8 bytes.
-        let utf8_long = format!("{base}{}", "é".repeat(55));
+        // Multibyte UTF-8 path: fewer than 104 chars, but >= 104 UTF-8 bytes.
+        // Use a fixed short prefix so long macOS $TMPDIR paths do not push char count >= 104.
+        let utf8_long = format!("/tmp/ac/{}", "é".repeat(50));
         assert!(utf8_long.chars().count() < crate::SUN_PATH_MAX);
         assert!(utf8_long.len() >= crate::SUN_PATH_MAX);
         assert!(

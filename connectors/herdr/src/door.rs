@@ -66,6 +66,8 @@ fn is_priority_herdr_proc(name: &str, exe: Option<&std::path::Path>, cmdline: &[
         matches!(
             token,
             "agentchat-mcp"
+                | "agy"
+                | "antigravity"
                 | "claude"
                 | "claude-code"
                 | "codex"
@@ -102,6 +104,30 @@ fn is_priority_herdr_proc(name: &str, exe: Option<&std::path::Path>, cmdline: &[
     cmdline
         .first()
         .is_some_and(|argv0| matches_priority_name(&normalized_basename(argv0)))
+}
+
+fn default_herdr_socket_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        let p = std::path::PathBuf::from(state_home)
+            .join("herdr-core")
+            .join("default")
+            .join("default.sock");
+        out.push(p.to_string_lossy().into_owned());
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let p = std::path::PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("herdr-core")
+            .join("default")
+            .join("default.sock");
+        let s = p.to_string_lossy().into_owned();
+        if !out.iter().any(|existing| existing == &s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 impl HcSocketDoor {
@@ -161,6 +187,14 @@ impl HcSocketDoor {
                 && !out.iter().any(|e| e == &sock)
             {
                 out.push(sock);
+            }
+        }
+        if self.socket_env == "HC_TERMINAL_SOCKET" {
+            for candidate in default_herdr_socket_candidates() {
+                if std::path::Path::new(&candidate).exists() && !out.iter().any(|e| e == &candidate)
+                {
+                    out.push(candidate);
+                }
             }
         }
         out
