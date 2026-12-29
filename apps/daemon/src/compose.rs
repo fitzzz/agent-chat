@@ -600,7 +600,10 @@ pub async fn compose(
 
     let profile = platform.caps.runtime_profile;
     if profile == RuntimeProfile::Grokbot {
-        prepare_bot_dirs(&state_dir)?;
+        prepare_bot_dirs(&data_dir)?;
+        if let Err(e) = BotRegistry::for_grokbot(&data_dir, &state_dir).ensure_migrated() {
+            tracing::warn!(error = %e, "could not migrate legacy grokbot registry into data_dir");
+        }
     }
     let db_path = data_dir.join(DB_FILE);
     refuse_orphaned_database(platform.secrets.as_ref(), &db_path, profile).await?;
@@ -746,6 +749,7 @@ pub async fn compose(
         ipc: Arc::clone(&platform.ipc),
         spawner: Arc::new(ScrubbedSpawner),
         state_dir: state_dir.clone(),
+        data_dir: data_dir.clone(),
     };
     // No compat-feed signing keys are trusted until a signed release pins them (Law L8).
     let endpoints = Arc::new(ConnectorHost::new(
@@ -825,6 +829,7 @@ pub async fn run(
 ) -> Result<(), String> {
     let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
     let state_dir = platform.paths.state_dir();
+    let data_dir = platform.paths.data_dir();
     let socket_name = platform.paths.daemon_socket_name();
     let profile = platform.caps.runtime_profile;
     let composed = compose(platform, server_url, allow_insecure_http).await?;
@@ -846,7 +851,7 @@ pub async fn run(
                 .collect()
         })),
         host_secret_collector: (profile == RuntimeProfile::Grokbot).then(|| {
-            let registry = BotRegistry::new(&state_dir);
+            let registry = BotRegistry::for_grokbot(&data_dir, &state_dir);
             Arc::new(move || collect_webhook_secrets(&registry))
                 as agentchat_engine::HostSecretCollector
         }),
@@ -1174,6 +1179,7 @@ mod tests {
             ipc: Arc::clone(&platform.ipc),
             spawner: Arc::new(ScrubbedSpawner),
             state_dir,
+            data_dir: data_dir.clone(),
         };
         let host = Arc::new(ConnectorHost::new(
             env,

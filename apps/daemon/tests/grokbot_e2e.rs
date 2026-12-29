@@ -97,7 +97,8 @@ impl Machine {
             .node_with_root(name, cfg(), None, None, root.clone())
             .await;
         // What `compose.rs` supplies in a managed container.
-        let registry = BotRegistry::new(&fake_daemon_platform(root.clone()).paths.state_dir());
+        let paths = fake_daemon_platform(root.clone()).paths;
+        let registry = BotRegistry::for_grokbot(&paths.data_dir(), &paths.state_dir());
         node.cfg.host_secret_collector = Some(Arc::new(move || {
             let bots = registry.list().unwrap_or_default();
             bots.iter()
@@ -138,6 +139,7 @@ impl Machine {
             ipc: platform.ipc,
             spawner: Arc::new(ScrubbedSpawner),
             state_dir: platform.paths.state_dir(),
+            data_dir: platform.paths.data_dir(),
         };
         let factories = match profile {
             RuntimeProfile::Grokbot => vec![agentchat_connector_grokbot::factory()],
@@ -184,7 +186,8 @@ impl Machine {
     }
 
     fn registry(&self) -> BotRegistry {
-        BotRegistry::new(&fake_daemon_platform(self.root.clone()).paths.state_dir())
+        let paths = fake_daemon_platform(self.root.clone()).paths;
+        BotRegistry::for_grokbot(&paths.data_dir(), &paths.state_dir())
     }
 
     /// Starts `agentchat-mcp <args>` under `parent` and connects it.

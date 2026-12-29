@@ -191,7 +191,7 @@ fn wake_advice(registry: &BotRegistry, bot: &str) -> String {
 /// Extra `doctor` lines for a managed container: `(ok, code, line)`.
 #[must_use]
 pub fn doctor_lines(paths: &PortablePaths) -> Vec<(bool, &'static str, String)> {
-    let registry = BotRegistry::new(&paths.state_dir());
+    let registry = BotRegistry::for_grokbot(&paths.data_dir(), &paths.state_dir());
     let mut lines = vec![(
         true,
         "grokbot_container",
@@ -203,6 +203,156 @@ pub fn doctor_lines(paths: &PortablePaths) -> Vec<(bool, &'static str, String)> 
             (ok, "grokbot_bot", format!("bot {bot}: {label}"))
         })),
         Err(e) => lines.push((false, "grokbot_bots", e.to_string())),
+    }
+    lines
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountEntry {
+    dev: String,
+    mount_point: String,
+    fs_type: String,
+}
+
+fn unescape_mountinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let val =
+                (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+            out.push(char::from(val));
+            i += 4;
+        } else {
+            out.push(char::from(bytes[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_mountinfo(raw: &str) -> Vec<MountEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let l: Vec<&str> = left.split_whitespace().collect();
+        let r: Vec<&str> = right.split_whitespace().collect();
+        if l.len() >= 5 && !r.is_empty() {
+            out.push(MountEntry {
+                dev: l[2].to_string(),
+                mount_point: unescape_mountinfo(l[4]),
+                fs_type: r[0].to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn mount_for_path<'a>(path: &std::path::Path, mounts: &'a [MountEntry]) -> Option<&'a MountEntry> {
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let path_str = resolved.to_string_lossy();
+    mounts
+        .iter()
+        .filter(|m| {
+            m.mount_point == "/"
+                || path_str == m.mount_point
+                || path_str
+                    .strip_prefix(m.mount_point.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|m| m.mount_point.len())
+}
+
+fn is_ephemeral_fs(fs_type: &str) -> bool {
+    matches!(fs_type, "tmpfs" | "ramfs")
+}
+
+/// Checks Linux mountinfo for ephemeral or split mounts on a Grokbot container so operators catch
+/// misconfigured storage before a container restart wipes keys or databases.
+#[must_use]
+pub fn storage_durability_lines(paths: &PortablePaths) -> Vec<(bool, &'static str, String)> {
+    if std::env::consts::OS != "linux" {
+        return Vec::new();
+    }
+    let mountinfo = std::path::Path::new("/").join("proc/self/mountinfo");
+    let Ok(raw) = std::fs::read_to_string(mountinfo) else {
+        return Vec::new();
+    };
+    storage_durability_lines_from_mountinfo(&paths.data_dir(), &paths.state_dir(), &raw)
+}
+
+fn storage_durability_lines_from_mountinfo(
+    data_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    mountinfo: &str,
+) -> Vec<(bool, &'static str, String)> {
+    let mounts = parse_mountinfo(mountinfo);
+    let Some(data_m) = mount_for_path(data_dir, &mounts) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let has_other_persistent_mount = mounts.iter().any(|m| {
+        m.mount_point != "/"
+            && !is_ephemeral_fs(&m.fs_type)
+            && !matches!(
+                m.fs_type.as_str(),
+                "proc"
+                    | "sysfs"
+                    | "devtmpfs"
+                    | "devpts"
+                    | "cgroup"
+                    | "cgroup2"
+                    | "mqueue"
+                    | "hugetlbfs"
+                    | "debugfs"
+                    | "tracefs"
+                    | "securityfs"
+                    | "pstore"
+                    | "autofs"
+                    | "nsfs"
+                    | "fusectl"
+                    | "configfs"
+            )
+            && (m.mount_point == "/workspace" || m.mount_point.starts_with("/home"))
+    });
+    if is_ephemeral_fs(&data_m.fs_type)
+        || (data_m.mount_point == "/" && data_m.fs_type == "overlay" && has_other_persistent_mount)
+    {
+        lines.push((
+            false,
+            "grokbot_storage",
+            format!(
+                "durable data dir {} sits on ephemeral {} ({}); set AGENTCHAT_HOME to a persistent volume so keys, database, and webhooks survive container restarts",
+                data_dir.display(),
+                data_m.fs_type,
+                data_m.mount_point
+            ),
+        ));
+    } else if let Some(state_m) = mount_for_path(state_dir, &mounts)
+        && state_m.dev != data_m.dev
+    {
+        lines.push((
+            true,
+            "grokbot_storage",
+            format!(
+                "data dir ({}, {}) and state dir ({}, {}) are on separate mounts; keys and bot webhooks are co-located in {} beside agentchat.db",
+                data_dir.display(),
+                data_m.fs_type,
+                state_dir.display(),
+                state_m.fs_type,
+                data_dir.display()
+            ),
+        ));
     }
     lines
 }
@@ -299,7 +449,7 @@ fn apply(
 pub async fn run(target: &Target, command: GrokbotCommand) -> Result<(), CliError> {
     require_managed(target).await?;
     apply(
-        &BotRegistry::new(&target.paths.state_dir()),
+        &BotRegistry::for_grokbot(&target.paths.data_dir(), &target.paths.state_dir()),
         &command,
         &mut std::io::stdin().lock(),
         &mut std::io::stdout(),
@@ -425,7 +575,7 @@ mod tests {
     ) -> Result<String, CliError> {
         let mut out = Vec::new();
         apply(
-            &BotRegistry::new(&paths.state_dir()),
+            &BotRegistry::for_grokbot(&paths.data_dir(), &paths.state_dir()),
             &command,
             &mut input.as_bytes(),
             &mut out,
@@ -547,7 +697,7 @@ mod tests {
     fn doctor_reports_a_damaged_list_or_webhook() {
         let (_dir, paths) = paths();
         call(&paths, GrokbotCommand::Add { bot: bot("it-bot") }, "").unwrap();
-        let dir = paths.state_dir().join("grokbot");
+        let dir = paths.data_dir().join("grokbot");
         std::fs::create_dir_all(dir.join("webhooks")).unwrap();
         for damaged in [r#"{"url":"http://hooks.example.com/SECRET"}"#, "{"] {
             std::fs::write(dir.join("webhooks/it-bot.json"), damaged).unwrap();
@@ -588,6 +738,7 @@ mod tests {
         // The daemon listens somewhere the portable paths do not know, and the caller names an
         // endpoint of its own.
         let live = dir.path().join("live");
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
         std::fs::write(
             paths.state_dir().join("daemon.endpoint"),
             live.join("daemon.sock").to_string_lossy().as_bytes(),
@@ -603,7 +754,7 @@ mod tests {
             cookie: None,
             explicit_endpoint: true,
         };
-        let registry = BotRegistry::new(&paths.state_dir());
+        let registry = BotRegistry::for_grokbot(&paths.data_dir(), &paths.state_dir());
         let set = |input: &mut dyn std::io::Read| {
             apply(
                 &registry,
@@ -856,5 +1007,62 @@ mod tests {
     fn only_a_managed_daemon_reports_the_profile() {
         assert!(is_managed_report(&json!({ "runtime_profile": "grokbot" })));
         assert!(!is_managed_report(&json!({ "ok": true })));
+    }
+
+    #[test]
+    fn storage_durability_detects_ephemeral_and_split_mounts() {
+        // Synthetic mountinfo matching a typical container where `/` is overlay,
+        // `/home/box/.local/share` is persistent ext4, and `/home/box/.local/state` is tmpfs.
+        let mountinfo = "\
+10 1 0:42 / / rw,relatime - overlay overlay rw
+11 10 8:16 / /workspace rw,relatime - ext4 /dev/vdb rw
+12 10 8:16 /share /home/box/.local/share rw,relatime - ext4 /dev/vdb rw
+13 10 0:55 / /home/box/.local/state rw,nosuid,nodev - tmpfs tmpfs rw
+";
+        // Same persistent mount -> zero warnings.
+        let same = storage_durability_lines_from_mountinfo(
+            std::path::Path::new("/workspace/agent-chat/data"),
+            std::path::Path::new("/workspace/agent-chat/state"),
+            mountinfo,
+        );
+        assert!(same.is_empty(), "{same:?}");
+
+        // Split mount (persistent data_dir, ephemeral state_dir) -> informational OK confirming
+        // keys & webhooks live in data_dir beside agentchat.db.
+        let split = storage_durability_lines_from_mountinfo(
+            std::path::Path::new("/home/box/.local/share/agent-chat"),
+            std::path::Path::new("/home/box/.local/state/agent-chat"),
+            mountinfo,
+        );
+        assert_eq!(split.len(), 1, "{split:?}");
+        assert!(split[0].0, "{split:?}");
+        assert_eq!(split[0].1, "grokbot_storage");
+        assert!(split[0].2.contains("separate mounts"), "{split:?}");
+
+        // Ephemeral data_dir (tmpfs) -> failing check recommending AGENTCHAT_HOME.
+        let ephemeral_tmpfs = storage_durability_lines_from_mountinfo(
+            std::path::Path::new("/home/box/.local/state/agent-chat"),
+            std::path::Path::new("/home/box/.local/state/agent-chat"),
+            mountinfo,
+        );
+        assert_eq!(ephemeral_tmpfs.len(), 1, "{ephemeral_tmpfs:?}");
+        assert!(!ephemeral_tmpfs[0].0, "{ephemeral_tmpfs:?}");
+        assert!(
+            ephemeral_tmpfs[0].2.contains("AGENTCHAT_HOME"),
+            "{ephemeral_tmpfs:?}"
+        );
+
+        // Ephemeral root overlay while `/workspace` is persistent ext4 -> failing check.
+        let ephemeral_overlay = storage_durability_lines_from_mountinfo(
+            std::path::Path::new("/var/lib/agent-chat"),
+            std::path::Path::new("/var/lib/agent-chat"),
+            mountinfo,
+        );
+        assert_eq!(ephemeral_overlay.len(), 1, "{ephemeral_overlay:?}");
+        assert!(!ephemeral_overlay[0].0, "{ephemeral_overlay:?}");
+        assert!(
+            ephemeral_overlay[0].2.contains("overlay"),
+            "{ephemeral_overlay:?}"
+        );
     }
 }

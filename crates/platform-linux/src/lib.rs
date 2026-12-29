@@ -64,19 +64,92 @@ pub enum SecretBackend {
 }
 
 /// Picks the secret backend. `requested` is the explicit `<PREFIX>SECRET_STORE` choice.
+/// Managed containers store their vault in `data_dir` beside `agentchat.db` so an ephemeral
+/// `XDG_STATE_HOME` cannot orphan the encrypted database.
 fn select_secret_backend(
     profile: RuntimeProfile,
     requested: Option<&str>,
     has_keyring: bool,
-    dir: PathBuf,
+    standard_dir: PathBuf,
+    managed_dir: PathBuf,
 ) -> SecretBackend {
     match (profile, requested) {
         (RuntimeProfile::Grokbot, Some("keyring")) if has_keyring => SecretBackend::Keyring,
-        (RuntimeProfile::Grokbot, _) => SecretBackend::ManagedContainerFile(dir),
-        (RuntimeProfile::Standard, Some("file")) => SecretBackend::File(dir),
+        (RuntimeProfile::Grokbot, _) => SecretBackend::ManagedContainerFile(managed_dir),
+        (RuntimeProfile::Standard, Some("file")) => SecretBackend::File(standard_dir),
         (RuntimeProfile::Standard, _) if has_keyring => SecretBackend::Keyring,
-        (RuntimeProfile::Standard, _) => SecretBackend::File(dir),
+        (RuntimeProfile::Standard, _) => SecretBackend::File(standard_dir),
     }
+}
+
+/// Copies audited `*.secret` files from `legacy_dir` (`<state_dir>/secrets`) into `target_dir`
+/// (`<data_dir>/secrets`) on first upgrade so existing Grokbot containers keep their identity,
+/// database key, and tokens without re-pairing (leaving `legacy_dir` untouched for rollback).
+fn migrate_legacy_managed_secrets(
+    legacy_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> Result<usize, PlatformError> {
+    if legacy_dir == target_dir {
+        return Ok(0);
+    }
+    let has_target_secrets = match std::fs::symlink_metadata(target_dir) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::read_dir(target_dir)
+            .map_err(|e| PlatformError::Io(format!("read {}: {e}", target_dir.display())))?
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "secret")),
+        Ok(_) => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(PlatformError::Io(format!(
+                "inspect {}: {e}",
+                target_dir.display()
+            )));
+        }
+    };
+    if has_target_secrets {
+        return Ok(0);
+    }
+    match std::fs::symlink_metadata(legacy_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(PlatformError::Io(format!(
+                "inspect {}: {e}",
+                legacy_dir.display()
+            )));
+        }
+    }
+    // Never silently migrate a tampered or symlinked legacy directory.
+    runtime::audit_private_secret_dir(legacy_dir)?;
+    let mut pending = Vec::new();
+    for entry in std::fs::read_dir(legacy_dir)
+        .map_err(|e| PlatformError::Io(format!("read {}: {e}", legacy_dir.display())))?
+    {
+        let entry =
+            entry.map_err(|e| PlatformError::Io(format!("read {}: {e}", legacy_dir.display())))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "secret") {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| PlatformError::Io(format!("read {}: {e}", path.display())))?;
+            pending.push((entry.file_name(), bytes));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    if matches!(
+        std::fs::symlink_metadata(target_dir),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        files::ensure_private_dir(target_dir)?;
+    } else {
+        runtime::audit_private_secret_dir(target_dir)?;
+    }
+    for (file_name, bytes) in &pending {
+        files::write_private_file(&target_dir.join(file_name), bytes)?;
+    }
+    runtime::audit_private_secret_dir(target_dir)?;
+    Ok(pending.len())
 }
 
 /// Keychain service holding this instance's secrets. A relocated or profiled instance is a separate
@@ -188,6 +261,7 @@ impl LinuxPlatform {
             requested.as_deref(),
             cfg!(feature = "daemon"),
             paths.state_dir().join("secrets"),
+            paths.data_dir().join("secrets"),
         );
         Ok(Self {
             brand: *brand,
@@ -284,6 +358,28 @@ impl LinuxPlatform {
                 ))
             }
             SecretBackend::ManagedContainerFile(dir) => {
+                // Migrate legacy `<state_dir>/secrets` files into `<data_dir>/secrets` once so
+                // existing Grokbot containers keep their identity and DB key across upgrades.
+                let legacy_dir = self.paths.state_dir().join("secrets");
+                match migrate_legacy_managed_secrets(&legacy_dir, dir) {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        tracing::info!(
+                            count,
+                            from = %legacy_dir.display(),
+                            to = %dir.display(),
+                            "migrated legacy managed-container secrets beside database"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            from = %legacy_dir.display(),
+                            to = %dir.display(),
+                            "could not migrate legacy managed-container secrets"
+                        );
+                    }
+                }
                 // Create a missing vault, but never repair an existing one: the audit must see
                 // (and refuse) loosened permissions or a swapped directory.
                 if matches!(
@@ -487,9 +583,16 @@ mod tests {
     #[test]
     fn secret_backend_selection() {
         use RuntimeProfile::{Grokbot, Standard};
-        let dir = PathBuf::from("/s");
+        let state_dir = PathBuf::from("/s");
+        let data_dir = PathBuf::from("/d");
         let pick = |profile, requested, keyring| {
-            select_secret_backend(profile, requested, keyring, dir.clone())
+            select_secret_backend(
+                profile,
+                requested,
+                keyring,
+                state_dir.clone(),
+                data_dir.clone(),
+            )
         };
         // Ordinary Linux is unchanged: keychain unless plain files are requested explicitly.
         assert_eq!(pick(Standard, None, true), SecretBackend::Keyring);
@@ -499,19 +602,103 @@ mod tests {
         );
         assert_eq!(
             pick(Standard, Some("file"), true),
-            SecretBackend::File(dir.clone())
+            SecretBackend::File(state_dir.clone())
         );
         assert_eq!(
             pick(Standard, None, false),
-            SecretBackend::File(dir.clone())
+            SecretBackend::File(state_dir.clone())
         );
         for requested in [None, Some("file")] {
             assert_eq!(
                 pick(Grokbot, requested, true),
-                SecretBackend::ManagedContainerFile(dir.clone())
+                SecretBackend::ManagedContainerFile(data_dir.clone())
             );
         }
         assert_eq!(pick(Grokbot, Some("keyring"), true), SecretBackend::Keyring);
+    }
+
+    #[tokio::test]
+    async fn managed_container_migrates_legacy_state_secrets_into_data_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use agentchat_platform_api::SecretStoreStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::rooted(root.path());
+        let legacy_dir = paths.state_dir().join("secrets");
+        let data_secrets = paths.data_dir().join("secrets");
+
+        // Seed legacy v0.149-style secrets under `<state_dir>/secrets`.
+        files::ensure_private_dir(&legacy_dir).unwrap();
+        let legacy_store = FileSecretStore::for_managed_container(
+            legacy_dir.clone(),
+            Arc::new(files::write_private_file),
+            Arc::new(runtime::audit_private_secret_dir),
+        );
+        legacy_store.put("store-key", &[0x5a; 32]).await.unwrap();
+        legacy_store
+            .put("agentchat/device-secret", &[0x7b; 32])
+            .await
+            .unwrap();
+
+        // Booting with the v0.150 data_dir vault migrates keys automatically while keeping the
+        // legacy copies intact for rollback safety.
+        let platform = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_paths(paths.clone())
+            .with_secrets(SecretBackend::ManagedContainerFile(data_secrets.clone()));
+        let daemon = platform.daemon().unwrap();
+        assert_eq!(daemon.secrets.status().await, SecretStoreStatus::Ready);
+        assert_eq!(
+            daemon
+                .secrets
+                .get("store-key")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some([0x5a; 32].as_slice())
+        );
+        assert_eq!(
+            daemon
+                .secrets
+                .get("agentchat/device-secret")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some([0x7b; 32].as_slice())
+        );
+
+        // Even if the container wipes `state_dir` completely, `data_dir/secrets` survives!
+        std::fs::remove_dir_all(paths.state_dir()).unwrap();
+        let daemon_after_wipe = platform.daemon().unwrap();
+        assert_eq!(
+            daemon_after_wipe.secrets.status().await,
+            SecretStoreStatus::Ready
+        );
+        assert_eq!(
+            daemon_after_wipe
+                .secrets
+                .get("store-key")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some([0x5a; 32].as_slice())
+        );
+
+        // Tampered legacy directory is refused and never silently migrated.
+        let tampered_root = tempfile::tempdir().unwrap();
+        let tampered_paths = PortablePaths::rooted(tampered_root.path());
+        let bad_legacy = tampered_paths.state_dir().join("secrets");
+        files::ensure_private_dir(&bad_legacy).unwrap();
+        files::write_private_file(&bad_legacy.join("73746f72652d6b6579.secret"), &[1; 32]).unwrap();
+        std::fs::set_permissions(&bad_legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            migrate_legacy_managed_secrets(&bad_legacy, &tampered_paths.data_dir().join("secrets"))
+                .is_err()
+        );
     }
 
     #[tokio::test]

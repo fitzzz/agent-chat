@@ -195,6 +195,20 @@ pub fn format_human_report(
     if !report.applied {
         if !streamed_core {
             lines.push(format_ok("Up to date", &cur, color));
+            if !report.restarted_services.is_empty() {
+                lines.push(format_ok(
+                    "Services",
+                    &format!("Started {}", report.restarted_services.join(", ")),
+                    color,
+                ));
+            }
+            if !report.restart_pending.is_empty() {
+                lines.push(format_warn(
+                    "Pending",
+                    &format!("Restart required for {}", report.restart_pending.join(", ")),
+                    color,
+                ));
+            }
         }
         append_post_update_rows(&mut lines, report, color, false);
         lines.push(String::new());

@@ -56,9 +56,10 @@ use crate::update::report::{
     print_human_report, short_sha256,
 };
 use crate::update::service::{
-    CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner,
-    build_restart_advisory, check_split_install_supervisor, merge_observed_shims, preflight_daemon,
-    restart_services_with_lock, stop_daemon_gracefully_with_lock, verify_daemon_health_gate,
+    CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner, RpcError,
+    build_restart_advisory, check_split_install_supervisor, daemon_disabled, merge_observed_shims,
+    preflight_daemon, restart_services_with_lock, stop_daemon_gracefully_with_lock,
+    verify_daemon_health_gate,
 };
 use crate::update::swap::{
     FsOps, JournalPhase, RealFsOps, SMOKE_CHECK_TIMEOUT, UpdateJournal, acquire_update_lock,
@@ -704,6 +705,19 @@ async fn execute_update_with_progress(
             ));
         }
         progress.done("Up to date", format!("v{}", current.as_str()));
+        let (restarted_services, restart_pending, connected_shims) =
+            ensure_daemon_running_when_up_to_date(
+                &state_dir,
+                &bin_dir,
+                current.as_str(),
+                opts,
+                isolated_rehearsal,
+                &brand,
+                &mut notes,
+                env,
+                progress,
+            )
+            .await;
         progress.step(
             "Clients",
             if opts.apply_clients {
@@ -713,7 +727,7 @@ async fn execute_update_with_progress(
             },
         );
         // Even when binaries are already up to date, run read-only drift check and honor
-        // `--apply-clients` without swapping binaries or restarting services (`fable-21`, `astra-17`).
+        // `--apply-clients` without swapping binaries or restarting running services (`fable-21`, `astra-17`).
         let (config_drift, clients_applied, pending_out) = resolve_client_drift(
             &bin_dir,
             env.platform,
@@ -723,14 +737,22 @@ async fn execute_update_with_progress(
             env.runner,
         )
         .await?;
+        let final_status = if !restart_pending.is_empty() {
+            "restart_pending"
+        } else {
+            "up_to_date"
+        };
         let mut report = UpdateReport::new(
-            "up_to_date",
+            final_status,
             current.as_str(),
             latest.as_ref().map(|v| v.as_str().to_string()),
             source_display,
             bin_dir.display().to_string(),
         );
         report.archive = Some(archive_name);
+        report.restarted_services = restarted_services;
+        report.restart_pending = restart_pending;
+        report.connected_shims = connected_shims;
         report.clients_applied = clients_applied;
         report.config_drift = config_drift;
         report.notes = notes;
@@ -872,9 +894,14 @@ async fn execute_update_with_progress(
     );
 
     if will_restart {
+        let verb = if pre_daemon.running {
+            "Restarting"
+        } else {
+            "Starting"
+        };
         progress.step(
             "Services",
-            format!("Restarting {} and checking health...", brand.bin_daemon),
+            format!("{verb} {} and checking health...", brand.bin_daemon),
         );
     }
     let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
@@ -892,9 +919,14 @@ async fn execute_update_with_progress(
     )
     .await?;
     if !restarted_services.is_empty() {
+        let verb = if pre_daemon.running {
+            "Restarted"
+        } else {
+            "Started"
+        };
         progress.done(
             "Services",
-            format!("Restarted {}", restarted_services.join(", ")),
+            format!("{verb} {}", restarted_services.join(", ")),
         );
     }
     if !restart_pending.is_empty() {
@@ -1170,6 +1202,19 @@ async fn execute_local_update(
             ));
         }
         progress.done("Up to date", format!("v{}", current.as_str()));
+        let (restarted_services, restart_pending, connected_shims) =
+            ensure_daemon_running_when_up_to_date(
+                state_dir,
+                bin_dir,
+                current.as_str(),
+                opts,
+                isolated_rehearsal,
+                brand,
+                &mut notes,
+                env,
+                progress,
+            )
+            .await;
         progress.step(
             "Clients",
             if opts.apply_clients {
@@ -1187,8 +1232,13 @@ async fn execute_local_update(
             env.runner,
         )
         .await?;
+        let final_status = if !restart_pending.is_empty() {
+            "restart_pending"
+        } else {
+            "up_to_date"
+        };
         let mut report = UpdateReport::new(
-            "up_to_date",
+            final_status,
             current.as_str(),
             latest.as_ref().map(|v| v.as_str().to_string()),
             from_dir.display().to_string(),
@@ -1196,6 +1246,9 @@ async fn execute_local_update(
         );
         report.verification_level = verification_level;
         report.sha256 = verified_sha;
+        report.restarted_services = restarted_services;
+        report.restart_pending = restart_pending;
+        report.connected_shims = connected_shims;
         report.clients_applied = clients_applied;
         report.config_drift = config_drift;
         report.notes = notes;
@@ -1243,9 +1296,14 @@ async fn execute_local_update(
     );
 
     if will_restart {
+        let verb = if pre_daemon.running {
+            "Restarting"
+        } else {
+            "Starting"
+        };
         progress.step(
             "Services",
-            format!("Restarting {} and checking health...", brand.bin_daemon),
+            format!("{verb} {} and checking health...", brand.bin_daemon),
         );
     }
     let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
@@ -1263,9 +1321,14 @@ async fn execute_local_update(
     )
     .await?;
     if !restarted_services.is_empty() {
+        let verb = if pre_daemon.running {
+            "Restarted"
+        } else {
+            "Started"
+        };
         progress.done(
             "Services",
-            format!("Restarted {}", restarted_services.join(", ")),
+            format!("{verb} {}", restarted_services.join(", ")),
         );
     }
     if !restart_pending.is_empty() {
@@ -1625,6 +1688,130 @@ async fn execute_rollback(
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "up-to-date daemon ensure shares update env, paths, and progress reporter"
+)]
+async fn ensure_daemon_running_when_up_to_date(
+    state_dir: &Path,
+    bin_dir: &Path,
+    expected_version: &str,
+    opts: &UpdateOptions,
+    isolated_rehearsal: bool,
+    brand: &Brand,
+    notes: &mut Vec<String>,
+    env: &UpdateEnv<'_>,
+    progress: &UpdateProgress,
+) -> (Vec<String>, Vec<String>, Vec<report::ConnectedShimReport>) {
+    if opts.no_restart || isolated_rehearsal {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    // Already running: never disrupt an active daemon when binaries are already up to date.
+    if !matches!(env.rpc.status().await, Err(RpcError::Unavailable(_))) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let daemon_exe = format!("{}{}", brand.bin_daemon, env.platform.exe_suffix);
+    if !bin_dir.join(&daemon_exe).is_file() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    if daemon_disabled(state_dir) {
+        notes.push(format!(
+            "Skipped starting {} because {} exists.",
+            brand.bin_daemon,
+            state_dir.join("daemon.disabled").display()
+        ));
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    if let Err(err) =
+        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner, state_dir).await
+    {
+        notes.push(err.to_string());
+        let pending = vec![brand.bin_daemon.to_string()];
+        progress.warn(
+            "Pending",
+            format!("Restart required for {}", pending.join(", ")),
+        );
+        return (Vec::new(), pending, Vec::new());
+    }
+
+    progress.step(
+        "Services",
+        format!("Starting {} and checking health...", brand.bin_daemon),
+    );
+    let daemon_lock = state_dir.join("daemon.lock");
+    let start_res = restart_services_with_lock(
+        bin_dir,
+        env.platform,
+        brand,
+        &[daemon_exe],
+        &PreUpdateDaemonState::default(),
+        notes,
+        env.runner,
+        env.rpc,
+        Some(&daemon_lock),
+    )
+    .await;
+
+    if !start_res.restarted.iter().any(|s| s == brand.bin_daemon) {
+        if !start_res.restart_pending.is_empty() {
+            progress.warn(
+                "Pending",
+                format!(
+                    "Restart required for {}",
+                    start_res.restart_pending.join(", ")
+                ),
+            );
+        }
+        return (start_res.restarted, start_res.restart_pending, Vec::new());
+    }
+
+    let gate = verify_daemon_health_gate(
+        env.rpc,
+        Some(expected_version),
+        None,
+        env.health_gate_timeout,
+        env.health_gate_poll,
+    )
+    .await;
+    if gate.healthy {
+        let mut pending = start_res.restart_pending;
+        if gate.restart_pending {
+            pending.push(brand.bin_daemon.to_string());
+            if let Some(detail) = gate.detail {
+                notes.push(detail);
+            }
+        }
+        progress.done(
+            "Services",
+            format!("Started {}", start_res.restarted.join(", ")),
+        );
+        if !pending.is_empty() {
+            progress.warn(
+                "Pending",
+                format!("Restart required for {}", pending.join(", ")),
+            );
+        }
+        (start_res.restarted, pending, gate.connected_shims)
+    } else {
+        let reason = gate
+            .detail
+            .unwrap_or_else(|| "daemon failed post-start health check".into());
+        notes.push(format!(
+            "Started {} but health check failed: {reason}",
+            brand.bin_daemon
+        ));
+        let mut pending = start_res.restart_pending;
+        if !pending.iter().any(|s| s == brand.bin_daemon) {
+            pending.push(brand.bin_daemon.to_string());
+        }
+        progress.warn(
+            "Pending",
+            format!("Restart required for {}", pending.join(", ")),
+        );
+        (Vec::new(), pending, Vec::new())
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "post-swap restart + health gate needs transaction state to perform automatic rollback"
 )]
 async fn finish_post_swap_with_health_gate(
@@ -1750,7 +1937,7 @@ async fn finish_post_swap_with_health_gate(
     let rollback_result = rollback_journaled_binaries(&rb_journal, env.fs_ops);
 
     let mut recovery_health_err: Option<String> = None;
-    if rollback_result.is_ok() {
+    if rollback_result.is_ok() && pre_daemon.running {
         let rb_restart = restart_services_with_lock(
             bin_dir,
             env.platform,

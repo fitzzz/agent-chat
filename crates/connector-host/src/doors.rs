@@ -1192,6 +1192,7 @@ body = {{ text = "{{text}}" }}
             processes: platform.processes,
             spawner: Arc::new(agentchat_testkit::FakeSpawner::default()),
             state_dir: state_dir.clone(),
+            data_dir: state_dir.clone(),
         };
         let conn = DescriptorConnector::new(manifest, env).unwrap();
         let outcome = conn

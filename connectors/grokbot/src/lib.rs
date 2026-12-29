@@ -508,7 +508,7 @@ impl ConnectorFactory for Factory {
             .unwrap_or(MAX_HTTP_TIMEOUT_MS)
             .clamp(1, MAX_HTTP_TIMEOUT_MS);
         let door = LocalDoor {
-            registry: BotRegistry::new(&env.state_dir),
+            registry: BotRegistry::for_grokbot(&env.data_dir, &env.state_dir),
             client: webhook::client(Duration::from_millis(timeout_ms)),
         };
         Ok(Arc::new(GrokbotConnector::with_door(

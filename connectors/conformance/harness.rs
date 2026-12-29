@@ -352,6 +352,7 @@ pub fn env(
         processes: processes.clone(),
         ipc: platform.ipc,
         spawner,
+        data_dir: state_dir.clone(),
         state_dir,
     };
     (env, processes)

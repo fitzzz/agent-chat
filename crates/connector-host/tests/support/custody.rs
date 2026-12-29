@@ -151,6 +151,7 @@ pub fn test_env() -> TestEnv {
         processes: processes.clone(),
         ipc: platform.ipc,
         spawner: spawner.clone() as Arc<dyn SpawnPort>,
+        data_dir: state_dir.clone(),
         state_dir,
     };
     TestEnv {

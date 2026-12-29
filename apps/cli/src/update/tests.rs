@@ -3506,3 +3506,268 @@ ExecStart=-%h/.local/bin/agentchatd --flag
         "{wrapper}"
     );
 }
+
+#[tokio::test]
+async fn update_and_up_to_date_ensure_stopped_non_systemd_daemon_is_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = test_target(tmp.path());
+    let state_dir = target.paths.state_dir();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Pin receipt to `bin_dir` + `on_demand` (non-systemd container like Grokbot) so
+    // `execute_local_update` treats this as the live install (`isolated_rehearsal == false`).
+    fs::write(
+        InstallReceipt::path(&state_dir),
+        format!(
+            r#"{{"supervisor":"{}"}}"#,
+            super::manifest::SUPERVISOR_ON_DEMAND
+        ),
+    )
+    .unwrap();
+    let receipt = InstallReceipt {
+        receipt_version: 1,
+        channel: "script".into(),
+        bin_dir: bin_dir.display().to_string(),
+        current: Some(InstalledReleaseMeta {
+            version: "0.145".into(),
+            archive_sha256: None,
+            tx_id: None,
+            sequence: None,
+        }),
+        binaries: vec!["agentchat".into(), "agentchatd".into()],
+        ..Default::default()
+    };
+    receipt.save(&state_dir).unwrap();
+    fs::write(
+        bin_dir.join("agentchat"),
+        b"#!/bin/sh\necho 'agentchat 0.145'\n",
+    )
+    .unwrap();
+    fs::write(
+        bin_dir.join("agentchatd"),
+        b"#!/bin/sh\necho 'agentchatd 0.145'\n",
+    )
+    .unwrap();
+
+    let src_dir = tmp.path().join("release-0.148");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("agentchat"),
+        b"#!/bin/sh\necho 'agentchat 0.148'\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("agentchatd"),
+        b"#!/bin/sh\necho 'agentchatd 0.148'\n",
+    )
+    .unwrap();
+    fs::write(src_dir.join("version.txt"), "0.148\n").unwrap();
+
+    // Simulate a stopped daemon that becomes healthy as soon as `spawn_detached` launches it!
+    struct SpawnAwareRpc {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        version: Arc<Mutex<String>>,
+    }
+    impl DaemonRpc for SpawnAwareRpc {
+        fn status(&self) -> BoxFuture<'_, Result<serde_json::Value, RpcError>> {
+            let up = self.started.load(Ordering::SeqCst);
+            let ver = self.version.lock().unwrap().clone();
+            Box::pin(async move {
+                if up {
+                    Ok(serde_json::json!({
+                        "running": true,
+                        "daemon_version": ver,
+                        "boot_id": "boot-started-1",
+                        "connected_shims": []
+                    }))
+                } else {
+                    Err(RpcError::Unavailable("not running".into()))
+                }
+            })
+        }
+        fn prepare_restart(&self) -> BoxFuture<'_, Result<serde_json::Value, RpcError>> {
+            Box::pin(async { Ok(serde_json::json!({"ready": true, "active_confined_turns": 0})) })
+        }
+        fn shutdown(&self, _: &str, _: u32) -> BoxFuture<'_, Result<serde_json::Value, RpcError>> {
+            Box::pin(async { Err(RpcError::Unavailable("not running".into())) })
+        }
+    }
+
+    struct SpawnNotifyingRunner {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        spawned: Arc<Mutex<Vec<PathBuf>>>,
+        smoke_ver: Arc<Mutex<String>>,
+    }
+    impl CommandRunner for SpawnNotifyingRunner {
+        fn run<'a>(
+            &'a self,
+            program: &'a str,
+            args: &'a [&'a str],
+            _stdin_bytes: Option<&'a [u8]>,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, CommandOutcome> {
+            let out = if args == ["--version"] {
+                let stem = Path::new(program)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("agentchat");
+                let ver = self.smoke_ver.lock().unwrap().clone();
+                CommandOutcome {
+                    available: true,
+                    success: true,
+                    stdout: format!("{stem} {ver}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                CommandOutcome {
+                    available: true,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            };
+            Box::pin(async move { out })
+        }
+        fn spawn_detached(&self, program: &Path) -> Result<(), String> {
+            self.spawned.lock().unwrap().push(program.to_path_buf());
+            self.started.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawned = Arc::new(Mutex::new(Vec::new()));
+    let ver = Arc::new(Mutex::new("0.148".to_string()));
+    let rpc = SpawnAwareRpc {
+        started: Arc::clone(&started),
+        version: Arc::clone(&ver),
+    };
+    let runner = SpawnNotifyingRunner {
+        started: Arc::clone(&started),
+        spawned: Arc::clone(&spawned),
+        smoke_ver: Arc::clone(&ver),
+    };
+
+    // 1. Upgrade 0.145 -> 0.148 while daemon is stopped: MUST start daemon and pass health gate!
+    let env = UpdateEnv {
+        current_version: "0.145",
+        platform: linux,
+        is_interactive: true,
+        trusted_keys: &[],
+        health_gate_timeout: Duration::from_millis(200),
+        health_gate_poll: Duration::from_millis(20),
+        fs_ops: &RealFsOps,
+        runner: &runner,
+        rpc: &rpc,
+    };
+    let opts = UpdateOptions {
+        from: Some(src_dir.clone()),
+        bin_dir: Some(bin_dir.clone()),
+        no_restart: false,
+        ..Default::default()
+    };
+    let cur = ReleaseVersion::parse("0.145").unwrap();
+    let silent = UpdateProgress::silent();
+    let (report, _) = super::execute_local_update(
+        &target,
+        &state_dir,
+        &src_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur,
+        &Brand::CURRENT,
+        &env,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, "updated");
+    assert_eq!(report.restarted_services, vec!["agentchatd".to_string()]);
+    assert!(report.restart_pending.is_empty());
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+    assert!(started.load(Ordering::SeqCst));
+
+    // 2. Re-running when already up_to_date AND daemon is ALREADY running: zero extra spawns!
+    let env_same = UpdateEnv {
+        current_version: "0.148",
+        ..env
+    };
+    let cur_same = ReleaseVersion::parse("0.148").unwrap();
+    let (up_running, _) = super::execute_local_update(
+        &target,
+        &state_dir,
+        &src_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_same,
+        &Brand::CURRENT,
+        &env_same,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_running.status, "up_to_date");
+    assert!(up_running.restarted_services.is_empty());
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+
+    // 3. Re-running when already up_to_date AND daemon died again: starts it and verifies health!
+    started.store(false, Ordering::SeqCst);
+    let (up_stopped, _) = super::execute_local_update(
+        &target,
+        &state_dir,
+        &src_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_same,
+        &Brand::CURRENT,
+        &env_same,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_stopped.status, "up_to_date");
+    assert_eq!(
+        up_stopped.restarted_services,
+        vec!["agentchatd".to_string()]
+    );
+    assert!(up_stopped.restart_pending.is_empty());
+    assert_eq!(spawned.lock().unwrap().len(), 2);
+    assert!(started.load(Ordering::SeqCst));
+
+    // 4. Already up_to_date + daemon stopped + daemon.disabled marker: must NOT start daemon!
+    started.store(false, Ordering::SeqCst);
+    fs::write(state_dir.join("daemon.disabled"), "").unwrap();
+    let (up_disabled, _) = super::execute_local_update(
+        &target,
+        &state_dir,
+        &src_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_same,
+        &Brand::CURRENT,
+        &env_same,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_disabled.status, "up_to_date");
+    assert!(up_disabled.restarted_services.is_empty());
+    assert_eq!(spawned.lock().unwrap().len(), 2);
+    assert!(
+        up_disabled
+            .notes
+            .iter()
+            .any(|n| n.contains("daemon.disabled"))
+    );
+}

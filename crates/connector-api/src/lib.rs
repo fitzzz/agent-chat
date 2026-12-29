@@ -326,6 +326,9 @@ pub struct ConnectorEnv {
     pub ipc: Arc<dyn LocalIpc>,
     pub spawner: Arc<dyn SpawnPort>,
     pub state_dir: PathBuf,
+    /// Durable data directory (beside `agentchat.db`) for persistent container state such as the
+    /// Grokbot bot and webhook registry.
+    pub data_dir: PathBuf,
 }
 
 impl fmt::Debug for ConnectorEnv {
@@ -333,6 +336,7 @@ impl fmt::Debug for ConnectorEnv {
         f.debug_struct("ConnectorEnv")
             .field("platform", &self.platform)
             .field("state_dir", &self.state_dir)
+            .field("data_dir", &self.data_dir)
             .finish()
     }
 }

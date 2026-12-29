@@ -2498,6 +2498,10 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                             for (ok, code, line) in grokbot::doctor_lines(&target.paths) {
                                 check(ok, "daemon", code, line, None);
                             }
+                            for (ok, code, line) in grokbot::storage_durability_lines(&target.paths)
+                            {
+                                check(ok, "daemon", code, line, None);
+                            }
                         }
                         if let Some(sandbox) = report.get("sandbox") {
                             sandbox_val = Some(sandbox.clone());

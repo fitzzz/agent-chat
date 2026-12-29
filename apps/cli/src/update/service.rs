@@ -897,10 +897,22 @@ pub async fn stop_daemon_gracefully_with_lock(
     }
 }
 
+/// Whether automatic daemon starts have been explicitly disabled via `<state_dir>/daemon.disabled`.
+#[must_use]
+pub fn daemon_disabled(state_dir: &Path) -> bool {
+    state_dir.join("daemon.disabled").exists()
+}
+
+fn daemon_disabled_for_lock(daemon_lock: Option<&Path>) -> bool {
+    daemon_lock
+        .and_then(Path::parent)
+        .is_some_and(daemon_disabled)
+}
+
 /// Restarts `agentchatd` (and `agentchat-tray` when supervised) gracefully without blind
-/// `taskkill /F`, never starting a stopped daemon, waiting for graceful drain before kicking
-/// supervisors, and refusing to fall through on split installs (`fable-07`, `fable-09`,
-/// `astra-12`, `astra-14`, `carbon-06`).
+/// `taskkill /F`, starting `agentchatd` when stopped unless `<state_dir>/daemon.disabled` exists,
+/// waiting for graceful drain before kicking supervisors, and refusing to fall through on split
+/// installs (`fable-07`, `fable-09`, `astra-12`, `astra-14`, `carbon-06`).
 #[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
@@ -955,9 +967,18 @@ pub async fn restart_services_with_lock(
     let has_daemon = installed_binaries.iter().any(|b| b == &daemon_exe);
     let has_tray = installed_binaries.iter().any(|b| b == &tray_exe);
     let home_dir = std::env::var("HOME").ok();
+    let disabled = daemon_disabled_for_lock(daemon_lock);
+    let should_ensure_daemon = has_daemon && (pre_state.running || !disabled);
 
-    if has_daemon && !pre_state.running {
+    if has_daemon && !pre_state.running && disabled {
         result.daemon_outcome = Some(DaemonRestartOutcome::NotRunning);
+        if let Some(state_dir) = daemon_lock.and_then(Path::parent) {
+            notes.push(format!(
+                "Skipped starting {} because {} exists.",
+                brand.bin_daemon,
+                state_dir.join("daemon.disabled").display()
+            ));
+        }
     }
 
     match platform.os {
@@ -966,7 +987,7 @@ pub async fn restart_services_with_lock(
             let tray_unit = format!("{}.service", brand.bin_tray);
             let mut daemon_handled_by_systemd = false;
             if systemd_user_available(runner, daemon_lock).await {
-                if has_daemon && pre_state.running {
+                if should_ensure_daemon {
                     let unit_cat = runner
                         .run(
                             "systemctl",
@@ -983,7 +1004,9 @@ pub async fn restart_services_with_lock(
                         )
                     {
                         daemon_handled_by_systemd = true;
-                        let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
+                        if pre_state.running {
+                            let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
+                        }
                         let res = runner
                             .run(
                                 "systemctl",
@@ -996,8 +1019,13 @@ pub async fn restart_services_with_lock(
                             result.restarted.push(brand.bin_daemon.to_string());
                             result.daemon_outcome = Some(DaemonRestartOutcome::Restarted);
                         } else {
+                            let action = if pre_state.running {
+                                "restart"
+                            } else {
+                                "start"
+                            };
                             let msg = format!(
-                                "Could not restart {daemon_unit} (check with `systemctl --user status {daemon_unit}`)."
+                                "Could not {action} {daemon_unit} (check with `systemctl --user status {daemon_unit}`)."
                             );
                             notes.push(msg.clone());
                             result.restart_pending.push(brand.bin_daemon.to_string());
@@ -1065,10 +1093,11 @@ pub async fn restart_services_with_lock(
                 }
             }
 
-            if !daemon_handled_by_systemd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(
+            if !daemon_handled_by_systemd && should_ensure_daemon {
+                ensure_unmanaged_daemon(
                     &daemon_path,
                     brand,
+                    pre_state.running,
                     notes,
                     runner,
                     rpc,
@@ -1089,7 +1118,7 @@ pub async fn restart_services_with_lock(
                             "daemon",
                             brand.bin_daemon,
                             &daemon_path,
-                            has_daemon && pre_state.running,
+                            should_ensure_daemon,
                         ),
                         ("tray", brand.bin_tray, &tray_path, has_tray),
                     ] {
@@ -1114,7 +1143,9 @@ pub async fn restart_services_with_lock(
                             }
                             if bin_name == brand.bin_daemon {
                                 daemon_handled_by_launchd = true;
-                                let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
+                                if pre_state.running {
+                                    let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
+                                }
                             }
                             let res = runner
                                 .run(
@@ -1154,10 +1185,11 @@ pub async fn restart_services_with_lock(
                 }
             }
 
-            if !daemon_handled_by_launchd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(
+            if !daemon_handled_by_launchd && should_ensure_daemon {
+                ensure_unmanaged_daemon(
                     &daemon_path,
                     brand,
+                    pre_state.running,
                     notes,
                     runner,
                     rpc,
@@ -1167,10 +1199,11 @@ pub async fn restart_services_with_lock(
                 .await;
             }
         }
-        "windows" if has_daemon && pre_state.running => {
-            restart_unmanaged_daemon(
+        "windows" if should_ensure_daemon => {
+            ensure_unmanaged_daemon(
                 &daemon_path,
                 brand,
+                pre_state.running,
                 notes,
                 runner,
                 rpc,
@@ -1185,18 +1218,24 @@ pub async fn restart_services_with_lock(
     result
 }
 
-async fn restart_unmanaged_daemon(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unmanaged start/restart mirrors service-manager helper arguments"
+)]
+async fn ensure_unmanaged_daemon(
     daemon_path: &Path,
     brand: &Brand,
+    was_running: bool,
     notes: &mut Vec<String>,
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
     daemon_lock: Option<&Path>,
     result: &mut ServiceRestartResult,
 ) {
-    restart_unmanaged_daemon_with_grace(
+    ensure_unmanaged_daemon_with_grace(
         daemon_path,
         brand,
+        was_running,
         notes,
         runner,
         rpc,
@@ -1207,6 +1246,7 @@ async fn restart_unmanaged_daemon(
     .await;
 }
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "injectable grace duration allows fast deterministic timeout tests"
@@ -1221,39 +1261,85 @@ pub(crate) async fn restart_unmanaged_daemon_with_grace(
     extra_grace: Duration,
     result: &mut ServiceRestartResult,
 ) {
-    match request_shutdown_and_wait_drain_with_grace(rpc, daemon_lock, extra_grace).await {
-        ShutdownDrainOutcome::Exited | ShutdownDrainOutcome::Unavailable(_) => {}
-        ShutdownDrainOutcome::MethodNotFound => {
-            // Older <= v0.120 daemon does not implement `daemon.shutdown`. Never blind-kill via
-            // `taskkill /IM`; mark `restart_pending` with calm instructions (`fable-07`, `fable-09`).
-            let msg = format!(
-                "Running {} predates `daemon.shutdown`; stop and restart it manually to load the update.",
-                brand.bin_daemon
-            );
-            notes.push(msg.clone());
-            result.restart_pending.push(brand.bin_daemon.to_string());
-            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
-            return;
+    ensure_unmanaged_daemon_with_grace(
+        daemon_path,
+        brand,
+        true,
+        notes,
+        runner,
+        rpc,
+        daemon_lock,
+        extra_grace,
+        result,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable grace duration allows fast deterministic timeout tests"
+)]
+pub(crate) async fn ensure_unmanaged_daemon_with_grace(
+    daemon_path: &Path,
+    brand: &Brand,
+    was_running: bool,
+    notes: &mut Vec<String>,
+    runner: &dyn CommandRunner,
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
+    extra_grace: Duration,
+    result: &mut ServiceRestartResult,
+) {
+    if was_running {
+        match request_shutdown_and_wait_drain_with_grace(rpc, daemon_lock, extra_grace).await {
+            ShutdownDrainOutcome::Exited | ShutdownDrainOutcome::Unavailable(_) => {}
+            ShutdownDrainOutcome::MethodNotFound => {
+                // Older <= v0.120 daemon does not implement `daemon.shutdown`. Never blind-kill via
+                // `taskkill /IM`; mark `restart_pending` with calm instructions (`fable-07`, `fable-09`).
+                let msg = format!(
+                    "Running {} predates `daemon.shutdown`; stop and restart it manually to load the update.",
+                    brand.bin_daemon
+                );
+                notes.push(msg.clone());
+                result.restart_pending.push(brand.bin_daemon.to_string());
+                result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+                return;
+            }
+            ShutdownDrainOutcome::TimedOut => {
+                let msg = format!(
+                    "Running {} did not finish shutting down within the drain window; restart it manually to load the update.",
+                    brand.bin_daemon
+                );
+                notes.push(msg.clone());
+                result.restart_pending.push(brand.bin_daemon.to_string());
+                result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+                return;
+            }
+            ShutdownDrainOutcome::Other(err) => {
+                let msg = format!(
+                    "`daemon.shutdown` returned an error ({err}); restart {} manually to load the update.",
+                    brand.bin_daemon
+                );
+                notes.push(msg.clone());
+                result.restart_pending.push(brand.bin_daemon.to_string());
+                result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+                return;
+            }
         }
-        ShutdownDrainOutcome::TimedOut => {
-            let msg = format!(
-                "Running {} did not finish shutting down within the drain window; restart it manually to load the update.",
-                brand.bin_daemon
-            );
-            notes.push(msg.clone());
-            result.restart_pending.push(brand.bin_daemon.to_string());
-            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
-            return;
-        }
-        ShutdownDrainOutcome::Other(err) => {
-            let msg = format!(
-                "`daemon.shutdown` returned an error ({err}); restart {} manually to load the update.",
-                brand.bin_daemon
-            );
-            notes.push(msg.clone());
-            result.restart_pending.push(brand.bin_daemon.to_string());
-            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
-            return;
+    } else if let Some(lock_path) = daemon_lock {
+        let deadline = tokio::time::Instant::now() + extra_grace;
+        while !daemon_lock_released(lock_path) {
+            if tokio::time::Instant::now() >= deadline {
+                let msg = format!(
+                    "Existing {} still holds its instance lock; restart it manually to load the update.",
+                    brand.bin_daemon
+                );
+                notes.push(msg.clone());
+                result.restart_pending.push(brand.bin_daemon.to_string());
+                result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1766,6 +1852,191 @@ mod tests {
             ran2.iter()
                 .any(|c| c == &format!("launchctl kickstart -k gui/501/{}.tray", brand.reverse_dns)),
             "{ran2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_on_demand_container_daemon_is_started_without_systemctl() {
+        let state = state_dir(SUPERVISOR_ON_DEMAND);
+        let runner = Recorder::new(true);
+        let brand = Brand::CURRENT;
+        let mut notes = Vec::new();
+        let result = restart_services_with_lock(
+            Path::new("/opt/bin"),
+            LINUX,
+            &brand,
+            &[brand.bin_daemon.to_string()],
+            &PreUpdateDaemonState::default(),
+            &mut notes,
+            &runner,
+            &StubRpc { stops: false },
+            Some(&state.path().join("daemon.lock")),
+        )
+        .await;
+        assert_unmanaged_restart(&runner, &result);
+        assert!(runner.ran.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_systemd_daemon_is_started_via_systemctl_when_unit_owns_binary() {
+        struct SystemdRecorder {
+            ran: Mutex<Vec<String>>,
+            spawned: Mutex<Vec<PathBuf>>,
+            unit_stdout: String,
+        }
+        impl CommandRunner for SystemdRecorder {
+            fn run<'a>(
+                &'a self,
+                program: &'a str,
+                args: &'a [&'a str],
+                _stdin_bytes: Option<&'a [u8]>,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, CommandOutcome> {
+                self.ran
+                    .lock()
+                    .unwrap()
+                    .push(format!("{program} {}", args.join(" ")));
+                let stdout = if args == ["--user", "cat", "agentchatd.service"] {
+                    self.unit_stdout.clone()
+                } else {
+                    String::new()
+                };
+                let out = CommandOutcome {
+                    available: true,
+                    success: true,
+                    stdout,
+                    stderr: String::new(),
+                };
+                Box::pin(async move { out })
+            }
+            fn spawn_detached(&self, program: &Path) -> Result<(), String> {
+                self.spawned.lock().unwrap().push(program.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let state = state_dir("systemd-user");
+        let runner = SystemdRecorder {
+            ran: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
+            unit_stdout: "ExecStart=/opt/bin/agentchatd\n".into(),
+        };
+        let brand = Brand::CURRENT;
+        let mut notes = Vec::new();
+        let result = restart_services_with_lock(
+            Path::new("/opt/bin"),
+            LINUX,
+            &brand,
+            &[brand.bin_daemon.to_string()],
+            &PreUpdateDaemonState::default(),
+            &mut notes,
+            &runner,
+            &StubRpc { stops: false },
+            Some(&state.path().join("daemon.lock")),
+        )
+        .await;
+        assert_eq!(result.daemon_outcome, Some(DaemonRestartOutcome::Restarted));
+        assert_eq!(result.restarted, [brand.bin_daemon]);
+        assert!(result.restart_pending.is_empty());
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        assert!(
+            runner
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "systemctl --user restart agentchatd.service")
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_daemon_respects_daemon_disabled_marker() {
+        let state = state_dir(SUPERVISOR_ON_DEMAND);
+        std::fs::write(state.path().join("daemon.disabled"), "").unwrap();
+        let runner = Recorder::new(false);
+        let brand = Brand::CURRENT;
+        let mut notes = Vec::new();
+        let result = restart_services_with_lock(
+            Path::new("/opt/bin"),
+            LINUX,
+            &brand,
+            &[brand.bin_daemon.to_string()],
+            &PreUpdateDaemonState::default(),
+            &mut notes,
+            &runner,
+            &StubRpc { stops: true },
+            Some(&state.path().join("daemon.lock")),
+        )
+        .await;
+        assert_eq!(
+            result.daemon_outcome,
+            Some(DaemonRestartOutcome::NotRunning)
+        );
+        assert!(result.restarted.is_empty());
+        assert!(result.restart_pending.is_empty());
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        assert!(notes.iter().any(|n| n.contains("daemon.disabled")));
+    }
+
+    #[tokio::test]
+    async fn stopped_daemon_refuses_duplicate_spawn_when_lock_is_still_held() {
+        let state = state_dir(SUPERVISOR_ON_DEMAND);
+        let lock_path = state.path().join("daemon.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+
+        let runner = Recorder::new(false);
+        let mut notes = Vec::new();
+        let mut res = ServiceRestartResult::default();
+        ensure_unmanaged_daemon_with_grace(
+            Path::new("/opt/bin/agentchatd"),
+            &Brand::CURRENT,
+            false,
+            &mut notes,
+            &runner,
+            &StubRpc { stops: false },
+            Some(&lock_path),
+            Duration::from_millis(60),
+            &mut res,
+        )
+        .await;
+        assert!(matches!(
+            res.daemon_outcome,
+            Some(DaemonRestartOutcome::RestartPending(_))
+        ));
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(lock_file);
+    }
+
+    #[tokio::test]
+    async fn stopped_windows_daemon_is_started_on_update() {
+        let win = PlatformTarget::from_env_consts("windows", "x86_64").unwrap();
+        let state = state_dir("manual");
+        let runner = Recorder::new(false);
+        let brand = Brand::CURRENT;
+        let mut notes = Vec::new();
+        let result = restart_services_with_lock(
+            Path::new("C:\\agentchat"),
+            win,
+            &brand,
+            &[format!("{}.exe", brand.bin_daemon)],
+            &PreUpdateDaemonState::default(),
+            &mut notes,
+            &runner,
+            &StubRpc { stops: false },
+            Some(&state.path().join("daemon.lock")),
+        )
+        .await;
+        assert_eq!(result.daemon_outcome, Some(DaemonRestartOutcome::Restarted));
+        assert_eq!(result.restarted, [brand.bin_daemon]);
+        assert_eq!(
+            *runner.spawned.lock().unwrap(),
+            [Path::new("C:\\agentchat").join(format!("{}.exe", brand.bin_daemon))]
         );
     }
 }

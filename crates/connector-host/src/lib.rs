@@ -1534,7 +1534,7 @@ impl Endpoints for ConnectorHost {
                 self.env.processes.as_ref(),
                 pid,
                 self.self_process,
-                &BotRegistry::new(&self.env.state_dir),
+                &BotRegistry::for_grokbot(&self.env.data_dir, &self.env.state_dir),
             );
             match claim {
                 BotClaim::NotABot => {}

@@ -20,9 +20,9 @@ A Grokbot container runs `tini` instead of systemd, has no keychain, and holds s
 2. **Ring 1:**
    - `crates/platform-api`: `RuntimeProfile`, `PlatformCapabilities.runtime_profile` (defaults to `Standard`), slug validators, and `daemon_env`, the one list of settings an on-demand daemon may inherit.
    - `crates/ports`: `Endpoints::is_host_confined` (defaults to `false`).
-   - `crates/connector-api`: `bots`, the on-disk registry and webhook format. It lives here because the daemon, the connector, and the `agentchat` command line all use it, and Rule A9 keeps the command line away from connector crates.
+   - `crates/connector-api`: `bots`, the on-disk registry and webhook format (`<data_dir>/grokbot/{bots.json, webhooks/<slug>.json}`, co-located beside `agentchat.db` with automatic non-breaking migration from legacy `<state_dir>/grokbot/`). It lives here because the daemon, the connector, and the `agentchat` command line all use it, and Rule A9 keeps the command line away from connector crates.
 3. **Ring 2:** `connectors/grokbot` (new crate); bot binding in `crates/connector-host/src/managed.rs`; hookless turns and secret fingerprints in `crates/engine` (`live.rs`, `managed.rs`); `DaemonConfig.host_secret_collector`.
-4. **Ring 3, `crates/platform-linux`:** detection (`runtime.rs`) and the audited container vault.
+4. **Ring 3, `crates/platform-linux`:** detection (`runtime.rs`) and the audited container vault (`<data_dir>/secrets`, co-located beside `agentchat.db` with automatic audited migration from legacy `<state_dir>/secrets` so ephemeral `XDG_STATE_HOME` restarts cannot orphan the database).
 5. **Ring 4:** on-demand daemon start, hidden `agentchat grokbot` commands, `agentchat inbox --has-unread`, installer and release changes.
 
 `daemon.doctor` accepts an optional `{"unread": true}` and then answers `{"unread": <count or null>}` only. Older daemons ignore the parameter and send their full report; the command line reports that instead of guessing.
@@ -74,7 +74,7 @@ A bot between turns has no loop of its own, and a stdio MCP server cannot start 
 ## Compatibility
 
 - An older `agentchat-mcp` ignores `--grokbot=<name>` with a warning (U11).
-- A rollback leaves `host-profile.json` and `<state_dir>/grokbot/` in place; older binaries never read them.
+- A rollback leaves `host-profile.json`, `<data_dir>/{secrets,grokbot}/`, and any pre-existing `<state_dir>/{secrets,grokbot}/` copies in place; older binaries keep reading `<state_dir>` cleanly.
 - Ordinary machines: `connectors/grokbot` is not registered, `agentchat grokbot` is hidden and refused, and reports keep their exact shape. Tests: `apps/cli/tests/ordinary_machine.rs`, `apps/daemon/tests/grokbot_e2e.rs`.
 - One change reaches every machine: `agentchatd` now refuses to start when `agentchat.db` exists but `store-key` does not. It could not start before either, but it first stored a new key that could never open the database.
 

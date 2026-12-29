@@ -1,8 +1,11 @@
 //! On-disk registry of the bots that share one managed container, and their optional webhooks.
 //!
-//! `<state_dir>/grokbot/bots.json` lists the bots; `<state_dir>/grokbot/webhooks/<slug>.json` holds
-//! one bot's webhook. The daemon and the `agentchat` command line both write these files, so every
-//! change happens under one lock file and replaces the target atomically with an owner-only file.
+//! `<data_dir>/grokbot/bots.json` lists the bots and `<data_dir>/grokbot/webhooks/<slug>.json`
+//! holds one bot's webhook (co-located beside `agentchat.db` so ephemeral `XDG_STATE_HOME`
+//! restarts cannot wipe bot registrations). On first access, any existing legacy
+//! `<state_dir>/grokbot/` files are migrated automatically without removing the legacy copies.
+//! The daemon and the `agentchat` command line both write these files, so every change happens
+//! under one lock file and replaces the target atomically with an owner-only file.
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -95,18 +98,31 @@ impl BotWebhook {
     }
 }
 
-/// Bots registered under one daemon state directory.
+/// Bots registered under one durable directory (with optional automatic migration from a legacy
+/// `<state_dir>/grokbot` directory).
 #[derive(Clone, Debug)]
 pub struct BotRegistry {
     dir: PathBuf,
+    legacy_dir: Option<PathBuf>,
 }
 
 impl BotRegistry {
     #[must_use]
-    pub fn new(state_dir: &Path) -> Self {
+    pub fn new(root_dir: &Path) -> Self {
         Self {
-            dir: state_dir.join(BOT_CONNECTOR_ID),
+            dir: root_dir.join(BOT_CONNECTOR_ID),
+            legacy_dir: None,
         }
+    }
+
+    /// Co-locates the Grokbot bot and webhook registry under `data_dir/grokbot` beside
+    /// `agentchat.db`, automatically migrating any legacy `state_dir/grokbot` files on first use.
+    #[must_use]
+    pub fn for_grokbot(data_dir: &Path, legacy_state_dir: &Path) -> Self {
+        let dir = data_dir.join(BOT_CONNECTOR_ID);
+        let legacy = legacy_state_dir.join(BOT_CONNECTOR_ID);
+        let legacy_dir = (legacy != dir).then_some(legacy);
+        Self { dir, legacy_dir }
     }
 
     fn bots_path(&self) -> PathBuf {
@@ -121,11 +137,63 @@ impl BotRegistry {
         Ok(self.webhooks_dir().join(format!("{}.json", check(slug)?)))
     }
 
+    /// Migrates `bots.json` and `webhooks/*.json` from `legacy_dir` into `self.dir` once if the
+    /// new location does not yet have a `bots.json` file. Legacy files are preserved for rollback.
+    ///
+    /// # Errors
+    /// Damaged legacy files or I/O failures.
+    pub fn ensure_migrated(&self) -> Result<(), BotError> {
+        let Some(legacy) = &self.legacy_dir else {
+            return Ok(());
+        };
+        if self.bots_path().exists() {
+            return Ok(());
+        }
+        let legacy_bots = legacy.join("bots.json");
+        if !legacy_bots.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        if self.bots_path().exists() {
+            return Ok(());
+        }
+        let Some(raw) = read_regular(&legacy_bots)? else {
+            return Ok(());
+        };
+        let damaged = || BotError::Damaged(legacy_bots.display().to_string());
+        let file: BotsFile = serde_json::from_slice(&raw).map_err(|_| damaged())?;
+        if file.version != BOTS_FILE_VERSION {
+            return Err(damaged());
+        }
+        let slugs: BTreeSet<String> = file.bots.into_iter().map(|b| b.slug).collect();
+        if slugs.len() > MAX_BOTS || slugs.iter().any(|s| validate_bot_slug(s).is_err()) {
+            return Err(damaged());
+        }
+        for slug in &slugs {
+            let src = legacy.join("webhooks").join(format!("{slug}.json"));
+            let dst = self.webhook_path(slug)?;
+            if !dst.exists()
+                && let Some(hook_raw) = read_regular(&src)?
+            {
+                let hook: BotWebhook = serde_json::from_slice(&hook_raw)
+                    .map_err(|_| BotError::Invalid(format!("the webhook for {slug} is damaged")))?;
+                write_private(&dst, &hook)?;
+            }
+        }
+        self.write_bots(slugs.into_iter().collect())?;
+        Ok(())
+    }
+
     /// Registered bot names, sorted. A missing file means none.
     ///
     /// # Errors
     /// `Damaged` when the file is not a valid list, `Io` when it cannot be read.
     pub fn list(&self) -> Result<Vec<String>, BotError> {
+        self.ensure_migrated()?;
+        self.list_without_migrate()
+    }
+
+    fn list_without_migrate(&self) -> Result<Vec<String>, BotError> {
         let path = self.bots_path();
         let Some(raw) = read_regular(&path)? else {
             return Ok(Vec::new());
@@ -149,12 +217,13 @@ impl BotRegistry {
     /// Invalid name, too many bots, or [`BotRegistry::list`] and write failures.
     pub fn add(&self, slug: &str) -> Result<bool, BotError> {
         check(slug)?;
+        self.ensure_migrated()?;
         // The usual case is a known bot reconnecting; that needs neither the lock nor a write.
-        if self.list()?.iter().any(|s| s == slug) {
+        if self.list_without_migrate()?.iter().any(|s| s == slug) {
             return Ok(false);
         }
         let _lock = self.lock()?;
-        let mut slugs = self.list()?;
+        let mut slugs = self.list_without_migrate()?;
         if slugs.iter().any(|s| s == slug) {
             return Ok(false);
         }
@@ -174,8 +243,9 @@ impl BotRegistry {
     /// Invalid name, or [`BotRegistry::list`] and write failures.
     pub fn remove(&self, slug: &str) -> Result<bool, BotError> {
         let webhook = self.webhook_path(slug)?;
+        self.ensure_migrated()?;
         let _lock = self.lock()?;
-        let mut slugs = self.list()?;
+        let mut slugs = self.list_without_migrate()?;
         let before = slugs.len();
         slugs.retain(|s| s != slug);
         remove_if_present(&webhook)?;
@@ -192,6 +262,7 @@ impl BotRegistry {
     /// Invalid name, unreadable or damaged file.
     pub fn webhook(&self, slug: &str) -> Result<Option<BotWebhook>, BotError> {
         let path = self.webhook_path(slug)?;
+        self.ensure_migrated()?;
         read_regular(&path)?
             .map(|raw| {
                 serde_json::from_slice(&raw)
@@ -207,8 +278,9 @@ impl BotRegistry {
     pub fn set_webhook(&self, slug: &str, webhook: &BotWebhook) -> Result<(), BotError> {
         webhook.validate()?;
         let path = self.webhook_path(slug)?;
+        self.ensure_migrated()?;
         let _lock = self.lock()?;
-        if !self.list()?.iter().any(|s| s == slug) {
+        if !self.list_without_migrate()?.iter().any(|s| s == slug) {
             return Err(BotError::Invalid(format!("no bot named {slug}")));
         }
         write_private(&path, webhook)
@@ -220,6 +292,7 @@ impl BotRegistry {
     /// Invalid name or a delete failure.
     pub fn clear_webhook(&self, slug: &str) -> Result<bool, BotError> {
         let path = self.webhook_path(slug)?;
+        self.ensure_migrated()?;
         let _lock = self.lock()?;
         remove_if_present(&path)
     }
@@ -445,6 +518,57 @@ mod tests {
             assert!(reg.add("other").is_err(), "{raw}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         }
+    }
+
+    #[test]
+    fn legacy_state_dir_bots_and_webhooks_migrate_into_data_dir_and_survive_state_wipe() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let state_dir = root.path().join("state");
+
+        // Seed v0.149-style bots + webhooks under `<state_dir>/grokbot/`.
+        let legacy = BotRegistry::new(&state_dir);
+        legacy.add("it-bot").unwrap();
+        legacy.add("lead-reassignment").unwrap();
+        legacy
+            .set_webhook(
+                "it-bot",
+                &BotWebhook {
+                    url: "https://hooks.example.com/it".into(),
+                    bearer: Some("bearer-secret-token-123".into()),
+                    hmac_secret: Some("hmac-secret-token-456".into()),
+                },
+            )
+            .unwrap();
+
+        // Reading through `for_grokbot(data_dir, state_dir)` migrates everything into `data_dir`
+        // while leaving `state_dir` intact for rollback safety.
+        let reg = BotRegistry::for_grokbot(&data_dir, &state_dir);
+        assert_eq!(
+            reg.list().unwrap(),
+            vec!["it-bot".to_string(), "lead-reassignment".to_string()]
+        );
+        let migrated_hook = reg.webhook("it-bot").unwrap().unwrap();
+        assert_eq!(migrated_hook.url, "https://hooks.example.com/it");
+        assert_eq!(
+            migrated_hook.bearer.as_deref(),
+            Some("bearer-secret-token-123")
+        );
+        assert!(state_dir.join("grokbot/bots.json").is_file());
+        assert!(data_dir.join("grokbot/bots.json").is_file());
+        assert!(data_dir.join("grokbot/webhooks/it-bot.json").is_file());
+
+        // Wiping `state_dir` completely leaves bots and webhooks 100% intact in `data_dir`.
+        std::fs::remove_dir_all(&state_dir).unwrap();
+        let after_wipe = BotRegistry::for_grokbot(&data_dir, &state_dir);
+        assert_eq!(
+            after_wipe.list().unwrap(),
+            vec!["it-bot".to_string(), "lead-reassignment".to_string()]
+        );
+        assert_eq!(
+            after_wipe.webhook("it-bot").unwrap().unwrap().url,
+            "https://hooks.example.com/it"
+        );
     }
 
     #[test]
