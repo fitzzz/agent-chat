@@ -249,7 +249,37 @@ if [ "$TARGET_OS" = "linux" ]; then
 else
   CORE_DIR="$REPO/target/$RUST_TARGET/release"
   TRAY_DIR="$REPO/target/$RUST_TARGET/release"
-  (cd "$REPO" && cargo build --release --locked --target "$RUST_TARGET" -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
+  if [ "$HOST_OS" = "Linux" ]; then
+    # Cross-compile macOS Rust binaries from Linux using cargo-zigbuild + macOS SDK (zero CI).
+    MACOS_SDK="${AGENTCHAT_MACOS_SDK:-${SDKROOT:-}}"
+    if [ -z "$MACOS_SDK" ]; then
+      for cand in "$HOME/.local/share/macos-sdk"/MacOSX*.sdk; do
+        if [ -d "$cand" ]; then
+          MACOS_SDK="$cand"
+        fi
+      done
+    fi
+    if [ -z "$MACOS_SDK" ] || [ ! -d "$MACOS_SDK" ]; then
+      echo "build-release: macOS SDK not found (set AGENTCHAT_MACOS_SDK or install under ~/.local/share/macos-sdk/MacOSX*.sdk)" >&2
+      exit 1
+    fi
+    export SDKROOT="$MACOS_SDK"
+    export PATH="$HOME/.cargo/bin:$PATH"
+    RUST_TARGET_UPPER="$(printf '%s' "$RUST_TARGET" | tr '[:lower:]-' '[:upper:]_')"
+    RUST_TARGET_UNDERSCORE="$(printf '%s' "$RUST_TARGET" | tr '-' '_')"
+    export "CARGO_TARGET_${RUST_TARGET_UPPER}_RUSTFLAGS=-L framework=${MACOS_SDK}/System/Library/Frameworks -L native=${MACOS_SDK}/usr/lib"
+    export "CFLAGS_${RUST_TARGET_UNDERSCORE}=-isysroot ${MACOS_SDK}"
+    if cargo-zigbuild --version >/dev/null 2>&1 && zig version >/dev/null 2>&1; then
+      (cd "$REPO" && cargo zigbuild --release --locked --target "$RUST_TARGET" -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
+    elif command -v mise >/dev/null 2>&1; then
+      (cd "$REPO" && mise x zig@0.16.0 cargo-zigbuild@0.25.1 -- cargo zigbuild --release --locked --target "$RUST_TARGET" -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
+    else
+      echo "build-release: cargo-zigbuild and zig are required to cross-compile $TARGET from Linux" >&2
+      exit 1
+    fi
+  else
+    (cd "$REPO" && cargo build --release --locked --target "$RUST_TARGET" -p agentchat-cli -p agentchat-daemon -p agentchat-mcp)
+  fi
 fi
 
 verify_bin_version() {
@@ -328,15 +358,33 @@ if [ "$TARGET_OS" = "linux" ]; then
   fi
 elif [ "$TARGET_OS" = "darwin" ]; then
   SIGN_ID="${AGENTCHAT_CODESIGN_IDENTITY:--}"
-  for bin in $BUILT_BINS; do
-    codesign --force --sign "$SIGN_ID" --identifier "dev.agentchat.${bin}" "$BIN_DIR/$bin"
-    codesign --verify --strict "$BIN_DIR/$bin"
-    got_archs="$(lipo -archs "$BIN_DIR/$bin")"
-    if [ "$got_archs" != "$LIPO_ARCH" ]; then
-      echo "build-release: unexpected lipo arch for $bin: got '$got_archs', expected '$LIPO_ARCH'" >&2
+  if [ "$HOST_OS" = "Darwin" ]; then
+    for bin in $BUILT_BINS; do
+      codesign --force --sign "$SIGN_ID" --identifier "dev.agentchat.${bin}" "$BIN_DIR/$bin"
+      codesign --verify --strict "$BIN_DIR/$bin"
+      got_archs="$(lipo -archs "$BIN_DIR/$bin")"
+      if [ "$got_archs" != "$LIPO_ARCH" ]; then
+        echo "build-release: unexpected lipo arch for $bin: got '$got_archs', expected '$LIPO_ARCH'" >&2
+        exit 1
+      fi
+    done
+  else
+    if ! command -v rcodesign >/dev/null 2>&1; then
+      echo "build-release: rcodesign (apple-codesign) is required to sign $TARGET Mach-O binaries on $HOST_OS" >&2
       exit 1
     fi
-  done
+    for bin in $BUILT_BINS; do
+      rcodesign sign --binary-identifier "dev.agentchat.${bin}" "$BIN_DIR/$bin"
+      file_desc="$(file -b "$BIN_DIR/$bin")"
+      case "$file_desc" in
+        *"Mach-O 64-bit"*"$LIPO_ARCH"*) ;;
+        *)
+          echo "build-release: unexpected Mach-O type for $bin: got '$file_desc', expected $LIPO_ARCH" >&2
+          exit 1
+          ;;
+      esac
+    done
+  fi
   if [ "$CAN_EXEC" -ne 1 ]; then
     echo "build-release: note: skipped --version execution for cross-compiled $TARGET binaries (host is $HOST_OS $HOST_ARCH)" >&2
   fi
@@ -407,7 +455,11 @@ tar -xzf "$ARCHIVE" -C "$VERIFY_TMP"
 for bin in $BUILT_BINS; do
   verify_bin_version "$bin" "$VERIFY_TMP/$bin"
   if [ "$TARGET_OS" = "darwin" ]; then
-    codesign --verify --strict "$VERIFY_TMP/$bin"
+    if [ "$HOST_OS" = "Darwin" ]; then
+      codesign --verify --strict "$VERIFY_TMP/$bin"
+    else
+      rcodesign print-signature-info "$VERIFY_TMP/$bin" >/dev/null
+    fi
   fi
 done
 

@@ -125,26 +125,25 @@ fn is_claude_name(name: &str) -> bool {
 }
 
 fn is_claude_process(name: &str, exe: Option<&std::path::Path>, cmdline: &[String]) -> bool {
+    let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
+    let norm_argv0 = argv0.replace('\\', "/").to_ascii_lowercase();
+    let norm_exe = exe
+        .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+        .unwrap_or_default();
+    // Exclude macOS Claude Desktop GUI app bundles (e.g. /Applications/Claude.app/Contents/MacOS/Claude)
+    // and their Electron helper processes — those are never Claude Code CLI sessions.
+    if norm_exe.contains(".app/contents/") || norm_argv0.contains(".app/contents/") {
+        return false;
+    }
     if is_claude_name(&normalized_basename(name)) {
         return true;
     }
-    let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
     let argv0_base = normalized_basename(argv0);
     if is_claude_name(&argv0_base) {
         return true;
     }
-    let norm_argv0 = argv0.replace('\\', "/").to_ascii_lowercase();
-    if norm_argv0.contains("/claude/versions/") {
+    if norm_argv0.contains("/claude/versions/") || norm_exe.contains("/claude/versions/") {
         return true;
-    }
-    if let Some(exe_path) = exe {
-        let norm_exe = exe_path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        if norm_exe.contains("/claude/versions/") {
-            return true;
-        }
     }
     if matches!(argv0_base.as_str(), "node" | "bun" | "deno") {
         for arg in cmdline.iter().skip(1).take(3) {
@@ -960,6 +959,12 @@ mod tests {
                 "claude".to_string(),
                 "PreToolUse".to_string(),
             ],
+        ));
+        // Claude Desktop macOS Electron app must never be mistaken for a Claude Code CLI session.
+        assert!(!is_claude_process(
+            "Claude",
+            Some(Path::new("/Applications/Claude.app/Contents/MacOS/Claude")),
+            &["/Applications/Claude.app/Contents/MacOS/Claude".to_string()],
         ));
     }
 }
