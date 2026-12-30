@@ -137,7 +137,7 @@ async fn legacy_device_opens_primary_share_link_cached_and_on_demand() {
 }
 
 #[tokio::test]
-async fn primary_device_opens_legacy_share_link_and_preserves_server_url() {
+async fn primary_device_opens_legacy_share_link_and_legacy_device_mints_primary_url() {
     let world = World::new();
     world.team.lock().server_origins = vec![PRIMARY_ORIGIN.into(), LEGACY_ORIGIN.into()];
 
@@ -148,6 +148,8 @@ async fn primary_device_opens_legacy_share_link_and_preserves_server_url() {
         .node_with("BobPrimary", cfg_for(PRIMARY_ORIGIN), None, None)
         .await;
 
+    // A device still signed into the legacy vanity domain automatically mints outgoing share
+    // links with the server's canonical primary origin while keeping its configured server_url.
     let shared = alice_legacy
         .engine
         .share_session(&alice_legacy.me_mcp(), share_params("legacy-session"))
@@ -156,12 +158,21 @@ async fn primary_device_opens_legacy_share_link_and_preserves_server_url() {
     assert!(
         shared
             .share_url
-            .starts_with(&format!("{LEGACY_ORIGIN}/s/sh_"))
+            .starts_with(&format!("{PRIMARY_ORIGIN}/s/sh_")),
+        "expected canonical primary origin in minted share URL, got {}",
+        shared.share_url
+    );
+    assert_eq!(
+        alice_legacy.engine.status().await.server_url.as_deref(),
+        Some(LEGACY_ORIGIN)
     );
 
+    // A primary-domain device still opens an older-client link carrying the legacy vanity origin.
+    let mut legacy_client_link = ShareLink::parse_url(&shared.share_url).unwrap();
+    legacy_client_link.server = LEGACY_ORIGIN.to_string();
     let opened = bob_primary
         .engine
-        .open_share(&shared.share_url)
+        .open_share(&legacy_client_link.to_https_url())
         .await
         .unwrap();
     assert_eq!(opened.title, "legacy-session");

@@ -883,6 +883,12 @@ pub struct State {
     /// Server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat` (`ROOM-HISTORY-001`).
     /// Defaults to `LEGACY_MAX_TTL_S` (72 h) until discovered for zero-breaking rolling compat.
     pub server_mailbox_ttl_s: Option<u32>,
+    /// Canonical primary origin advertised first by the configured server via
+    /// `/.well-known/agent-chat` (`ServerInfo.server_origins[0]`), populated only when
+    /// `server_origins` matches `server_url`'s scheme and includes `server_url`'s canonical
+    /// origin. Used when minting outgoing share links so legacy-domain devices emit the
+    /// server's primary custom domain without re-enrolling.
+    pub(crate) server_canonical_origin: Option<String>,
     /// Canonical alias origins advertised by the configured server via `/.well-known/agent-chat`
     /// (`ServerInfo.server_origins`), filtered to match `server_url`'s scheme so HTTPS devices
     /// never accept an HTTP downgrade. Cleared whenever `server_info_generation` bumps.
@@ -958,11 +964,12 @@ pub struct State {
 }
 
 impl State {
-    /// Clears cached `/.well-known/agent-chat` discovery state (`server_mailbox_ttl_s` and
-    /// `server_alias_origins`) and bumps `server_info_generation` so stale in-flight
-    /// `server_info()` completions never overwrite newer state (`F-13`).
+    /// Clears cached `/.well-known/agent-chat` discovery state (`server_mailbox_ttl_s`,
+    /// `server_canonical_origin`, and `server_alias_origins`) and bumps `server_info_generation`
+    /// so stale in-flight `server_info()` completions never overwrite newer state (`F-13`).
     pub(crate) fn reset_server_info(&mut self) {
         self.server_mailbox_ttl_s = None;
+        self.server_canonical_origin = None;
         self.server_alias_origins.clear();
         self.server_info_generation = self.server_info_generation.wrapping_add(1);
     }

@@ -291,12 +291,14 @@ impl Engine {
                 if info.mailbox_ttl_s > 0 {
                     st.server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
                 }
-                let configured_scheme = st
+                let configured_origin = st
                     .server_url
                     .as_deref()
-                    .and_then(crate::share::canonical_origin)
+                    .and_then(crate::share::canonical_origin);
+                let configured_scheme = configured_origin
+                    .as_deref()
                     .and_then(|origin| origin.split_once("://").map(|(s, _)| s.to_owned()));
-                st.server_alias_origins = match configured_scheme.as_deref() {
+                let valid_origins: Vec<String> = match configured_scheme.as_deref() {
                     Some(expected_scheme) => info
                         .server_origins
                         .iter()
@@ -307,8 +309,16 @@ impl Engine {
                                 .is_some_and(|(scheme, _)| scheme == expected_scheme)
                         })
                         .collect(),
-                    None => BTreeSet::new(),
+                    None => Vec::new(),
                 };
+                st.server_canonical_origin = configured_origin.as_deref().and_then(|cur| {
+                    valid_origins
+                        .iter()
+                        .any(|origin| origin == cur)
+                        .then(|| valid_origins.first().cloned())
+                        .flatten()
+                });
+                st.server_alias_origins = valid_origins.into_iter().collect();
                 st.last_server_info_refresh_at = Some(now);
             }
         }

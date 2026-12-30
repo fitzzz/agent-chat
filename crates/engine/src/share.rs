@@ -432,11 +432,22 @@ impl Engine {
                 .or_default()
                 .insert(record.id.clone());
         }
-        let server = self
-            .state()
-            .server_url
-            .clone()
-            .unwrap_or_else(|| "https://agent-chat.invalid".to_string());
+        let need_server_info = {
+            let st = self.state();
+            st.server_canonical_origin.is_none()
+                && st.last_server_info_refresh_at.is_none()
+                && st.server_url.is_some()
+        };
+        if need_server_info {
+            self.refresh_server_info().await;
+        }
+        let server = {
+            let st = self.state();
+            st.server_canonical_origin
+                .clone()
+                .or_else(|| st.server_url.clone())
+                .unwrap_or_else(|| "https://agent-chat.invalid".to_string())
+        };
         let link = ShareLink {
             server,
             share: record.id.clone(),
