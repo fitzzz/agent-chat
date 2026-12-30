@@ -409,10 +409,11 @@ pub async fn prune_orphaned_grantee_sessions(now: i64) -> laravel::Result<u64> {
 
 /// Stops a shared session, revokes all of its open shares and active grants, expires its pending
 /// setting requests, revokes every active grant whose grantee side is paired to this session
-/// (symmetric disconnect), and retires any orphaned grantee-only sessions on the far end.
+/// (symmetric disconnect), retires any orphaned grantee-only sessions on the far end, and cleans
+/// up orphaned encrypted attachment blobs.
 pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
     let now = now_ms();
-    laravel::db::transaction(async |_tx| {
+    let (outcome, deleted_blobs) = laravel::db::transaction(async |_tx| {
         super::settings::lock_session(id).await?;
         let grantees = db::query!(
             "SELECT DISTINCT grantee_user_id FROM grants \
@@ -432,6 +433,14 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
              JOIN shared_sessions s ON s.id = g.shared_session_id \
              JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
              WHERE gs.id = {id} AND g.revoked_at IS NULL"
+        )
+        .select_as::<i64>()
+        .await?;
+        let revoked_grant_ids = db::query!(
+            "SELECT id FROM grants WHERE revoked_at IS NULL \
+             AND (shared_session_id = {id} \
+                  OR grantee_shared_session_id IN \
+                    (SELECT public_id FROM shared_sessions WHERE id = {id}))"
         )
         .select_as::<i64>()
         .await?;
@@ -479,29 +488,55 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
         )
         .update()
         .await?;
+        let mut deleted_blobs = super::blobs::cleanup_for_sessions_in_tx(&[id]).await?;
+        deleted_blobs
+            .extend(super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?);
+        deleted_blobs.sort();
+        deleted_blobs.dedup();
         super::settings::expire_pending_for_session(id).await?;
         let retired_grantee_devices =
             retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
-        Ok(StopOutcome {
-            grantees,
-            paired_owner_devices,
-            retired_grantee_devices,
-            group_co_members,
-        })
+        Ok((
+            StopOutcome {
+                grantees,
+                paired_owner_devices,
+                retired_grantee_devices,
+                group_co_members,
+            },
+            deleted_blobs,
+        ))
     })
-    .await
+    .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok(outcome)
 }
 
-/// Runs the per-device session/share/grant teardown inside an existing database transaction.
+/// Runs the per-device session/share/grant/blob teardown inside an existing database transaction.
+/// Returns the stop outcome plus deleted blob `public_id`s whose storage objects must be purged
+/// after commit.
 pub(crate) async fn stop_all_for_device_in_tx(
     device_id: i64,
     now: i64,
-) -> laravel::Result<StopOutcome> {
+) -> laravel::Result<(StopOutcome, Vec<String>)> {
     let device_public: String = db::query!("SELECT public_id FROM devices WHERE id = {device_id}")
         .scalar::<String>()
         .await?
         .unwrap_or_default();
     let has_device_public = !device_public.is_empty();
+    let owned_session_ids =
+        db::query!("SELECT id FROM shared_sessions WHERE device_id = {device_id}")
+            .select_as::<i64>()
+            .await?;
+    let revoked_grant_ids = db::query!(
+        "SELECT id FROM grants WHERE revoked_at IS NULL \
+         AND (grantee_shared_session_id IN \
+                (SELECT public_id FROM shared_sessions WHERE device_id = {device_id}) \
+              OR ({has_device_public} AND grantee_device_id = {device_public}) \
+              OR shared_session_id IN \
+                (SELECT id FROM shared_sessions WHERE device_id = {device_id}))"
+    )
+    .select_as::<i64>()
+    .await?;
     let grantees = db::query!(
         "SELECT DISTINCT g.grantee_user_id FROM grants g \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
@@ -578,21 +613,33 @@ pub(crate) async fn stop_all_for_device_in_tx(
     )
     .update()
     .await?;
+    let mut deleted_blobs = super::blobs::cleanup_for_sessions_in_tx(&owned_session_ids).await?;
+    deleted_blobs
+        .extend(super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?);
+    deleted_blobs.sort();
+    deleted_blobs.dedup();
     let retired_grantee_devices =
         retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
-    Ok(StopOutcome {
-        grantees,
-        paired_owner_devices,
-        retired_grantee_devices,
-        group_co_members,
-    })
+    Ok((
+        StopOutcome {
+            grantees,
+            paired_owner_devices,
+            retired_grantee_devices,
+            group_co_members,
+        },
+        deleted_blobs,
+    ))
 }
 
 /// Stops all shared sessions owned by `device_id`, revoking their open shares, their active
 /// grants, and the grants paired to them from the grantee side.
 pub async fn stop_all_for_device(device_id: i64) -> laravel::Result<StopOutcome> {
     let now = now_ms();
-    laravel::db::transaction(async |_tx| stop_all_for_device_in_tx(device_id, now).await).await
+    let (outcome, deleted_blobs) =
+        laravel::db::transaction(async |_tx| stop_all_for_device_in_tx(device_id, now).await)
+            .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok(outcome)
 }
 
 /// The grantee half of `POST /api/v1/grants/{grant}/connect`.
@@ -855,14 +902,20 @@ pub struct RevokeShareOutcome {
     pub group_co_members: Vec<i64>,
 }
 
-/// Atomically revokes a share, every grant redeemed through it, and any orphaned grantee-only
-/// sessions paired solely through those grants. Safe to retry idempotently.
+/// Atomically revokes a share, every grant redeemed through it, any orphaned grantee-only
+/// sessions paired solely through those grants, and cleans up affected attachment blobs.
+/// Safe to retry idempotently.
 pub async fn revoke_share(id: i64) -> laravel::Result<RevokeShareOutcome> {
     let now = now_ms();
-    db::transaction(async |_tx| {
+    let (outcome, deleted_blobs) = db::transaction(async |_tx| {
         db::query!("UPDATE shares SET revoked_at = {now} WHERE id = {id} AND revoked_at IS NULL")
             .update()
             .await?;
+        let revoked_grant_ids = db::query!(
+            "SELECT id FROM grants WHERE share_id = {id} AND revoked_at IS NULL"
+        )
+        .select_as::<i64>()
+        .await?;
         let grantees = db::query!(
             "SELECT DISTINCT grantee_user_id FROM grants WHERE share_id = {id} AND revoked_at IS NULL"
         )
@@ -879,6 +932,8 @@ pub async fn revoke_share(id: i64) -> laravel::Result<RevokeShareOutcome> {
         )
         .update()
         .await?;
+        let deleted_blobs =
+            super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?;
         let group_co_members = db::query!(
             "SELECT DISTINCT g.grantee_user_id FROM shares sh \
              JOIN shared_sessions s ON s.id = sh.shared_session_id \
@@ -893,13 +948,18 @@ pub async fn revoke_share(id: i64) -> laravel::Result<RevokeShareOutcome> {
         .await?;
         let retired_grantee_devices =
             retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
-        Ok(RevokeShareOutcome {
-            grantees,
-            retired_grantee_devices,
-            group_co_members,
-        })
+        Ok((
+            RevokeShareOutcome {
+                grantees,
+                retired_grantee_devices,
+                group_co_members,
+            },
+            deleted_blobs,
+        ))
     })
-    .await
+    .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok(outcome)
 }
 
 /// Builds the wire [`ShareRecord`] (zero `#fragment` material: the descriptor is sealed).
@@ -1215,18 +1275,19 @@ pub struct RevokeGrantOutcome {
     pub remaining_co_members: Vec<i64>,
 }
 
-/// Atomically revokes one grant, retires its paired grantee-only session if orphaned, and returns
-/// affected users/devices for live notification (`DELETE /api/v1/grants/{grant}`). Idempotent when
-/// already revoked.
+/// Atomically revokes one grant, retires its paired grantee-only session if orphaned, cleans up
+/// affected attachment blobs (immediately deleting group blobs when the last unacked member was
+/// removed), and returns affected users/devices for live notification
+/// (`DELETE /api/v1/grants/{grant}`). Idempotent when already revoked.
 pub async fn revoke_grant(grant_pk: i64) -> laravel::Result<RevokeGrantOutcome> {
     let now = now_ms();
-    db::transaction(async |_tx| {
+    let (outcome, deleted_blobs) = db::transaction(async |_tx| {
         let Some(initial) = find_grant(grant_pk).await? else {
-            return Ok(RevokeGrantOutcome::default());
+            return Ok((RevokeGrantOutcome::default(), Vec::new()));
         };
         super::settings::lock_session(initial.shared_session_id).await?;
         let Some(grant) = find_grant(grant_pk).await? else {
-            return Ok(RevokeGrantOutcome::default());
+            return Ok((RevokeGrantOutcome::default(), Vec::new()));
         };
         let changed = db::query!(
             "UPDATE grants SET revoked_at = {now} WHERE id = {grant_pk} AND revoked_at IS NULL"
@@ -1234,15 +1295,20 @@ pub async fn revoke_grant(grant_pk: i64) -> laravel::Result<RevokeGrantOutcome> 
         .update()
         .await?;
         if changed == 0 {
-            return Ok(RevokeGrantOutcome {
-                revoked: false,
-                owner_device_id: grant.owner_device_id,
-                owner_user_id: grant.owner_user_id,
-                grantee_user_id: grant.grantee_user_id,
-                retired_grantee_devices: Vec::new(),
-                remaining_co_members: Vec::new(),
-            });
+            return Ok((
+                RevokeGrantOutcome {
+                    revoked: false,
+                    owner_device_id: grant.owner_device_id,
+                    owner_user_id: grant.owner_user_id,
+                    grantee_user_id: grant.grantee_user_id,
+                    retired_grantee_devices: Vec::new(),
+                    remaining_co_members: Vec::new(),
+                },
+                Vec::new(),
+            ));
         }
+        let deleted_blobs =
+            super::blobs::cleanup_after_grants_revoked_in_tx(&[grant_pk], now).await?;
         let retired_grantee_devices = match grant.grantee_shared_session_id.as_ref() {
             Some(grantee_session) => {
                 retire_orphaned_grantee_sessions(std::slice::from_ref(grantee_session), now).await?
@@ -1269,16 +1335,21 @@ pub async fn revoke_grant(grant_pk: i64) -> laravel::Result<RevokeGrantOutcome> 
         } else {
             Vec::new()
         };
-        Ok(RevokeGrantOutcome {
-            revoked: true,
-            owner_device_id: grant.owner_device_id,
-            owner_user_id: grant.owner_user_id,
-            grantee_user_id: grant.grantee_user_id,
-            retired_grantee_devices,
-            remaining_co_members,
-        })
+        Ok((
+            RevokeGrantOutcome {
+                revoked: true,
+                owner_device_id: grant.owner_device_id,
+                owner_user_id: grant.owner_user_id,
+                grantee_user_id: grant.grantee_user_id,
+                retired_grantee_devices,
+                remaining_co_members,
+            },
+            deleted_blobs,
+        ))
     })
-    .await
+    .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok(outcome)
 }
 
 #[derive(Debug, db::FromRow)]
@@ -1650,7 +1721,8 @@ pub struct RemoveMemberOutcome {
 
 /// Host-only tightening (Law L8): revokes active grants held by `participant_user_id` on
 /// `owner_session_id` (optionally scoped to one `device_public_id`), retires orphaned grantee-only
-/// sessions, and returns remaining group co-members for live refresh.
+/// sessions, cleans up affected attachment blobs, and returns remaining group co-members for live
+/// refresh.
 pub async fn revoke_group_member(
     owner_session_id: i64,
     participant_user_id: i64,
@@ -1660,8 +1732,58 @@ pub async fn revoke_group_member(
     let now = now_ms();
     let device_filter = device_public_id.map(str::to_owned);
     let session_filter = session_public_id.map(str::to_owned);
-    db::transaction(async |_tx| {
+    let (outcome, deleted_blobs) = db::transaction(async |_tx| {
         super::settings::lock_session(owner_session_id).await?;
+        let revoked_grant_ids = match (device_filter.as_deref(), session_filter.as_deref()) {
+            (Some(dev), Some(ss)) => {
+                db::query!(
+                    "SELECT id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_device_id = {dev} \
+                       AND grantee_shared_session_id = {ss} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<i64>()
+                .await?
+            }
+            (None, Some(ss)) => {
+                db::query!(
+                    "SELECT id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_shared_session_id = {ss} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<i64>()
+                .await?
+            }
+            (Some(dev), None) => {
+                db::query!(
+                    "SELECT id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND grantee_device_id = {dev} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<i64>()
+                .await?
+            }
+            (None, None) => {
+                db::query!(
+                    "SELECT id FROM grants \
+                     WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
+                       AND grantee_user_id = {participant_user_id} \
+                       AND revoked_at IS NULL"
+                )
+                .select_as::<i64>()
+                .await?
+            }
+        };
         let paired_grantee_sessions = match (device_filter.as_deref(), session_filter.as_deref()) {
             (Some(dev), Some(ss)) => {
                 db::query!(
@@ -1712,55 +1834,17 @@ pub async fn revoke_group_member(
                 .await?
             }
         };
-        let changed = match (device_filter.as_deref(), session_filter.as_deref()) {
-            (Some(dev), Some(ss)) => {
-                db::query!(
-                    "UPDATE grants SET revoked_at = {now} \
-                     WHERE shared_session_id = {owner_session_id} \
-                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
-                       AND grantee_user_id = {participant_user_id} \
-                       AND grantee_device_id = {dev} \
-                       AND grantee_shared_session_id = {ss} AND revoked_at IS NULL"
-                )
-                .update()
-                .await?
-            }
-            (None, Some(ss)) => {
-                db::query!(
-                    "UPDATE grants SET revoked_at = {now} \
-                     WHERE shared_session_id = {owner_session_id} \
-                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
-                       AND grantee_user_id = {participant_user_id} \
-                       AND grantee_shared_session_id = {ss} AND revoked_at IS NULL"
-                )
-                .update()
-                .await?
-            }
-            (Some(dev), None) => {
-                db::query!(
-                    "UPDATE grants SET revoked_at = {now} \
-                     WHERE shared_session_id = {owner_session_id} \
-                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
-                       AND grantee_user_id = {participant_user_id} \
-                       AND grantee_device_id = {dev} AND revoked_at IS NULL"
-                )
-                .update()
-                .await?
-            }
-            (None, None) => {
-                db::query!(
-                    "UPDATE grants SET revoked_at = {now} \
-                     WHERE shared_session_id = {owner_session_id} \
-                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
-                       AND grantee_user_id = {participant_user_id} AND revoked_at IS NULL"
-                )
-                .update()
-                .await?
-            }
-        };
-        if changed == 0 {
-            return Ok(RemoveMemberOutcome::default());
+        if revoked_grant_ids.is_empty() {
+            return Ok((RemoveMemberOutcome::default(), Vec::new()));
         }
+        db::query!(
+            "UPDATE grants SET revoked_at = {now} \
+             WHERE id IN ({...revoked_grant_ids}) AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        let deleted_blobs =
+            super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?;
         let retired_grantee_devices =
             retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
         let remaining_co_members = db::query!(
@@ -1773,13 +1857,18 @@ pub async fn revoke_group_member(
         )
         .select_as::<i64>()
         .await?;
-        Ok(RemoveMemberOutcome {
-            revoked: true,
-            retired_grantee_devices,
-            remaining_co_members,
-        })
+        Ok((
+            RemoveMemberOutcome {
+                revoked: true,
+                retired_grantee_devices,
+                remaining_co_members,
+            },
+            deleted_blobs,
+        ))
     })
-    .await
+    .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok(outcome)
 }
 
 /// Whether `user_id` holds an active (unrevoked, unexpired) grant on an active (non-stopped)

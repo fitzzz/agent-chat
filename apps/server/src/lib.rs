@@ -27,6 +27,7 @@ use crate::http::guards::DeviceTokens;
 use crate::http::middleware::HandleInertiaRequests;
 use crate::identity::ServerIdentity;
 use crate::relay::hub::Hub;
+use crate::store::blobs::BlobStorage;
 
 pub use console::prune;
 
@@ -91,6 +92,10 @@ pub fn configure() -> ApplicationBuilder {
                     laravel::task::background(relay::hub::run_redis_fan_in(fan_in))?;
                 }
                 Ok(hub)
+            });
+            app.singleton(async |app| {
+                let manager = laravel::storage::manager();
+                BlobStorage::from_config(app.config(), &manager)
             });
         })
         .with_auth(|auth, _| {

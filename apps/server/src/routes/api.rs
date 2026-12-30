@@ -1,10 +1,12 @@
 //! `/api/v1` routes.
 
 use laravel::auth::Authenticate;
+use laravel::http::middleware::{LimitBody, Timeout};
 use laravel::prelude::*;
 
+use crate::domain::limits::BLOB_PART_MAX_BYTES;
 use crate::http::guards::DeviceTokens;
-use crate::http::handlers::api::{account, friends, policy, shares, sync};
+use crate::http::handlers::api::{account, blobs, friends, policy, shares, sync};
 use crate::relay::fallback;
 
 pub fn routes(route: &mut Router) {
@@ -55,5 +57,22 @@ pub fn routes(route: &mut Router) {
             route.get("/mailbox", fallback::long_poll);
             route.post("/mailbox/ack", fallback::ack);
             route.get("/mailbox/stream", fallback::stream);
+
+            route.post("/blobs", blobs::create);
+            route
+                .put("/blobs/{id}/parts/{n}", blobs::put_part)
+                .middleware((
+                    LimitBody::bytes(BLOB_PART_MAX_BYTES),
+                    Timeout::after(2.minutes()),
+                ));
+            route
+                .post("/blobs/{id}/complete", blobs::complete)
+                .middleware(Timeout::after(2.minutes()));
+            route.get("/blobs/{id}", blobs::show);
+            route
+                .get("/blobs/{id}/parts/{n}", blobs::get_part)
+                .middleware(Timeout::after(2.minutes()));
+            route.post("/blobs/{id}/ack", blobs::ack);
+            route.delete("/blobs/{id}", blobs::delete);
         });
 }

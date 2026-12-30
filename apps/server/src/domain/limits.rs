@@ -102,3 +102,39 @@ pub const WS_UPGRADES_PER_MINUTE_PER_IP: u32 = 60;
 
 /// Maximum concurrent unauthenticated (pre-auth handshake) WebSocket sessions per server instance.
 pub const WS_MAX_PREAUTH_SESSIONS: usize = 128;
+
+// ---------------------------------------------------------------------------------------------
+// Blind encrypted attachment blob store (`ICR ATTACH-001`)
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum sealed size of a single encrypted blob part (`25 MiB` exact, matching
+/// `agentchat_crypto::BLOB_PART_SEALED_MAX_BYTES`, Fitz `T-163`).
+pub const BLOB_PART_MAX_BYTES: usize = 26_214_400;
+
+/// Maximum total sealed size of a single attachment blob (`80 MiB` = 64 MiB + Padmé + tags).
+pub const BLOB_MAX_SEALED_BYTES: u64 = 80 * 1024 * 1024;
+
+/// Maximum number of parts accepted for one blob (bounds metadata rows while supporting small
+/// test chunk sizes as well as 1 MiB / 25 MiB chunks).
+pub const BLOB_MAX_PARTS: u32 = 1_024;
+
+/// Maximum encrypted blob retention (`7 days`, matching `MAILBOX_TTL_S`, Fitz `#889` / `T-164`).
+pub const BLOB_TTL_S: u32 = 604_800;
+
+/// Maximum lifetime of an uncompleted multipart blob upload before hourly prune sweeps it (`24 h`).
+pub const BLOB_INCOMPLETE_TTL_S: u64 = 86_400;
+
+/// Per-device active encrypted blob byte quota (`2 GiB`).
+pub const BLOB_QUOTA_BYTES_PER_DEVICE: i64 = 2 * 1024 * 1024 * 1024;
+
+/// Per-grant active encrypted blob byte quota (`1 GiB`).
+pub const BLOB_QUOTA_BYTES_PER_GRANT: i64 = 1024 * 1024 * 1024;
+
+/// Per-device blob creation requests per `RATE_WINDOW_S` (10-minute sliding window).
+pub const BLOB_CREATES_PER_WINDOW: u32 = 600;
+
+/// Per-device blob part PUTs per `RATE_WINDOW_S` (10-minute sliding window).
+pub const BLOB_PART_PUTS_PER_WINDOW: u32 = 2_400;
+
+const _: () = assert!(BLOB_PART_MAX_BYTES == agentchat_crypto::BLOB_PART_SEALED_MAX_BYTES as usize);
+const _: () = assert!(BLOB_TTL_S == MAILBOX_TTL_S);

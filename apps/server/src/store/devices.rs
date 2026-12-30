@@ -477,18 +477,20 @@ pub async fn revoke_with_cleanup(
     user_id: i64,
 ) -> laravel::Result<(bool, super::shares::StopOutcome)> {
     let now = now_ms();
-    db::transaction(async |_tx| {
+    let (revoked, stopped, deleted_blobs) = db::transaction(async |_tx| {
         let changed = db::query!(
             "UPDATE devices SET revoked_at = {now} WHERE id = {id} AND user_id = {user_id} \
              AND revoked_at IS NULL"
         )
         .update()
         .await?;
-        let stopped = super::shares::stop_all_for_device_in_tx(id, now).await?;
+        let (stopped, deleted_blobs) = super::shares::stop_all_for_device_in_tx(id, now).await?;
         super::settings::expire_pending_for_device(id).await?;
-        Ok((changed > 0, stopped))
+        Ok((changed > 0, stopped, deleted_blobs))
     })
-    .await
+    .await?;
+    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    Ok((revoked, stopped))
 }
 
 /// Revokes a device owned by `user_id`, killing its bearer token and relay access.

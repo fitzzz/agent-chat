@@ -40,4 +40,30 @@ pub struct ServerSettings {
     /// Optional path to a signed connector compat feed (`index.json` + `index.json.sig`).
     #[env("AGENTCHAT_CONNECTOR_FEED")]
     pub connector_feed: Option<String>,
+
+    /// Enable or disable the blind encrypted attachment blob store (`on` by default; set to
+    /// `off` to omit `ServerInfo.blobs` and reject `/api/v1/blobs*`).
+    #[env("AGENTCHAT_BLOBS", default = "on")]
+    pub blobs: String,
+
+    /// Optional named `laravel::storage` disk for encrypted blobs (e.g. `blobs`, `s3`, `local`).
+    /// When unset, uses a configured `blobs` disk, a non-default cloud disk (`LARAVEL_CLOUD_DISK_CONFIG`),
+    /// or a private unmounted local disk.
+    #[env("AGENTCHAT_BLOB_DISK")]
+    pub blob_disk: Option<String>,
+
+    /// Optional local directory override for self-hosted private encrypted blob storage.
+    #[env("AGENTCHAT_BLOB_DIR")]
+    pub blob_dir: Option<String>,
+}
+
+impl ServerSettings {
+    /// Whether the blind encrypted attachment blob store is enabled.
+    #[must_use]
+    pub fn blobs_enabled(&self) -> bool {
+        !matches!(
+            self.blobs.trim().to_ascii_lowercase().as_str(),
+            "off" | "false" | "0" | "disabled" | "no"
+        )
+    }
 }

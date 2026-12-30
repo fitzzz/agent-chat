@@ -26,6 +26,7 @@ use crate::http::support::{
 };
 use crate::identity::ServerIdentity;
 use crate::relay::hub::Hub;
+use crate::store::blobs::BlobStorage;
 use crate::store::{devices, friends, logins, shares, users};
 
 const NO_STORE: [(&str, &str); 1] = [("cache-control", "no-store")];
@@ -44,7 +45,10 @@ fn slow_down_response() -> Response {
 }
 
 /// `GET /.well-known/agent-chat`
-pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
+pub async fn well_known(
+    identity: Inject<ServerIdentity>,
+    storage: Inject<BlobStorage>,
+) -> Json<ServerInfo> {
     Json(ServerInfo {
         api_version: SERVER_API_VERSION,
         product_name: Brand::CURRENT.product_name.to_owned(),
@@ -54,7 +58,7 @@ pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
         max_envelope_bytes: u32::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u32::MAX),
         mailbox_ttl_s: MAILBOX_TTL_S,
         server_origins: server_origins(),
-        blobs: None,
+        blobs: storage.store_info(),
     })
 }
 

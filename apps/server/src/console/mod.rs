@@ -7,29 +7,37 @@ use laravel::hash::{self, PasswordHash};
 use laravel::schedule::{self, Schedule};
 
 use crate::domain::{now_ms, validate_password};
-use crate::store::{logins, mailbox, shares, users};
+use crate::store::{blobs, logins, mailbox, shares, users};
 
 #[schedule::tasks]
 fn schedule(schedule: &mut Schedule) {
     schedule.command("mailbox:prune").hourly();
 }
 
-/// Deletes mailbox rows past their TTL (<= 7 d), stale device-login attempts, and retires
-/// orphaned grantee-only sessions whose paired grants have all expired.
+/// Deletes mailbox rows past their TTL (<= 7 d), stale device-login attempts, expired/incomplete
+/// encrypted blobs (<= 7 d / 24 h incomplete), and retires orphaned grantee-only sessions whose
+/// paired grants have all expired.
 pub async fn prune() -> laravel::Result<(u64, u64)> {
-    let now = now_ms();
-    let envelopes = mailbox::prune_expired(now).await?;
-    let logins = logins::prune(now).await?;
-    let _ = shares::prune_orphaned_grantee_sessions(now).await?;
+    let (envelopes, logins, _) = prune_all().await?;
     Ok((envelopes, logins))
 }
 
-/// Prune expired mailbox envelopes and stale device logins (runs hourly).
+/// Like [`prune`], also returning the number of expired/incomplete encrypted blobs pruned.
+pub async fn prune_all() -> laravel::Result<(u64, u64, u64)> {
+    let now = now_ms();
+    let envelopes = mailbox::prune_expired(now).await?;
+    let logins = logins::prune(now).await?;
+    let pruned_blobs = blobs::prune_expired_and_incomplete(now).await?;
+    let _ = shares::prune_orphaned_grantee_sessions(now).await?;
+    Ok((envelopes, logins, pruned_blobs))
+}
+
+/// Prune expired mailbox envelopes, stale device logins, and expired/incomplete blobs (runs hourly).
 #[command("mailbox:prune")]
 pub async fn prune_command(console: &mut Console) -> laravel::Result<()> {
-    let (envelopes, logins) = prune().await?;
+    let (envelopes, logins, pruned_blobs) = prune_all().await?;
     console.success(format!(
-        "Pruned {envelopes} expired envelope(s) and {logins} stale device login(s)."
+        "Pruned {envelopes} expired envelope(s), {logins} stale device login(s), and {pruned_blobs} blob(s)."
     ));
     Ok(())
 }

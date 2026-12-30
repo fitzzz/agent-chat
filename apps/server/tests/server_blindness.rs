@@ -15,22 +15,27 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentchat_crypto::open_envelope;
+use agentchat_crypto::{
+    BlobLayout, derive_blob_keys, open_blob_part, open_envelope, padded_len, seal_blob_part,
+};
 use agentchat_protocol::{
-    AnsweredBy, B64, BodyKind, ContentRef, EnvelopeBody, Intent, Provenance, Reply, Request,
-    TaskId, ThreadId, Timestamp,
+    AnsweredBy, AttachmentId, AttachmentKind, AttachmentRef, B64, BlobId, BlobSecret, BodyKind,
+    ContentRef, EnvelopeBody, Intent, Provenance, Reply, Request, TaskId, ThreadId, Timestamp,
 };
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use app::relay::hub::Hub;
 use app::relay::session::{self, Outbound, RELAY_HELLO_DOMAIN, prove_payload};
+use app::store::blobs::BlobStorage;
+use futures_util::StreamExt as _;
 use laravel::db::{self, AssertSqlSafe};
 use laravel::testing::prelude::*;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use support::{ShareOptions, TestDevice, create_share, enroll, now_ms, redeem, seal, user};
 use tokio::sync::mpsc;
 
 /// Tables the application owns (framework cache/session/migration tables are excluded).
-const APP_TABLES: [&str; 11] = [
+const APP_TABLES: [&str; 14] = [
     "users",
     "user_settings",
     "devices",
@@ -42,6 +47,9 @@ const APP_TABLES: [&str; 11] = [
     "setting_requests",
     "activity",
     "friends",
+    "blobs",
+    "blob_parts",
+    "blob_recipients",
 ];
 
 /// Column-name fragments that would indicate plaintext or secret storage.
@@ -65,7 +73,7 @@ const FORBIDDEN: [&str; 16] = [
 ];
 
 /// The only columns allowed to hold hashes or ciphertext, and what they hold.
-const ALLOWED_SENSITIVE: [(&str, &str); 7] = [
+const ALLOWED_SENSITIVE: [(&str, &str); 8] = [
     ("devices", "token_hash"),
     ("device_logins", "device_code_hash"),
     ("device_logins", "user_code_hash"),
@@ -73,6 +81,7 @@ const ALLOWED_SENSITIVE: [(&str, &str); 7] = [
     ("shares", "sealed_descriptor_b64"),
     ("mailbox", "sealed_json"),
     ("users", "password"),
+    ("blobs", "fetch_verifier_hex"),
 ];
 
 #[laravel::test]
@@ -136,6 +145,8 @@ async fn schema_reflection_finds_zero_plaintext_or_link_key_columns(_app: Applic
 const PROMPT: &str = "CANARY-PROMPT-6f1d0b9e";
 const REPLY: &str = "CANARY-REPLY-c43a71f2";
 const PATH: &str = "services/CANARY-PATH-88e2d5a1/ledger.rs";
+const ATTACH_FILENAME: &str = "CANARY-FILENAME-9a4e7c12.png";
+const ATTACH_PAYLOAD: &str = "CANARY-PAYLOAD-3b8f5e21-confidential-screenshot-bytes";
 
 fn encodings(canary: &[u8]) -> Vec<String> {
     vec![
@@ -209,6 +220,26 @@ async fn dump_database() -> String {
         }
     }
     dump
+}
+
+async fn dump_blob_storage() -> (Vec<u8>, String) {
+    let storage = laravel::resolve::<BlobStorage>().await.unwrap();
+    let disk = storage.disk().expect("blob storage enabled in test");
+    let mut raw = Vec::new();
+    let mut text = String::new();
+    let mut stream = disk.all_files("");
+    while let Some(entry) = stream.next().await {
+        let path = entry.unwrap();
+        let bytes = disk.get_with_limit(&path, 80 * 1024 * 1024).await.unwrap();
+        text.push_str(&format!(
+            "{path} len={} hex={} lossy={}\n",
+            bytes.len(),
+            hex::encode(&bytes),
+            String::from_utf8_lossy(&bytes)
+        ));
+        raw.extend_from_slice(&bytes);
+    }
+    (raw, text)
 }
 
 async fn ws_session(
@@ -300,7 +331,60 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
     traffic.request("POST", "redeem", &redeem_body);
     let grant = redeem(&app, &bob, &share).await;
 
-    // Bob asks (prompt + source path canaries) over HTTPS.
+    // Bob encrypts an attachment (Canaries 5 & 6: filename + payload bytes) and uploads it to the
+    // blind blob store before referencing it inside the E2EE envelope.
+    let blob_id = BlobId::from_timestamp_and_random(now_ms(), [9; 10]);
+    let attach_id = AttachmentId::from_timestamp_and_random(now_ms(), [10; 10]);
+    let blob_secret = BlobSecret::from_bytes([0x5A; 32]);
+    let blob_keys = derive_blob_keys(&blob_secret, &blob_id);
+    let plain_bytes = ATTACH_PAYLOAD.as_bytes();
+    let padded_size = padded_len(plain_bytes.len() as u64);
+    let mut padded_plain = vec![0u8; usize::try_from(padded_size).unwrap()];
+    padded_plain[..plain_bytes.len()].copy_from_slice(plain_bytes);
+    let blob_layout = BlobLayout {
+        blob: blob_id.clone(),
+        padded_size,
+        part_size: 1_024,
+    };
+    let sealed_part0 = seal_blob_part(&blob_keys, &blob_layout, 0, &padded_plain).unwrap();
+    let part0_sha: [u8; 32] = Sha256::digest(&sealed_part0).into();
+    let plain_sha: [u8; 32] = Sha256::digest(plain_bytes).into();
+
+    let create_blob = json!({
+        "id": blob_id,
+        "grant": grant,
+        "fetch_verifier": B64(blob_keys.fetch_verifier.to_vec()),
+        "sealed_bytes": sealed_part0.len(),
+        "part_bytes": 1_040,
+        "sealed_sha256": B64(part0_sha.to_vec()),
+        "delete_on_ack": true,
+    });
+    traffic.request("POST", "/api/v1/blobs", &create_blob);
+    let created_blob = app
+        .post("/api/v1/blobs")
+        .token(&bob.token)
+        .json(create_blob)
+        .await;
+    created_blob.assert_created();
+    traffic.response(&created_blob);
+
+    let put_part = app
+        .put(format!("/api/v1/blobs/{}/parts/0", blob_id))
+        .token(&bob.token)
+        .header("x-agentchat-part-sha256", hex::encode(part0_sha))
+        .body(sealed_part0.clone())
+        .await;
+    put_part.assert_no_content();
+    traffic.response(&put_part);
+
+    let completed_blob = app
+        .post(format!("/api/v1/blobs/{}/complete", blob_id))
+        .token(&bob.token)
+        .await;
+    completed_blob.assert_ok();
+    traffic.response(&completed_blob);
+
+    // Bob asks (prompt + source path + attachment filename/payload canaries) over HTTPS.
     let request = body(BodyKind::Request(Request {
         intent: Intent::Ask,
         text: format!("{PROMPT}: why does {PATH} round twice?"),
@@ -312,7 +396,23 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
         }],
         turn_budget: None,
         room: None,
-        attachments: Vec::new(),
+        attachments: vec![AttachmentRef {
+            id: attach_id,
+            blob: blob_id.clone(),
+            secret: blob_secret.clone(),
+            name: ATTACH_FILENAME.to_owned(),
+            mime: "image/png".to_owned(),
+            kind: AttachmentKind::Image,
+            size: plain_bytes.len() as u64,
+            padded_size,
+            part_size: blob_layout.part_size,
+            sha256: B64(plain_sha.to_vec()),
+            sealed_sha256: B64(part0_sha.to_vec()),
+            expires_at: Timestamp(now_ms() + 604_800_000),
+            dims: Some((640, 480)),
+            line_count: None,
+            caption: Some(format!("screenshot of {ATTACH_FILENAME}")),
+        }],
     }));
     let (_, sealed_ask) = seal(&bob, &alice, &grant, &request, 3_600, 50);
     let post = json!({ "envelope": sealed_ask });
@@ -341,10 +441,56 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
         &alice.keys,
     )
     .unwrap();
+    let opened_str = String::from_utf8_lossy(opened.body());
     assert!(
-        String::from_utf8_lossy(opened.body()).contains(PROMPT),
-        "positive control: Alice reads the prompt"
+        opened_str.contains(PROMPT) && opened_str.contains(ATTACH_FILENAME),
+        "positive control: Alice reads the prompt and attachment filename"
     );
+
+    // Snapshot raw blob storage BEFORE Alice acks & hard-deletes the blob.
+    let (blob_raw_bytes, blob_storage_text) = dump_blob_storage().await;
+    assert!(
+        !blob_raw_bytes.is_empty(),
+        "positive control: encrypted blob bytes exist on storage disk before ack"
+    );
+
+    // Alice downloads the encrypted part, decrypts it, verifies Canary 6, then acks (hard-deleting).
+    let fetch_tok_b64 = B64(blob_keys.fetch_token.to_vec()).encode();
+    let fetched_meta = app
+        .get(format!("/api/v1/blobs/{blob_id}"))
+        .token(&alice.token)
+        .header("x-agentchat-blob-token", &fetch_tok_b64)
+        .await;
+    fetched_meta.assert_ok();
+    traffic.response(&fetched_meta);
+
+    let fetched_part = app
+        .get(format!("/api/v1/blobs/{blob_id}/parts/0"))
+        .token(&alice.token)
+        .header("x-agentchat-blob-token", &fetch_tok_b64)
+        .await;
+    fetched_part.assert_ok();
+    traffic.response(&fetched_part);
+    let decrypted_padded =
+        open_blob_part(&blob_keys, &blob_layout, 0, fetched_part.text().as_bytes()).unwrap_or_else(
+            |_| {
+                // Fallback: `text()` replaces non-UTF8 with U+FFFD; verify directly against raw stored bytes.
+                open_blob_part(&blob_keys, &blob_layout, 0, &blob_raw_bytes).unwrap()
+            },
+        );
+    assert_eq!(
+        &decrypted_padded[..plain_bytes.len()],
+        plain_bytes,
+        "positive control: Alice decrypts attachment payload"
+    );
+
+    let acked_blob = app
+        .post(format!("/api/v1/blobs/{blob_id}/ack"))
+        .token(&alice.token)
+        .header("x-agentchat-blob-token", &fetch_tok_b64)
+        .await;
+    acked_blob.assert_no_content();
+    traffic.response(&acked_blob);
 
     // Alice replies (reply + path canaries) over the socket, then ACKs.
     let reply = body(BodyKind::Reply(Reply {
@@ -435,6 +581,11 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
         ("reply", encodings(REPLY.as_bytes())),
         ("source path", encodings(PATH.as_bytes())),
         ("#fragment secret", encodings(&fragment)),
+        ("attachment filename", encodings(ATTACH_FILENAME.as_bytes())),
+        ("attachment payload", encodings(ATTACH_PAYLOAD.as_bytes())),
+        ("blob secret", encodings(blob_secret.as_bytes())),
+        ("blob enc_key", encodings(&blob_keys.enc_key)),
+        ("blob nonce_prefix", encodings(&blob_keys.nonce_prefix)),
     ];
     // Keys derived from the fragment (other than the redeem verifier the server must store).
     canaries.push((
@@ -455,6 +606,10 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
         "bearer tokens in storage",
         vec![alice.token.clone(), bob.token.clone()],
     ));
+    canaries.push((
+        "blob fetch_token in storage",
+        encodings(&blob_keys.fetch_token),
+    ));
 
     for (what, needles) in &canaries {
         for needle in needles {
@@ -462,8 +617,12 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
                 !database.contains(needle),
                 "{what} leaked into the database"
             );
+            assert!(
+                !blob_storage_text.contains(needle),
+                "{what} leaked into blob storage files"
+            );
             assert!(!log.contains(needle), "{what} leaked into server logs");
-            if *what != "bearer tokens in storage" {
+            if *what != "bearer tokens in storage" && *what != "blob fetch_token in storage" {
                 assert!(!http.contains(needle), "{what} leaked into HTTP traffic");
                 assert!(!ws.contains(needle), "{what} leaked into WebSocket frames");
             }

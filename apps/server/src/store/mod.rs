@@ -5,6 +5,7 @@
 //! `tests/server_blindness.rs` schema reflection and canary tests enforce it.
 
 pub mod activity;
+pub mod blobs;
 pub mod devices;
 pub mod friends;
 pub mod logins;
