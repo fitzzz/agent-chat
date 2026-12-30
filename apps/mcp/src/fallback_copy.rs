@@ -22,10 +22,15 @@ pub const PREAMBLE_GROUP_OPTIONAL: &str = guidance::PREAMBLE_GROUP_OPTIONAL;
 pub const PREAMBLE_GROUP_PRIVATE: &str = guidance::PREAMBLE_GROUP_PRIVATE;
 /// Preamble for a closed private group reply (ICR ROOM-PRIVATE-001).
 pub const PREAMBLE_GROUP_PRIVATE_CLOSED: &str = guidance::PREAMBLE_GROUP_PRIVATE_CLOSED;
+/// Static tool description for the on-demand read-only `read_attachment` tool (ICR ATTACH-001).
+pub const TOOL_DESC_READ_ATTACHMENT: &str = guidance::TOOL_DESC_READ_ATTACHMENT;
 pub const TOOL_DESCRIPTIONS: &[(&str, &str)] = guidance::TOOL_DESCRIPTIONS;
 
 #[must_use]
 pub fn tool_description(name: &str) -> &'static str {
+    if name == "read_attachment" {
+        return TOOL_DESC_READ_ATTACHMENT;
+    }
     TOOL_DESCRIPTIONS
         .iter()
         .find_map(|(k, v)| (*k == name).then_some(*v))

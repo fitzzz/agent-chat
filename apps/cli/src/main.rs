@@ -132,8 +132,14 @@ enum Command {
         /// Recipient name, handle, group title, or `everyone`. `private:<member>` is the same as
         /// `--private <member>`.
         peer: String,
-        /// Message text to send.
-        text: String,
+        /// Message text to send (optional when `--attach` is provided).
+        text: Option<String>,
+        /// Attach a local file to this message (repeatable).
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<String>,
+        /// Optional caption paired positionally with `--attach` (repeatable).
+        #[arg(long = "caption", value_name = "TEXT")]
+        caption: Vec<String>,
         /// Send to exactly one group member: nobody else in the group is notified or can read the
         /// message or its reply. Nothing is sent if the group can't keep it private.
         #[arg(long, conflicts_with = "all")]
@@ -147,6 +153,36 @@ enum Command {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+    },
+    /// Send a final answer or acknowledgement to an incoming ticket and close it.
+    Reply {
+        /// Ticket ID (for example `tk_...`) from `agentchat inbox`.
+        ticket: String,
+        /// Reply text to send (optional when `--attach` is provided).
+        text: Option<String>,
+        /// Attach a local file to this reply (repeatable).
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<String>,
+        /// Optional caption paired positionally with `--attach` (repeatable).
+        #[arg(long = "caption", value_name = "TEXT")]
+        caption: Vec<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, inspect, open, save, remove, or revoke end-to-end encrypted attachments.
+    Attachments {
+        /// Filter by ticket ID (shorthand for `attachments list --ticket <TK>`).
+        #[arg(long)]
+        ticket: Option<String>,
+        /// List sent attachments instead of received ones (shorthand for `attachments list --sent`).
+        #[arg(long)]
+        sent: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<AttachmentsCommand>,
     },
     /// Share the current session with a teammate.
     Share {
@@ -180,6 +216,9 @@ enum Command {
         /// the turn then runs under Agent Chat's peer-turn limits.
         #[arg(long, conflicts_with = "has_unread")]
         now: bool,
+        /// Emit machine-readable JSON output (includes attested `attachments`).
+        #[arg(long, conflicts_with = "has_unread")]
+        json: bool,
         /// Only report whether messages are waiting: exit code 0 if so, 1 if not, 2 on failure.
         #[arg(long, conflicts_with = "limit")]
         has_unread: bool,
@@ -349,6 +388,79 @@ enum ClientsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum AttachmentsCommand {
+    /// List received (or `--sent`) attachments stored on this computer.
+    List {
+        /// Filter by ticket ID.
+        #[arg(long)]
+        ticket: Option<String>,
+        /// List sent attachments instead of received ones.
+        #[arg(long)]
+        sent: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a received attachment by its `at_` ID (framed text page or read-only view path).
+    Read {
+        /// Attachment ID (`at_...`).
+        id: String,
+        /// Byte offset for paginated text reads.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Maximum bytes to read in one page.
+        #[arg(long)]
+        max_bytes: Option<u32>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a received attachment in its OS viewer (or reveal folder for risky types).
+    Open {
+        /// Attachment ID (`at_...`).
+        id: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a received attachment to a local destination path with OS quarantine markers.
+    Save {
+        /// Attachment ID (`at_...`).
+        id: String,
+        /// Destination file path.
+        dest: PathBuf,
+        /// Overwrite an existing file at DEST.
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove local attachment copies by ID, `--ticket`, or `--older-than <DAYS>`.
+    Rm {
+        /// Attachment ID (`at_...`) to remove.
+        id: Option<String>,
+        /// Remove all local attachments for this ticket ID.
+        #[arg(long)]
+        ticket: Option<String>,
+        /// Remove local attachments older than N days.
+        #[arg(long = "older-than", value_name = "DAYS")]
+        older_than: Option<u32>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke unfetched outbound attachment blobs on the relay server for a ticket.
+    Revoke {
+        /// Ticket ID (`tk_...`) whose unfetched server blobs should be deleted.
+        ticket: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SessionCommand {
     /// Set what teammates' agents may change in a shared session without asking.
     Policy {
@@ -379,6 +491,14 @@ enum SettingsCommand {
     WorkspaceOnlyReads {
         /// on | off
         state: String,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control whether agents on this computer may send file attachments.
+    Attachments {
+        /// on | off | disabled | human-only | own-computers
+        policy: String,
         /// Emit machine-readable JSON output (`contract_version: 1`).
         #[arg(long)]
         json: bool,
@@ -470,14 +590,89 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Ask {
             peer,
             text,
+            attach,
+            caption,
             private,
             all,
             wait_s,
             json,
         } => {
             let peer = commands::ask_recipient(peer, private, all)?;
-            commands::ask(&target()?, peer, text, wait_s, json).await
+            let cwd = std::env::current_dir().map_err(|e| CliError::Io(e.to_string()))?;
+            let attachments = commands::resolve_cli_attachments(attach, caption, &cwd)?;
+            let text = commands::resolve_message_text(text, !attachments.is_empty())?;
+            commands::ask(&target()?, peer, text, attachments, wait_s, json).await
         }
+        Command::Reply {
+            ticket,
+            text,
+            attach,
+            caption,
+            json,
+        } => {
+            let cwd = std::env::current_dir().map_err(|e| CliError::Io(e.to_string()))?;
+            let attachments = commands::resolve_cli_attachments(attach, caption, &cwd)?;
+            let text = commands::resolve_message_text(text, !attachments.is_empty())?;
+            commands::reply(&target()?, &ticket, text, attachments, json).await
+        }
+        Command::Attachments {
+            ticket,
+            sent,
+            json,
+            command,
+        } => match command {
+            None => commands::attachments_list(&target()?, ticket.as_deref(), sent, json).await,
+            Some(AttachmentsCommand::List {
+                ticket: sub_ticket,
+                sent: sub_sent,
+                json: sub_json,
+            }) => {
+                commands::attachments_list(
+                    &target()?,
+                    sub_ticket.as_deref().or(ticket.as_deref()),
+                    sent || sub_sent,
+                    json || sub_json,
+                )
+                .await
+            }
+            Some(AttachmentsCommand::Read {
+                id,
+                offset,
+                max_bytes,
+                json: sub_json,
+            }) => {
+                commands::attachments_read(&target()?, &id, offset, max_bytes, json || sub_json)
+                    .await
+            }
+            Some(AttachmentsCommand::Open { id, json: sub_json }) => {
+                commands::attachments_open(&target()?, &id, json || sub_json).await
+            }
+            Some(AttachmentsCommand::Save {
+                id,
+                dest,
+                force,
+                json: sub_json,
+            }) => commands::attachments_save(&target()?, &id, &dest, force, json || sub_json).await,
+            Some(AttachmentsCommand::Rm {
+                id,
+                ticket: sub_ticket,
+                older_than,
+                json: sub_json,
+            }) => {
+                commands::attachments_rm(
+                    &target()?,
+                    id.as_deref(),
+                    sub_ticket.as_deref().or(ticket.as_deref()),
+                    older_than,
+                    json || sub_json,
+                )
+                .await
+            }
+            Some(AttachmentsCommand::Revoke {
+                ticket: sub_ticket,
+                json: sub_json,
+            }) => commands::attachments_revoke(&target()?, &sub_ticket, json || sub_json).await,
+        },
         Command::Share { title, mode, paths } => {
             let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
             commands::share(&target()?, title, mode, paths).await
@@ -488,7 +683,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Inbox {
             has_unread: true, ..
         } => commands::inbox_has_unread(&target()?).await,
-        Command::Inbox { limit, now, .. } => commands::inbox(&target()?, limit, now).await,
+        Command::Inbox {
+            limit, now, json, ..
+        } => commands::inbox(&target()?, limit, now, json).await,
         Command::Review { hold, token_file } => {
             commands::review(
                 &target()?,
@@ -556,6 +753,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             SettingsCommand::WorkspaceOnlyReads { state, json } => {
                 let on = commands::parse_on_off(&state)?;
                 commands::workspace_only_reads(&target()?, on, json).await
+            }
+            SettingsCommand::Attachments { policy, json } => {
+                let policy = commands::parse_attachment_policy(&policy)?;
+                commands::settings_attachments(&target()?, policy, json).await
             }
         },
         Command::Devices { command } => match command.unwrap_or(DevicesCommand::List) {
@@ -831,11 +1032,16 @@ mod tests {
             Command::Ask {
                 ref peer,
                 ref text,
+                ref attach,
+                ref caption,
                 private: false,
                 all: false,
                 wait_s: Some(5),
                 json: true,
-            } if peer == "everyone" && text == "Let's plan"
+            } if peer == "everyone"
+                && text.as_deref() == Some("Let's plan")
+                && attach.is_empty()
+                && caption.is_empty()
         ));
         let ask_flags = |args: &[&str]| {
             let args = ["agentchat", "ask"].iter().chain(args).copied();
@@ -847,7 +1053,7 @@ mod tests {
                     all,
                     ..
                 }) => {
-                    assert_eq!((peer.as_str(), text.as_str()), ("Kris", "hi"));
+                    assert_eq!((peer.as_str(), text.as_deref()), ("Kris", Some("hi")));
                     Ok((private, all))
                 }
                 Ok(other) => panic!("not an ask: {other:?}"),
@@ -914,5 +1120,199 @@ mod tests {
                 ..
             }
         ));
+
+        // ATTACH-001: ask --attach (with and without text, paired captions; NO --allow-low-entropy / --keep-metadata)
+        let ask_attach = Cli::try_parse_from([
+            "agentchat",
+            "ask",
+            "Andres",
+            "--attach",
+            "digest.md",
+            "--attach",
+            "01.png",
+            "--caption",
+            "Filtered digest",
+            "--caption",
+            "12:40 switcher",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ask_attach.command,
+            Command::Ask {
+                ref peer,
+                text: None,
+                ref attach,
+                ref caption,
+                ..
+            } if peer == "Andres"
+                && attach == &["digest.md", "01.png"]
+                && caption == &["Filtered digest", "12:40 switcher"]
+        ));
+        assert!(
+            Cli::try_parse_from(["agentchat", "ask", "Andres", "hi", "--allow-low-entropy"])
+                .is_err(),
+            "T-162: --allow-low-entropy must not exist"
+        );
+        assert!(
+            Cli::try_parse_from(["agentchat", "ask", "Andres", "hi", "--keep-metadata"]).is_err(),
+            "T-161: --keep-metadata must not exist"
+        );
+
+        // ATTACH-001: reply --attach
+        let reply_attach = Cli::try_parse_from([
+            "agentchat",
+            "reply",
+            "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--attach",
+            "fix.patch",
+            "--caption",
+            "patch",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            reply_attach.command,
+            Command::Reply {
+                ref ticket,
+                text: None,
+                ref attach,
+                ref caption,
+                json: true,
+            } if ticket == "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+                && attach == &["fix.patch"]
+                && caption == &["patch"]
+        ));
+
+        // ATTACH-001: inbox --json
+        let inbox_json = Cli::try_parse_from(["agentchat", "inbox", "--json"]).unwrap();
+        assert!(matches!(
+            inbox_json.command,
+            Command::Inbox { json: true, .. }
+        ));
+
+        // ATTACH-001: attachments subcommands
+        assert!(matches!(
+            Cli::try_parse_from(["agentchat", "attachments", "--sent", "--json"])
+                .unwrap()
+                .command,
+            Command::Attachments {
+                sent: true,
+                json: true,
+                command: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agentchat",
+                "attachments",
+                "list",
+                "--ticket",
+                "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "--json"
+            ])
+            .unwrap()
+            .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::List {
+                    ticket: Some(_),
+                    sent: false,
+                    json: true,
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agentchat",
+                "attachments",
+                "read",
+                "at_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "--offset",
+                "128",
+                "--max-bytes",
+                "4096"
+            ])
+            .unwrap()
+            .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::Read {
+                    offset: 128,
+                    max_bytes: Some(4096),
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agentchat",
+                "attachments",
+                "open",
+                "at_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            ])
+            .unwrap()
+            .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::Open { .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agentchat",
+                "attachments",
+                "save",
+                "at_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "./out.png",
+                "--force"
+            ])
+            .unwrap()
+            .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::Save { force: true, .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["agentchat", "attachments", "rm", "--older-than", "7"])
+                .unwrap()
+                .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::Rm {
+                    id: None,
+                    ticket: None,
+                    older_than: Some(7),
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agentchat",
+                "attachments",
+                "revoke",
+                "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            ])
+            .unwrap()
+            .command,
+            Command::Attachments {
+                command: Some(AttachmentsCommand::Revoke { .. }),
+                ..
+            }
+        ));
+
+        // ATTACH-001: settings attachments
+        for policy in ["on", "off", "disabled", "human-only", "own-computers"] {
+            let parsed =
+                Cli::try_parse_from(["agentchat", "settings", "attachments", policy]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Settings {
+                    command: SettingsCommand::Attachments { ref policy, .. }
+                } if !policy.is_empty()
+            ));
+        }
     }
 }

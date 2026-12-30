@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    CAP_INBOX_DEFER_V1, CAP_MESSAGE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, ClientBuildInfo,
-    ClientKind, HelloParams, HelloResult, IPC_VERSION, ShimContext,
+    CAP_ATTACHMENTS_V1, CAP_INBOX_DEFER_V1, CAP_MESSAGE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1,
+    ClientBuildInfo, ClientKind, HelloParams, HelloResult, IPC_VERSION, ShimContext,
 };
 use agentchat_platform_api::{AppPaths as _, RuntimeProfile};
 use agentchat_platform_portable::{
@@ -185,6 +185,7 @@ pub fn cli_client_build() -> ClientBuildInfo {
             CAP_ROOM_V1,
             CAP_INBOX_DEFER_V1,
             CAP_ROOM_PRIVATE_V1,
+            CAP_ATTACHMENTS_V1,
         ]
         .map(str::to_string)
         .to_vec(),

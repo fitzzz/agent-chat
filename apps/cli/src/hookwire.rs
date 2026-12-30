@@ -13,6 +13,7 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+use agentchat_policy::attach::is_attachment_view_path;
 use agentchat_policy::confine::reasons::human_turn_reason;
 use agentchat_policy::confine::{
     ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict, HarnessKind, ReadScope,
@@ -290,10 +291,16 @@ fn offline_read_allowed(
     roots: &[PathBuf],
     restrict_to_workspace: bool,
 ) -> bool {
+    if is_attachment_view_path(raw) {
+        return false;
+    }
     let Some(resolved) = resolve_tool_path(raw, cwd) else {
         return false;
     };
     let resolved_str = resolved.to_string_lossy();
+    if is_attachment_view_path(&resolved_str) {
+        return false;
+    }
     if is_harness_spill_read_path(&resolved_str) {
         return true;
     }
@@ -802,5 +809,83 @@ mod tests {
             Some(reasons::human_turn_reason(reasons::SELF_PROTECTED_COMMAND))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_read_denies_attachment_view_paths_fail_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "agentchat-hookwire-attach-offline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let marker_dir = base.join("confine");
+        let repo = base.join("repo");
+        let std_view_dir = base
+            .join("agent-chat")
+            .join("attachments")
+            .join("view")
+            .join("0123456789abcdef")
+            .join("at_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let custom_view_dir = base
+            .join("custom-data")
+            .join("attachments")
+            .join("view")
+            .join("fedcba9876543210")
+            .join("at_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&std_view_dir).unwrap();
+        std::fs::create_dir_all(&custom_view_dir).unwrap();
+        let std_view_file = std_view_dir.join("00.png");
+        let custom_view_file = custom_view_dir.join("01.md");
+        std::fs::write(&std_view_file, b"png").unwrap();
+        std::fs::write(&custom_view_file, b"# hi").unwrap();
+
+        let roots = vec![std::fs::canonicalize(&repo).unwrap()];
+        for path in [&std_view_file, &custom_view_file] {
+            let p_str = path.to_string_lossy();
+            assert!(
+                !offline_read_allowed(&p_str, Some(&repo), &roots, false),
+                "offline_read_allowed must deny {p_str} even with restrict_to_workspace=false"
+            );
+            assert!(
+                !offline_read_allowed(&p_str, Some(&repo), &roots, true),
+                "offline_read_allowed must deny {p_str} with restrict_to_workspace=true"
+            );
+        }
+
+        // With a live confine marker while daemon is unreachable, Read on an attachment view fails closed.
+        std::fs::write(
+            marker_dir.join("turn.json"),
+            json!({
+                "endpoint": "ep",
+                "harness": "claude",
+                "phase": "answering",
+                "capability": "workspace_actions",
+                "restrict_reads_to_workspace": false,
+                "repo_root": repo.to_string_lossy(),
+                "cwd": repo.to_string_lossy(),
+                "expires_at": 5_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let payload = json!({ "cwd": repo.to_string_lossy() });
+        for path in [&std_view_file, &custom_view_file] {
+            assert_eq!(
+                marker_denies(
+                    std::slice::from_ref(&marker_dir),
+                    "Read",
+                    &json!({ "file_path": path.to_string_lossy() }),
+                    &payload,
+                    1_000
+                ),
+                Some(DAEMON_UNREACHABLE_REASON),
+                "offline marker must fail closed on attachment view {}",
+                path.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

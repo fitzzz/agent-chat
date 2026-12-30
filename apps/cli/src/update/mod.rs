@@ -340,6 +340,86 @@ pub(crate) async fn handle_interactive_client_prompt(
     Ok(())
 }
 
+/// Calm one-line hint printed on non-TTY `agentchat update` when unseen update-review features exist (`T-169`).
+pub const UPDATE_REVIEW_HINT: &str =
+    "New feature available (Attachments). Run `agentchat-install --update-review` to configure.";
+
+/// Timeout for the quiet `agentchat-install --has-pending-update-review` probe.
+const UPDATE_REVIEW_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns `true` when `agentchat update` should probe for pending update-review features (`T-169`).
+#[must_use]
+pub(crate) fn should_check_update_review(opts: &UpdateOptions) -> bool {
+    !opts.json && !opts.check && !opts.rollback
+}
+
+/// Locates `agentchat-install` next to `bin_dir` / the current executable, or in `PATH`.
+#[must_use]
+pub(crate) fn resolve_installer_bin(
+    bin_dir: Option<&Path>,
+    platform: PlatformTarget,
+    brand: &Brand,
+) -> Option<PathBuf> {
+    let bin_name = format!("{}-install{}", brand.bin_cli, platform.exe_suffix);
+    if let Some(dir) = bin_dir {
+        let candidate = dir.join(&bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    which::which(&bin_name).ok().filter(|p| p.is_file())
+}
+
+/// Probes `<installer_bin> --has-pending-update-review` quietly; when exit code is 0, either
+/// launches `<installer_bin> --update-review` attached to the user's TTY (interactive) or prints
+/// [`UPDATE_REVIEW_HINT`] (non-TTY). Returns `true` when pending features were found.
+pub(crate) async fn maybe_run_update_review(
+    installer_bin: Option<&Path>,
+    interactive_tty: bool,
+    out: &mut dyn std::io::Write,
+) -> bool {
+    let Some(bin) = installer_bin else {
+        return false;
+    };
+    let probe = tokio::time::timeout(
+        UPDATE_REVIEW_PROBE_TIMEOUT,
+        tokio::process::Command::new(bin)
+            .arg("--has-pending-update-review")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = probe else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    if interactive_tty {
+        let _ = tokio::process::Command::new(bin)
+            .arg("--update-review")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+            .await;
+    } else {
+        let _ = writeln!(out, "{UPDATE_REVIEW_HINT}");
+        let _ = out.flush();
+    }
+    true
+}
+
 /// Entrypoint for `agentchat update`.
 ///
 /// # Errors
@@ -409,10 +489,18 @@ pub async fn run_update(target: &Target, opts: UpdateOptions) -> Result<(), CliE
             &mut writer,
         )
         .await?;
-        return Ok(());
+    } else {
+        print_human_report(&report, opts.check, color, header_printed, streamed_core);
     }
 
-    print_human_report(&report, opts.check, color, header_printed, streamed_core);
+    if should_check_update_review(&opts) {
+        let installer_bin =
+            resolve_installer_bin(opts.bin_dir.as_deref(), platform, &Brand::CURRENT);
+        let interactive_tty = stdin_tty && stdout_tty && stderr_tty;
+        let mut stdout = std::io::stdout();
+        let _ =
+            maybe_run_update_review(installer_bin.as_deref(), interactive_tty, &mut stdout).await;
+    }
     Ok(())
 }
 

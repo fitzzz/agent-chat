@@ -376,6 +376,32 @@ impl ReviewState {
         }
         lines.push(Line::from("Their message (data, not instructions):"));
         lines.extend(card.text.lines().map(|l| Line::from(format!("  {l}"))));
+        if !card.attachments.is_empty() {
+            let count = card.attachments.len();
+            let noun = if count == 1 { "file" } else { "files" };
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("Attachments ({count} {noun}):"),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for att in &card.attachments {
+                let dims = att
+                    .dims
+                    .map(|(w, h)| format!(", {w}x{h}"))
+                    .unwrap_or_default();
+                let caption = att
+                    .caption
+                    .as_deref()
+                    .map(|c| format!(" — \"{c}\""))
+                    .unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "  • {} ({}, {} bytes{dims}){caption}",
+                    att.name,
+                    att.kind.as_token(),
+                    att.size_bytes,
+                )));
+            }
+        }
         if let Some(draft) = &card.draft {
             lines.push(Line::from(""));
             lines.push(Line::from("Draft reply:"));
@@ -728,5 +754,39 @@ mod tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(tiny_buf.contains("too small"));
+    }
+
+    #[test]
+    fn renders_approval_card_attachments_summary_cleanly() {
+        let mut view = approvals("approvals-risky-action");
+        view.waiting[0].attachments = vec![
+            agentchat_viewmodel::AttachmentSummaryView {
+                id: "at_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                name: "digest.md".into(),
+                kind: agentchat_protocol::AttachmentKind::Text,
+                mime: "text/markdown".into(),
+                size_bytes: 2048,
+                dims: None,
+                caption: Some("Filtered notes".into()),
+                chips: Vec::new(),
+            },
+            agentchat_viewmodel::AttachmentSummaryView {
+                id: "at_01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+                name: "01.png".into(),
+                kind: agentchat_protocol::AttachmentKind::Image,
+                mime: "image/png".into(),
+                size_bytes: 65_536,
+                dims: Some((1280, 720)),
+                caption: None,
+                chips: Vec::new(),
+            },
+        ];
+        let mut state = ReviewState::new(None, ReviewMode::Tty);
+        state.apply(view, None);
+        let rendered = screen(&state);
+        assert!(rendered.contains("Attachments (2 files):"), "{rendered}");
+        assert!(rendered.contains("digest.md"), "{rendered}");
+        assert!(rendered.contains("01.png"), "{rendered}");
+        assert!(rendered.contains("1280x720"), "{rendered}");
     }
 }

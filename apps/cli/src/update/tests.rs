@@ -3771,3 +3771,80 @@ async fn update_and_up_to_date_ensure_stopped_non_systemd_daemon_is_started() {
             .any(|n| n.contains("daemon.disabled"))
     );
 }
+
+#[tokio::test]
+async fn update_review_trigger_respects_flags_pending_status_and_tty_mode() {
+    use crate::update::{
+        UPDATE_REVIEW_HINT, make_executable, maybe_run_update_review, resolve_installer_bin,
+        should_check_update_review,
+    };
+
+    // Flag gating: normal update checks; --check, --rollback, --json skip.
+    assert!(should_check_update_review(&UpdateOptions::default()));
+    assert!(!should_check_update_review(&UpdateOptions {
+        check: true,
+        ..UpdateOptions::default()
+    }));
+    assert!(!should_check_update_review(&UpdateOptions {
+        rollback: true,
+        ..UpdateOptions::default()
+    }));
+    assert!(!should_check_update_review(&UpdateOptions {
+        json: true,
+        ..UpdateOptions::default()
+    }));
+
+    // Missing installer binary is a quiet no-op.
+    let mut buf = Vec::new();
+    assert!(!maybe_run_update_review(None, true, &mut buf).await);
+    assert!(buf.is_empty());
+
+    // Fake installer scripts in tempdir (Rule A6 clean: uses make_executable).
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("review-ran.txt");
+    let fake_pending = tmp.path().join("agentchat-install");
+    let script_pending = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--has-pending-update-review\" ]; then\n  echo attachments_v1\n  exit 0\nfi\nif [ \"$1\" = \"--update-review\" ]; then\n  echo ran > \"{}\"\n  exit 0\nfi\nexit 2\n",
+        marker.display()
+    );
+    let platform = PlatformTarget::current().unwrap();
+    fs::write(&fake_pending, script_pending).unwrap();
+    make_executable(&fake_pending, platform, &RealFsOps).unwrap();
+
+    // resolve_installer_bin finds the sibling inside bin_dir.
+    let resolved = resolve_installer_bin(Some(tmp.path()), platform, &Brand::CURRENT);
+    assert_eq!(resolved.as_deref(), Some(fake_pending.as_path()));
+
+    // Non-TTY + pending -> prints calm hint and does NOT spawn --update-review.
+    buf.clear();
+    assert!(maybe_run_update_review(Some(&fake_pending), false, &mut buf).await);
+    assert_eq!(
+        String::from_utf8(buf.clone()).unwrap().trim(),
+        UPDATE_REVIEW_HINT
+    );
+    assert!(!marker.exists(), "non-TTY must not spawn --update-review");
+
+    // Interactive TTY + pending -> spawns --update-review.
+    buf.clear();
+    assert!(maybe_run_update_review(Some(&fake_pending), true, &mut buf).await);
+    assert!(
+        marker.exists(),
+        "interactive TTY must spawn --update-review"
+    );
+    assert!(buf.is_empty());
+
+    // Exit 1 (no unseen features) -> neither spawns nor prints hint.
+    let _ = fs::remove_file(&marker);
+    let fake_none = tmp.path().join("agentchat-install-none");
+    fs::write(
+        &fake_none,
+        "#!/bin/sh\nif [ \"$1\" = \"--has-pending-update-review\" ]; then exit 1; fi\nexit 2\n",
+    )
+    .unwrap();
+    make_executable(&fake_none, platform, &RealFsOps).unwrap();
+    buf.clear();
+    assert!(!maybe_run_update_review(Some(&fake_none), true, &mut buf).await);
+    assert!(!maybe_run_update_review(Some(&fake_none), false, &mut buf).await);
+    assert!(buf.is_empty());
+    assert!(!marker.exists());
+}

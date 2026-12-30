@@ -7,22 +7,30 @@ use std::time::Duration;
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, AccountSetReadScopeParams, AccountSettingsResult,
-    ApprovalDecideParams, AskParams, AskResult, CloseParams, CloseSessionResult,
+    AccountSetActionPolicyParams, AccountSetAttachmentPolicyParams, AccountSetReadScopeParams,
+    AccountSettingsResult, ApprovalDecideParams, AskParams, AskResult, AttachmentId,
+    AttachmentInput, AttachmentOutboundPolicy, AttachmentSummary, AttachmentsExportParams,
+    AttachmentsExportResult, AttachmentsListParams, AttachmentsListResult, AttachmentsOpenParams,
+    AttachmentsOpenResult, AttachmentsRemoveParams, AttachmentsRemoveResult,
+    AttachmentsRevokeParams, AttachmentsRevokeResult, CloseParams, CloseSessionResult,
     DaemonStatusResult, DeviceListResult, FindPeerParams, GroupChatSummary, HelloResult,
-    HookEventParams, InboxParams, InboxResult, PeerSummary, ShareOpenParams, ShareSessionParams,
+    HookEventParams, InboxParams, InboxResult, PeerSummary, ReadAttachmentParams,
+    ReadAttachmentResult, ReplyParams, ReplyResult, ShareOpenParams, ShareSessionParams,
     ShareSessionResult, ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams,
     split_private_selector, to_private_selector,
 };
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
+use agentchat_policy::attach::{AttachmentFrame, SafeFileName, frame_peer_attachment};
 use agentchat_policy::confine::HarnessKind;
 use agentchat_policy::{
     FRAME_CLOSE_SENTINEL, FRAME_OPEN_SENTINEL, InboxItemKind, OwnerDecision,
     format_participant_label, guidance, sanitize_display_label,
 };
 use agentchat_presenter::copy;
-use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskState};
+use agentchat_protocol::{
+    ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskId, TaskState,
+};
 use agentchat_shell::bridge::screen_of;
 use agentchat_shell::client::{DaemonClient, decode_subscribe_snapshots};
 use agentchat_viewmodel::{Screen, ScreenState, SessionsView, SetupView, ViewIntent, ViewSnapshot};
@@ -51,6 +59,11 @@ use crate::review::{Action, ReviewMode, ReviewState};
 const ROOM_PRIVATE_SHIM_EPOCH: u32 = 6;
 /// Shown when the local daemon is too old to send a private group message.
 const PRIVATE_ASK_OLD_DAEMON_HINT: &str = "Private group messages require an updated Agent Chat daemon. Run `agentchat update` and retry. Nothing was sent.";
+/// First `daemon_build.shim_epoch` whose daemon supports push-only E2EE attachments
+/// (ICR ATTACH-001).
+const ATTACH_SHIM_EPOCH: u32 = 8;
+/// Shown when the local daemon is too old for attachment commands.
+const ATTACH_OLD_DAEMON_HINT: &str = "File attachments require an updated Agent Chat daemon. Run `agentchat update` or restart agentchatd and retry.";
 
 /// How long to wait for the daemon's first snapshot of a screen.
 pub const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
@@ -521,6 +534,7 @@ fn render_ask_value(
         for line in clean_reply.lines() {
             writeln!(out, "  │ {line}").map_err(io_err)?;
         }
+        render_attachment_summary_lines(&result.reply_attachments, out)?;
     } else if matches!(
         result.state,
         TaskState::Rejected | TaskState::Failed | TaskState::Canceled
@@ -566,12 +580,148 @@ fn render_ask_value(
             writeln!(out, "Ticket {} is {state}.", result.ticket).map_err(io_err)?;
         }
     }
+    if !result.sent_attachments.is_empty() {
+        let items: Vec<String> = result
+            .sent_attachments
+            .iter()
+            .map(|att| {
+                let name = SafeFileName::new(&att.name);
+                let state = serde_json::to_value(att.state)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "sent".to_string());
+                format!("{} ({state})", name.as_str())
+            })
+            .collect();
+        writeln!(out, "Attachments: {}", items.join(", ")).map_err(io_err)?;
+    }
+    if !result.attachments_omitted_for.is_empty() {
+        let omitted: Vec<String> = result
+            .attachments_omitted_for
+            .iter()
+            .filter_map(|p| sanitize_cli_opt_label(Some(p)))
+            .collect();
+        if !omitted.is_empty() {
+            writeln!(
+                out,
+                "Attachments omitted for older clients (run `agentchat update`): {}.",
+                omitted.join(", ")
+            )
+            .map_err(io_err)?;
+        }
+    }
     if let Some(guidance_text) = trimmed_guidance
         && !(printed_posted_line && is_group_posted_guidance)
     {
         writeln!(out, "{}", sanitize_cli_text(guidance_text)).map_err(io_err)?;
     }
     Ok(())
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_attachment_summary_lines(
+    attachments: &[AttachmentSummary],
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    for att in attachments {
+        let name = SafeFileName::new(&att.name);
+        let dims = att
+            .dims
+            .map(|(w, h)| format!(", {w}x{h}"))
+            .unwrap_or_default();
+        let lines = att
+            .line_count
+            .map(|n| format!(", {n} lines"))
+            .unwrap_or_default();
+        let caption = sanitize_cli_opt_label(att.caption.as_deref())
+            .map(|c| format!(" — \"{c}\""))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "  [attachment {}] {} ({}, {}, {}{dims}{lines}){caption}",
+            att.id,
+            name.as_str(),
+            att.kind.as_token(),
+            format_attachment_size(att.size_bytes),
+            att.state.as_token(),
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// Resolves repeatable `--attach <PATH>` and positional `--caption <TEXT>` flags against `cwd`.
+///
+/// # Errors
+/// Returns `CliError::Usage` when more captions than attachments are passed or any path is empty.
+pub fn resolve_cli_attachments(
+    attach: Vec<String>,
+    caption: Vec<String>,
+    cwd: &Path,
+) -> Result<Vec<AttachmentInput>, CliError> {
+    if caption.len() > attach.len() {
+        return Err(CliError::Usage(
+            "more `--caption` flags than `--attach` files; provide at most one `--caption` per `--attach`"
+                .into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(attach.len());
+    for (idx, raw) in attach.into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage("attachment path cannot be empty".into()));
+        }
+        let resolved = if Path::new(trimmed).is_absolute()
+            || trimmed.starts_with('~')
+            || trimmed.starts_with('$')
+            || trimmed.starts_with('%')
+        {
+            trimmed.to_string()
+        } else {
+            cwd.join(trimmed).to_string_lossy().into_owned()
+        };
+        let cap = caption
+            .get(idx)
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(ToString::to_string);
+        out.push(AttachmentInput {
+            path: resolved,
+            caption: cap,
+        });
+    }
+    Ok(out)
+}
+
+/// Validates optional positional message text for `ask` / `reply` (empty/omitted allowed when
+/// `--attach` is non-empty).
+///
+/// # Errors
+/// Returns `CliError::Usage` when both `text` and `attachments` are empty.
+pub fn resolve_message_text(
+    text: Option<String>,
+    has_attachments: bool,
+) -> Result<String, CliError> {
+    match text {
+        Some(t) if !t.trim().is_empty() || has_attachments => Ok(t),
+        None if has_attachments => Ok(String::new()),
+        _ => Err(CliError::Usage(
+            "message text is required unless `--attach <PATH>` is provided".into(),
+        )),
+    }
+}
+
+fn daemon_supports_attachments(hello: &HelloResult) -> bool {
+    hello.daemon_build.as_ref().map_or(0, |b| b.shim_epoch) >= ATTACH_SHIM_EPOCH
 }
 
 /// Combines `agentchat ask`'s recipient with `--private` / `--all`. Privacy travels in the
@@ -603,17 +753,25 @@ fn daemon_sends_private(hello: &HelloResult) -> bool {
     hello.daemon_build.as_ref().map_or(0, |b| b.shim_epoch) >= ROOM_PRIVATE_SHIM_EPOCH
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "testable ask helper takes IPC client, hello, CLI flags, and output writer"
+)]
 async fn ask_with_client(
     client: &DaemonClient,
     hello: &HelloResult,
     peer: String,
     text: String,
+    attachments: Vec<AttachmentInput>,
     wait_s: Option<u32>,
     json_out: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CliError> {
     if split_private_selector(&peer).0 && !daemon_sends_private(hello) {
         return Err(CliError::Daemon(PRIVATE_ASK_OLD_DAEMON_HINT.into()));
+    }
+    if !attachments.is_empty() && !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
     }
     let value: Value = client
         .request(
@@ -626,7 +784,7 @@ async fn ask_with_client(
                 refs: Vec::new(),
                 wait_s,
                 turn_budget: None,
-                attachments: Vec::new(),
+                attachments,
             },
         )
         .await
@@ -634,21 +792,136 @@ async fn ask_with_client(
     render_ask_value(&value, json_out, out)
 }
 
-/// `agentchat ask [--all | --private] <peer> <text> [--wait-s N] [--json]`: sends a message to a
-/// peer, a whole group chat, or privately to one group member (`peer` from [`ask_recipient`]).
+/// `agentchat ask [--all | --private] <peer> [text] [--attach <path>...] [--caption <text>...] [--wait-s N] [--json]`:
+/// sends a message (and optional file attachments) to a peer, a whole group chat, or privately to
+/// one group member (`peer` from [`ask_recipient`]).
 ///
 /// # Errors
-/// Daemon unreachable, too old for a private message, or rejected the request.
+/// Daemon unreachable, too old for private/attachment sends, or rejected the request.
 pub async fn ask(
     target: &Target,
     peer: String,
     text: String,
+    attachments: Vec<AttachmentInput>,
     wait_s: Option<u32>,
     json_out: bool,
 ) -> Result<(), CliError> {
     let (client, hello) = connect_with_hello(target, None).await?;
     let mut out = std::io::stdout();
-    ask_with_client(&client, &hello, peer, text, wait_s, json_out, &mut out).await
+    ask_with_client(
+        &client,
+        &hello,
+        peer,
+        text,
+        attachments,
+        wait_s,
+        json_out,
+        &mut out,
+    )
+    .await
+}
+
+fn render_reply_value(
+    value: &Value,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if json_out {
+        let pretty = serde_json::to_string_pretty(value)
+            .map_err(|e| CliError::Daemon(format!("invalid JSON from daemon: {e}")))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    let result: ReplyResult = serde_json::from_value(value.clone())
+        .map_err(|e| CliError::Daemon(format!("unexpected reply result: {e}")))?;
+    let state = serde_json::to_value(result.state)
+        .ok()
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| "completed".to_string());
+    if result.private {
+        writeln!(out, "Sent private reply for {} ({state}).", result.ticket).map_err(io_err)?;
+    } else {
+        writeln!(out, "Replied to {} ({state}).", result.ticket).map_err(io_err)?;
+    }
+    if !result.sent_attachments.is_empty() {
+        let items: Vec<String> = result
+            .sent_attachments
+            .iter()
+            .map(|att| {
+                let name = SafeFileName::new(&att.name);
+                let st = serde_json::to_value(att.state)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "sent".to_string());
+                format!("{} ({st})", name.as_str())
+            })
+            .collect();
+        writeln!(out, "Attachments: {}", items.join(", ")).map_err(io_err)?;
+    }
+    if let Some(g) = result
+        .guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        writeln!(out, "{}", sanitize_cli_text(g)).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+async fn reply_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    ticket: TaskId,
+    text: String,
+    attachments: Vec<AttachmentInput>,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !attachments.is_empty() && !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let value: Value = client
+        .request(
+            "mcp.reply",
+            &ReplyParams {
+                ticket,
+                text,
+                refs: Vec::new(),
+                attachments,
+            },
+        )
+        .await
+        .map_err(daemon)?;
+    render_reply_value(&value, json_out, out)
+}
+
+/// `agentchat reply <ticket> [text] [--attach <path>...] [--caption <text>...] [--json]` (TTY).
+///
+/// # Errors
+/// Not a TTY, invalid ticket ID, daemon unreachable/too old, or request rejected.
+pub async fn reply(
+    target: &Target,
+    ticket: &str,
+    text: String,
+    attachments: Vec<AttachmentInput>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat reply", json_out)?;
+    let ticket = TaskId::parse(ticket.trim())
+        .map_err(|e| CliError::Usage(format!("invalid ticket id `{ticket}`: {e}")))?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    reply_with_client(
+        &client,
+        &hello,
+        ticket,
+        text,
+        attachments,
+        json_out,
+        &mut out,
+    )
+    .await
 }
 
 /// Parses `--mode`.
@@ -940,14 +1213,30 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
         for line in body.lines() {
             writeln!(out, "  │ {line}").map_err(io_err)?;
         }
+        render_attachment_summary_lines(&item.attachments, out)?;
     }
     Ok(())
+}
+
+fn render_inbox_value_with_mode(
+    value: &Value,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if json_out {
+        let pretty = serde_json::to_string_pretty(value)
+            .map_err(|e| CliError::Daemon(format!("invalid JSON from daemon: {e}")))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    render_inbox_value(value, out)
 }
 
 async fn inbox_with_client(
     client: &DaemonClient,
     limit: Option<u32>,
     now: bool,
+    json_out: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CliError> {
     let value: Value = client
@@ -962,13 +1251,452 @@ async fn inbox_with_client(
         )
         .await
         .map_err(daemon)?;
-    render_inbox_value(&value, out)
+    render_inbox_value_with_mode(&value, json_out, out)
 }
 
-pub async fn inbox(target: &Target, limit: Option<u32>, now: bool) -> Result<(), CliError> {
+pub async fn inbox(
+    target: &Target,
+    limit: Option<u32>,
+    now: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
     let client = connect(target, None).await?;
     let mut out = std::io::stdout();
-    inbox_with_client(&client, limit, now, &mut out).await
+    inbox_with_client(&client, limit, now, json_out, &mut out).await
+}
+
+async fn attachments_list_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    ticket: Option<TaskId>,
+    sent: bool,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: AttachmentsListResult = client
+        .request("attachments.list", &AttachmentsListParams { ticket, sent })
+        .await
+        .map_err(daemon)?;
+    if json_out {
+        let pretty =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    if result.items.is_empty() {
+        writeln!(
+            out,
+            "No {} attachments.",
+            if sent { "sent" } else { "received" }
+        )
+        .map_err(io_err)?;
+        return Ok(());
+    }
+    for entry in &result.items {
+        let att = &entry.attachment;
+        let name = SafeFileName::new(&att.name);
+        let from =
+            sanitize_cli_opt_label(Some(&entry.from_display)).unwrap_or_else(|| "peer".to_string());
+        let dir_label = if entry.outbound { "to" } else { "from" };
+        let caption = sanitize_cli_opt_label(att.caption.as_deref())
+            .map(|c| format!(" — \"{c}\""))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{}  {}  ({}, {}, {})  ticket={}  {dir_label}={from}{caption}",
+            att.id,
+            name.as_str(),
+            att.kind.as_token(),
+            format_attachment_size(att.size_bytes),
+            att.state.as_token(),
+            entry.ticket,
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// `agentchat attachments [list] [--ticket <TK>] [--sent] [--json]`.
+///
+/// # Errors
+/// Invalid ticket ID, daemon unreachable/too old, or IPC error.
+pub async fn attachments_list(
+    target: &Target,
+    ticket: Option<&str>,
+    sent: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let ticket = ticket
+        .map(|raw| {
+            TaskId::parse(raw.trim())
+                .map_err(|e| CliError::Usage(format!("invalid ticket id `{raw}`: {e}")))
+        })
+        .transpose()?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_list_with_client(&client, &hello, ticket, sent, json_out, &mut out).await
+}
+
+async fn attachments_read_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    id: AttachmentId,
+    offset: u64,
+    max_bytes: Option<u32>,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: ReadAttachmentResult = client
+        .request(
+            "mcp.read_attachment",
+            &ReadAttachmentParams {
+                id,
+                offset,
+                max_bytes,
+                as_file: false,
+            },
+        )
+        .await
+        .map_err(daemon)?;
+    let att = &result.attachment;
+    let safe_name = SafeFileName::new(&att.name);
+    let safe_from =
+        sanitize_cli_opt_label(Some(&result.from_display)).unwrap_or_else(|| "peer".to_string());
+    let framed_text = result.text.as_deref().map(|raw_text| {
+        frame_peer_attachment(&AttachmentFrame {
+            id: att.id.as_str(),
+            ticket: result.ticket.as_str(),
+            source: result.source,
+            from: &safe_from,
+            name: safe_name.as_str(),
+            kind: att.kind,
+            mime: &att.mime,
+            size_bytes: att.size_bytes,
+            offset,
+            text: raw_text,
+        })
+    });
+    if json_out {
+        let mut val = serde_json::to_value(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        if let Some(framed) = &framed_text
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("text".into(), Value::String(framed.clone()));
+        }
+        let pretty = serde_json::to_string_pretty(&val).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    if let Some(framed) = framed_text {
+        writeln!(out, "{framed}").map_err(io_err)?;
+        if !result.eof
+            && let Some(next_offset) = result.next_offset
+        {
+            writeln!(
+                out,
+                "More text available: run `agentchat attachments read {} --offset {next_offset}`",
+                att.id
+            )
+            .map_err(io_err)?;
+        }
+    } else if let Some(vp) = &result.view_path {
+        writeln!(
+            out,
+            "{}  {} ({}, {}, {})",
+            att.id,
+            safe_name.as_str(),
+            att.kind.as_token(),
+            att.mime,
+            format_attachment_size(att.size_bytes),
+        )
+        .map_err(io_err)?;
+        writeln!(out, "View path (read-only): {vp}").map_err(io_err)?;
+    } else {
+        writeln!(
+            out,
+            "{}  {} is currently {}.",
+            att.id,
+            safe_name.as_str(),
+            att.state.as_token(),
+        )
+        .map_err(io_err)?;
+    }
+    if let Some(g) = result
+        .guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        writeln!(out, "{}", sanitize_cli_text(g)).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// `agentchat attachments read <AT_ID> [--offset N] [--max-bytes N] [--json]`.
+///
+/// # Errors
+/// Invalid attachment ID, daemon unreachable/too old, or IPC error.
+pub async fn attachments_read(
+    target: &Target,
+    id: &str,
+    offset: u64,
+    max_bytes: Option<u32>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let id = AttachmentId::parse(id.trim())
+        .map_err(|e| CliError::Usage(format!("invalid attachment id `{id}`: {e}")))?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_read_with_client(&client, &hello, id, offset, max_bytes, json_out, &mut out).await
+}
+
+async fn attachments_open_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    id: AttachmentId,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: AttachmentsOpenResult = client
+        .request("attachments.open", &AttachmentsOpenParams { id })
+        .await
+        .map_err(daemon)?;
+    if json_out {
+        let pretty =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    if result.revealed_folder {
+        writeln!(out, "Revealed in folder: {}", result.path).map_err(io_err)?;
+    } else {
+        writeln!(out, "Opened: {}", result.path).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// `agentchat attachments open <AT_ID> [--json]` (TTY only, Law L9).
+///
+/// # Errors
+/// Not a TTY, invalid attachment ID, daemon unreachable/too old, or IPC error.
+pub async fn attachments_open(target: &Target, id: &str, json_out: bool) -> Result<(), CliError> {
+    require_interactive_tty("agentchat attachments open", json_out)?;
+    let id = AttachmentId::parse(id.trim())
+        .map_err(|e| CliError::Usage(format!("invalid attachment id `{id}`: {e}")))?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_open_with_client(&client, &hello, id, json_out, &mut out).await
+}
+
+async fn attachments_save_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    id: AttachmentId,
+    dest: String,
+    force: bool,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: AttachmentsExportResult = client
+        .request(
+            "attachments.export",
+            &AttachmentsExportParams { id, dest, force },
+        )
+        .await
+        .map_err(daemon)?;
+    if json_out {
+        let pretty =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Saved {} ({}) to {}",
+        result.id,
+        format_attachment_size(result.size_bytes),
+        result.path
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// `agentchat attachments save <AT_ID> <DEST> [--force] [--json]` (TTY only, Law L9).
+///
+/// # Errors
+/// Not a TTY, invalid attachment ID, daemon unreachable/too old, or IPC error.
+pub async fn attachments_save(
+    target: &Target,
+    id: &str,
+    dest: &Path,
+    force: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat attachments save", json_out)?;
+    let id = AttachmentId::parse(id.trim())
+        .map_err(|e| CliError::Usage(format!("invalid attachment id `{id}`: {e}")))?;
+    let resolved_dest = if dest.is_absolute() {
+        dest.to_string_lossy().into_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(io_err)?
+            .join(dest)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_save_with_client(
+        &client,
+        &hello,
+        id,
+        resolved_dest,
+        force,
+        json_out,
+        &mut out,
+    )
+    .await
+}
+
+/// Validates and builds `AttachmentsRemoveParams` from CLI flags (`<AT_ID> | --ticket <TK> | --older-than <DAYS>`).
+///
+/// # Errors
+/// Returns `CliError::Usage` if zero or conflicting selectors are provided, or an ID fails to parse.
+pub fn build_attachments_remove_params(
+    id: Option<&str>,
+    ticket: Option<&str>,
+    older_than_days: Option<u32>,
+) -> Result<AttachmentsRemoveParams, CliError> {
+    let selectors = usize::from(id.is_some())
+        + usize::from(ticket.is_some())
+        + usize::from(older_than_days.is_some());
+    if selectors == 0 {
+        return Err(CliError::Usage(
+            "provide an attachment ID, `--ticket <TK>`, or `--older-than <DAYS>`".into(),
+        ));
+    }
+    if selectors > 1 {
+        return Err(CliError::Usage(
+            "pass only one of `<AT_ID>`, `--ticket <TK>`, or `--older-than <DAYS>`".into(),
+        ));
+    }
+    let parsed_id = id
+        .map(|raw| {
+            AttachmentId::parse(raw.trim())
+                .map_err(|e| CliError::Usage(format!("invalid attachment id `{raw}`: {e}")))
+        })
+        .transpose()?;
+    let parsed_ticket = ticket
+        .map(|raw| {
+            TaskId::parse(raw.trim())
+                .map_err(|e| CliError::Usage(format!("invalid ticket id `{raw}`: {e}")))
+        })
+        .transpose()?;
+    Ok(AttachmentsRemoveParams {
+        id: parsed_id,
+        ticket: parsed_ticket,
+        older_than_days,
+    })
+}
+
+async fn attachments_rm_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    params: AttachmentsRemoveParams,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: AttachmentsRemoveResult = client
+        .request("attachments.remove", &params)
+        .await
+        .map_err(daemon)?;
+    if json_out {
+        let pretty =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    writeln!(out, "Removed {} attachment(s).", result.removed_count).map_err(io_err)?;
+    Ok(())
+}
+
+/// `agentchat attachments rm <AT_ID> | --ticket <TK> | --older-than <DAYS>` (TTY only, Law L9).
+///
+/// # Errors
+/// Not a TTY, invalid selector, daemon unreachable/too old, or IPC error.
+pub async fn attachments_rm(
+    target: &Target,
+    id: Option<&str>,
+    ticket: Option<&str>,
+    older_than_days: Option<u32>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat attachments rm", json_out)?;
+    let params = build_attachments_remove_params(id, ticket, older_than_days)?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_rm_with_client(&client, &hello, params, json_out, &mut out).await
+}
+
+async fn attachments_revoke_with_client(
+    client: &DaemonClient,
+    hello: &HelloResult,
+    ticket: TaskId,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if !daemon_supports_attachments(hello) {
+        return Err(CliError::Daemon(ATTACH_OLD_DAEMON_HINT.into()));
+    }
+    let result: AttachmentsRevokeResult = client
+        .request("attachments.revoke", &AttachmentsRevokeParams { ticket })
+        .await
+        .map_err(daemon)?;
+    if json_out {
+        let pretty =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{pretty}").map_err(io_err)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Revoked {} unfetched attachment blob(s) on server.",
+        result.revoked_count
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// `agentchat attachments revoke <TICKET> [--json]` (TTY only, Law L9).
+///
+/// # Errors
+/// Not a TTY, invalid ticket ID, daemon unreachable/too old, or IPC error.
+pub async fn attachments_revoke(
+    target: &Target,
+    ticket: &str,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat attachments revoke", json_out)?;
+    let ticket = TaskId::parse(ticket.trim())
+        .map_err(|e| CliError::Usage(format!("invalid ticket id `{ticket}`: {e}")))?;
+    let (client, hello) = connect_with_hello(target, None).await?;
+    let mut out = std::io::stdout();
+    attachments_revoke_with_client(&client, &hello, ticket, json_out, &mut out).await
 }
 
 /// Reads the answer to `daemon.doctor {"unread": true}`.
@@ -2024,6 +2752,37 @@ pub async fn session_policy(
     Ok(())
 }
 
+/// Parses `on | off | disabled | human-only | own-computers` for `agentchat settings attachments`.
+///
+/// # Errors
+/// Unknown attachment policy values.
+pub fn parse_attachment_policy(raw: &str) -> Result<AttachmentOutboundPolicy, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on"
+        | "own-computers"
+        | "own_computers"
+        | "allow-own-computer-workspace"
+        | "allow_own_computer_workspace" => Ok(AttachmentOutboundPolicy::AllowOwnComputerWorkspace),
+        "off" | "disabled" | "disable" | "false" | "no" => Ok(AttachmentOutboundPolicy::Disabled),
+        "human-only" | "human_only" | "human-turn-only" | "human_turn_only" => {
+            Ok(AttachmentOutboundPolicy::HumanTurnOnly)
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown attachment policy `{other}` (use on, off, disabled, human-only, or own-computers)"
+        ))),
+    }
+}
+
+fn attachment_policy_label(policy: AttachmentOutboundPolicy) -> &'static str {
+    match policy {
+        AttachmentOutboundPolicy::Disabled => "Off (disabled)",
+        AttachmentOutboundPolicy::HumanTurnOnly => "Human-only (clean human turns only)",
+        AttachmentOutboundPolicy::AllowOwnComputerWorkspace => {
+            "On (own-computers; clean human turns + verified own-computer workspace files)"
+        }
+    }
+}
+
 /// `agentchat settings show [--json]`.
 ///
 /// # Errors
@@ -2041,6 +2800,7 @@ pub async fn settings_show(target: &Target, json_out: bool) -> Result<(), CliErr
                     "daemon_running": true,
                     "allow_own_computer_actions": s.allow_own_computer_actions,
                     "restrict_reads_to_workspace": s.restrict_reads_to_workspace,
+                    "attachment_outbound_policy": s.attachment_outbound_policy,
                 });
                 let text =
                     serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
@@ -2062,6 +2822,10 @@ pub async fn settings_show(target: &Target, json_out: bool) -> Result<(), CliErr
                         "Off"
                     }
                 );
+                println!(
+                    "File attachments: {}",
+                    attachment_policy_label(s.attachment_outbound_policy)
+                );
             }
             Ok(())
         }
@@ -2071,6 +2835,7 @@ pub async fn settings_show(target: &Target, json_out: bool) -> Result<(), CliErr
                 "daemon_running": false,
                 "allow_own_computer_actions": false,
                 "restrict_reads_to_workspace": false,
+                "attachment_outbound_policy": AttachmentOutboundPolicy::default(),
             });
             let text =
                 serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
@@ -2079,6 +2844,57 @@ pub async fn settings_show(target: &Target, json_out: bool) -> Result<(), CliErr
         }
         Err(err) => Err(err),
     }
+}
+
+async fn settings_attachments_with_client(
+    client: &DaemonClient,
+    policy: AttachmentOutboundPolicy,
+    json_out: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    let result: Value = client
+        .request(
+            "account.set_attachment_policy",
+            &AccountSetAttachmentPolicyParams { policy },
+        )
+        .await
+        .map_err(daemon)?;
+    let effective = result
+        .get("attachment_outbound_policy")
+        .or_else(|| result.get("policy"))
+        .and_then(|v| serde_json::from_value::<AttachmentOutboundPolicy>(v.clone()).ok())
+        .unwrap_or(policy);
+    if json_out {
+        let doc = json!({
+            "contract_version": CLIENTS_CONTRACT_VERSION,
+            "attachment_outbound_policy": effective,
+        });
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+        writeln!(out, "{text}").map_err(io_err)?;
+    } else {
+        writeln!(
+            out,
+            "File attachments: {}",
+            attachment_policy_label(effective)
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// `agentchat settings attachments <on|off|disabled|human-only|own-computers> [--json]` (interactive).
+///
+/// # Errors
+/// Not a TTY or the daemon refused.
+pub async fn settings_attachments(
+    target: &Target,
+    policy: AttachmentOutboundPolicy,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat settings attachments", json_out)?;
+    let client = connect_or_start_with_json_tty(target, None, json_out).await?;
+    let mut out = std::io::stdout();
+    settings_attachments_with_client(&client, policy, json_out, &mut out).await
 }
 
 /// `agentchat settings own-computer-actions <on|off> [--json]` (interactive; ON asks for one local
@@ -5047,6 +5863,7 @@ mod tests {
                 &hello_result(epoch),
                 peer.to_string(),
                 "hi".to_string(),
+                Vec::new(),
                 None,
                 false,
                 &mut out,
@@ -5371,5 +6188,423 @@ mod tests {
             )),
             "{inbox_text}"
         );
+    }
+
+    #[test]
+    fn resolve_cli_attachments_resolves_relative_paths_and_pairs_captions() {
+        let cwd = Path::new("/work/project");
+        let resolved = resolve_cli_attachments(
+            vec!["notes/digest.md".into(), "/abs/01.png".into()],
+            vec!["Filtered digest".into()],
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                AttachmentInput {
+                    path: "/work/project/notes/digest.md".into(),
+                    caption: Some("Filtered digest".into()),
+                },
+                AttachmentInput {
+                    path: "/abs/01.png".into(),
+                    caption: None,
+                },
+            ]
+        );
+
+        // More captions than attachments is a clear usage error.
+        let err =
+            resolve_cli_attachments(vec!["a.png".into()], vec!["one".into(), "two".into()], cwd)
+                .unwrap_err();
+        assert!(err.to_string().contains("--caption"), "{err}");
+
+        // Empty text allowed only when attachments are present.
+        assert_eq!(resolve_message_text(None, true).unwrap(), "");
+        assert_eq!(resolve_message_text(Some("".into()), true).unwrap(), "");
+        assert!(resolve_message_text(None, false).is_err());
+        assert!(resolve_message_text(Some("   ".into()), false).is_err());
+    }
+
+    #[test]
+    fn parse_attachment_policy_accepts_all_canonical_aliases() {
+        assert_eq!(
+            parse_attachment_policy("on").unwrap(),
+            AttachmentOutboundPolicy::AllowOwnComputerWorkspace
+        );
+        assert_eq!(
+            parse_attachment_policy("own-computers").unwrap(),
+            AttachmentOutboundPolicy::AllowOwnComputerWorkspace
+        );
+        assert_eq!(
+            parse_attachment_policy("off").unwrap(),
+            AttachmentOutboundPolicy::Disabled
+        );
+        assert_eq!(
+            parse_attachment_policy("disabled").unwrap(),
+            AttachmentOutboundPolicy::Disabled
+        );
+        assert_eq!(
+            parse_attachment_policy("human-only").unwrap(),
+            AttachmentOutboundPolicy::HumanTurnOnly
+        );
+        assert!(parse_attachment_policy("everyone").is_err());
+    }
+
+    #[test]
+    fn build_attachments_remove_params_validates_selectors() {
+        assert!(build_attachments_remove_params(None, None, None).is_err());
+        assert!(
+            build_attachments_remove_params(
+                Some("at_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                Some("tk_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                None,
+            )
+            .is_err()
+        );
+        let by_id =
+            build_attachments_remove_params(Some("at_01ARZ3NDEKTSV4RRFFQ69G5FAV"), None, None)
+                .unwrap();
+        assert!(by_id.id.is_some());
+        let by_days = build_attachments_remove_params(None, None, Some(14)).unwrap();
+        assert_eq!(by_days.older_than_days, Some(14));
+    }
+
+    #[test]
+    fn render_inbox_displays_attested_attachments_in_text_and_json() {
+        let tk = TaskId::from_timestamp_and_random(40, [1; 10]);
+        let th = agentchat_protocol::ThreadId::from_timestamp_and_random(41, [2; 10]);
+        let at_id = AttachmentId::from_timestamp_and_random(42, [3; 10]);
+        let payload = json!({
+            "items": [{
+                "ticket": tk,
+                "thread": th,
+                "from_display": "Andres",
+                "intent": "ask",
+                "framed_text": "Here are the screenshots",
+                "received_at": 500,
+                "attachments": [{
+                    "id": at_id,
+                    "name": "01-org.png",
+                    "kind": "image",
+                    "mime": "image/png",
+                    "size_bytes": 4096,
+                    "state": "ready",
+                    "dims": [1920, 1080],
+                    "caption": "org switcher"
+                }]
+            }]
+        });
+
+        let mut text_out = Vec::new();
+        render_inbox_value_with_mode(&payload, false, &mut text_out).unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(
+            text.contains(&format!("[attachment {at_id}] 01-org.png")),
+            "{text}"
+        );
+        assert!(text.contains("1920x1080"), "{text}");
+        assert!(text.contains("org switcher"), "{text}");
+
+        let mut json_out = Vec::new();
+        render_inbox_value_with_mode(&payload, true, &mut json_out).unwrap();
+        let parsed: Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["items"][0]["attachments"][0]["id"], at_id.as_str());
+    }
+
+    #[tokio::test]
+    async fn cli_attachments_ask_reply_and_settings_dispatch_over_ipc_and_guard_epoch() {
+        use agentchat_ipc_contract::JsonRpcRequest;
+        use agentchat_platform_api::LocalIpc as _;
+        use agentchat_platform_portable::PortableIpc;
+        use agentchat_shell::client::read_frame;
+        use tokio::io::BufReader;
+
+        let tk = TaskId::from_timestamp_and_random(50, [1; 10]);
+        let th = agentchat_protocol::ThreadId::from_timestamp_and_random(51, [2; 10]);
+        let at_id = AttachmentId::from_timestamp_and_random(52, [3; 10]);
+        let dir =
+            std::env::temp_dir().join(format!("agentchat-cli-attach-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+
+        let tk_c = tk.clone();
+        let th_c = th.clone();
+        let at_c = at_id.clone();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut r = BufReader::new(r);
+            let mut buf = Vec::new();
+            let mut seen_methods = Vec::new();
+            while read_frame(&mut r, &mut buf, 1 << 20).await.unwrap_or(false) {
+                let req: JsonRpcRequest = serde_json::from_slice(&buf).unwrap();
+                seen_methods.push(req.method.clone());
+                let result = match req.method.as_str() {
+                    "mcp.ask" => {
+                        assert_eq!(req.params["attachments"][0]["path"], "/tmp/a.png");
+                        json!({
+                            "ticket": tk_c,
+                            "thread": th_c,
+                            "state": "submitted",
+                            "sent_attachments": [{
+                                "id": at_c,
+                                "name": "a.png",
+                                "kind": "image",
+                                "size_bytes": 100,
+                                "state": "sent"
+                            }]
+                        })
+                    }
+                    "mcp.reply" => {
+                        assert_eq!(req.params["attachments"][0]["path"], "/tmp/b.md");
+                        json!({
+                            "ticket": tk_c,
+                            "state": "completed",
+                            "redactions": 0,
+                            "sent_attachments": [{
+                                "id": at_c,
+                                "name": "b.md",
+                                "kind": "text",
+                                "size_bytes": 42,
+                                "state": "sent"
+                            }]
+                        })
+                    }
+                    "attachments.list" => json!({
+                        "items": [{
+                            "attachment": {
+                                "id": at_c,
+                                "name": "notes.md",
+                                "kind": "text",
+                                "mime": "text/markdown",
+                                "size_bytes": 20,
+                                "state": "ready"
+                            },
+                            "ticket": tk_c,
+                            "from_display": "Andres",
+                            "received_at": 100,
+                            "outbound": false
+                        }]
+                    }),
+                    "mcp.read_attachment" => json!({
+                        "attachment": {
+                            "id": at_c,
+                            "name": "notes.patch",
+                            "kind": "text",
+                            "mime": "text/x-diff",
+                            "size_bytes": 14,
+                            "state": "ready"
+                        },
+                        "ticket": tk_c,
+                        "from_display": "Andres",
+                        "source": "peer",
+                        "text": "/keep\n!literal",
+                        "eof": true
+                    }),
+                    "attachments.open" => json!({
+                        "id": at_c,
+                        "path": "/tmp/view/00.png",
+                        "revealed_folder": false
+                    }),
+                    "attachments.export" => json!({
+                        "id": at_c,
+                        "path": "/tmp/saved.png",
+                        "size_bytes": 100
+                    }),
+                    "attachments.remove" => json!({ "removed_count": 2 }),
+                    "attachments.revoke" => json!({ "revoked_count": 1 }),
+                    "account.set_attachment_policy" => json!({
+                        "attachment_outbound_policy": req.params["policy"]
+                    }),
+                    other => panic!("unexpected method {other}"),
+                };
+                send_frame(
+                    &mut w,
+                    &json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+                )
+                .await;
+                buf.clear();
+            }
+            seen_methods
+        });
+
+        let client = DaemonClient::connect(&PortableIpc, &endpoint)
+            .await
+            .unwrap();
+        let old_hello = hello_result(Some(7));
+        let new_hello = hello_result(Some(8));
+
+        // Rolled-back epoch 7 daemon refuses attachment calls before sending anything.
+        let mut out = Vec::new();
+        assert!(
+            ask_with_client(
+                &client,
+                &old_hello,
+                "Andres".into(),
+                "".into(),
+                vec![AttachmentInput {
+                    path: "/tmp/a.png".into(),
+                    caption: None,
+                }],
+                None,
+                false,
+                &mut out,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            reply_with_client(
+                &client,
+                &old_hello,
+                tk.clone(),
+                "".into(),
+                vec![AttachmentInput {
+                    path: "/tmp/b.md".into(),
+                    caption: None,
+                }],
+                false,
+                &mut out,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            attachments_list_with_client(&client, &old_hello, None, false, false, &mut out)
+                .await
+                .is_err()
+        );
+
+        // Epoch 8 daemon succeeds for every attachment & settings IPC method.
+        out.clear();
+        ask_with_client(
+            &client,
+            &new_hello,
+            "Andres".into(),
+            "".into(),
+            vec![AttachmentInput {
+                path: "/tmp/a.png".into(),
+                caption: None,
+            }],
+            None,
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Attachments: a.png (sent)"));
+
+        out.clear();
+        reply_with_client(
+            &client,
+            &new_hello,
+            tk.clone(),
+            "".into(),
+            vec![AttachmentInput {
+                path: "/tmp/b.md".into(),
+                caption: None,
+            }],
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Attachments: b.md (sent)"));
+
+        out.clear();
+        attachments_list_with_client(
+            &client,
+            &new_hello,
+            Some(tk.clone()),
+            false,
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("notes.md"));
+
+        out.clear();
+        attachments_read_with_client(&client, &new_hello, at_id.clone(), 0, None, false, &mut out)
+            .await
+            .unwrap();
+        let read_text = String::from_utf8_lossy(&out);
+        assert!(read_text.contains("⟦START PEER ATTACHMENT"));
+        assert!(read_text.contains("│ /keep"));
+        assert!(read_text.contains("│ !literal"));
+
+        out.clear();
+        attachments_open_with_client(&client, &new_hello, at_id.clone(), false, &mut out)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Opened: /tmp/view/00.png"));
+
+        out.clear();
+        attachments_save_with_client(
+            &client,
+            &new_hello,
+            at_id.clone(),
+            "/tmp/saved.png".into(),
+            true,
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Saved "));
+
+        out.clear();
+        attachments_rm_with_client(
+            &client,
+            &new_hello,
+            AttachmentsRemoveParams {
+                id: Some(at_id),
+                ticket: None,
+                older_than_days: None,
+            },
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Removed 2 attachment(s)."));
+
+        out.clear();
+        attachments_revoke_with_client(&client, &new_hello, tk, false, &mut out)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Revoked 1 unfetched attachment blob(s)"));
+
+        out.clear();
+        settings_attachments_with_client(
+            &client,
+            AttachmentOutboundPolicy::HumanTurnOnly,
+            false,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Human-only"));
+
+        drop(client);
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "mcp.ask",
+                "mcp.reply",
+                "attachments.list",
+                "mcp.read_attachment",
+                "attachments.open",
+                "attachments.export",
+                "attachments.remove",
+                "attachments.revoke",
+                "account.set_attachment_policy",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
