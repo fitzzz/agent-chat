@@ -32,6 +32,7 @@ pub mod local;
 mod managed;
 pub mod origin;
 pub mod pipeline;
+pub mod resume;
 pub mod rng;
 pub mod room;
 pub mod settings;

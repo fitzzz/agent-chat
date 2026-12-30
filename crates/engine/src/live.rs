@@ -544,7 +544,7 @@ fn path_matches_harness(raw: &str, harness: HarnessKind) -> bool {
     }
 }
 
-fn proc_matches_harness(proc: &ProcessInfo, harness: HarnessKind) -> bool {
+pub(crate) fn proc_matches_harness(proc: &ProcessInfo, harness: HarnessKind) -> bool {
     // Never mistake our own short-lived hook CLI (`agentchat hook claude ...`) or a shell wrapper
     // (`sh -c "agentchat hook claude ..."`) for the long-lived parent harness process.
     if is_own_binary(proc) || is_shell_binary(proc) {
@@ -1227,7 +1227,10 @@ impl Engine {
         self.inner.endpoints.wake_path(endpoint).await == WakePath::Listening
     }
 
-    fn effective_anchor_for_endpoint(&self, endpoint: &EndpointId) -> Option<ProcessRef> {
+    pub(crate) fn effective_anchor_for_endpoint(
+        &self,
+        endpoint: &EndpointId,
+    ) -> Option<ProcessRef> {
         let st = self.state();
         if let Some(&proc_ref) = st.session_anchors.get(endpoint) {
             return Some(proc_ref);
@@ -1266,92 +1269,14 @@ impl Engine {
         }
     }
 
-    /// Symmetrically closes all local shares, paired grantee sessions, received shares, pending
-    /// pairs, and confinement state for an endpoint whose harness exited or fired `SessionEnd`.
-    ///
-    /// Remote group-chat memberships are the exception: the session stopped without the person
-    /// choosing to leave, so they are parked instead (ICR ROOM-PRESENCE-001). The person stays in
-    /// those groups as disconnected and catches up when the session returns.
-    pub(crate) async fn auto_close_dead_endpoint(
-        &self,
-        endpoint: &EndpointId,
-        reason: &str,
-    ) -> usize {
-        let (removed_hook, removed_anchor, removed_lease) = {
-            let mut st = self.state();
-            let h = st.hooks.remove(endpoint).is_some();
-            let a = st.session_anchors.remove(endpoint).is_some();
-            let l = st.leases.remove(endpoint).is_some();
-            st.host_endpoint_missing_since.remove(endpoint);
-            st.forget_turn_origin(endpoint);
-            (h, a, l)
-        };
-        if self.confined_turn(endpoint).is_some() {
-            self.release_confined_turn(endpoint, ReleaseReason::OwnerStopped)
-                .await;
-        }
-        if removed_hook {
-            self.persist_hook_proofs().await;
-        }
-        if removed_anchor {
-            self.persist_session_anchors().await;
-        }
-        if removed_lease {
-            self.persist_leases().await;
-        }
-        let parked = self.park_group_memberships(endpoint).await;
-        let caller = Caller::human(ClientKind::Shell);
-        let (closed, notified) = match self
-            .close_all_for_endpoint_keeping(&caller, endpoint, &parked)
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::warn!(
-                    target: "agentchat::live",
-                    endpoint = %endpoint.0,
-                    reason,
-                    %err,
-                    "auto-close for exited session failed"
-                );
-                return 0;
-            }
-        };
-        if !closed.is_empty() {
-            self.state().disconnected_endpoints.insert(endpoint.clone());
-            let titles: Vec<&str> = closed.iter().map(|s| s.title.as_str()).collect();
-            tracing::info!(
-                target: "agentchat::live",
-                endpoint = %endpoint.0,
-                reason,
-                closed_count = closed.len(),
-                notified_peers = notified,
-                "auto-closed shared session(s) after local session exit"
-            );
-            let msg = if titles.len() == 1 {
-                format!(
-                    "Closed shared session \"{}\" because the local session ended",
-                    titles[0]
-                )
-            } else {
-                format!(
-                    "Closed {} shared sessions ({}) because the local session ended",
-                    titles.len(),
-                    titles.join(", ")
-                )
-            };
-            self.record_local_activity(msg, None, None, 0);
-        }
-        closed.len()
-    }
-
     /// Checks a single endpoint right after its last MCP IPC connection disconnects and
-    /// immediately auto-closes it if its anchored harness process has already exited.
+    /// immediately parks it offline if its anchored harness process has already exited
+    /// (releasing active confinement and clearing ephemeral anchors/proofs while keeping share
+    /// links and peer connections alive until explicit close or TTL expiry).
     ///
     /// Persistent host-managed endpoints (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`) are NEVER
-    /// immediately reaped on IPC drop so child harness recycles (`server restart`) preserve
-    /// active shares and group room memberships; `reap_dead_sessions` checks host liveness with
-    /// the canonical `wake_grace_s` restart window instead.
+    /// immediately parked on IPC drop so child harness recycles (`server restart`) preserve
+    /// live state; `reap_dead_sessions` checks host liveness with `wake_grace_s` instead.
     pub(crate) async fn reap_endpoint_if_dead(&self, endpoint: &EndpointId) -> usize {
         if is_host_managed_endpoint(endpoint) {
             return 0;
@@ -1377,21 +1302,21 @@ impl Engine {
         if has_creating {
             return 0;
         }
-        self.auto_close_dead_endpoint(endpoint, "process_exit")
-            .await
+        self.park_dead_endpoint(endpoint, "process_exit").await
     }
 
     /// Deterministic process-liveness sweep (invoked on startup in `reconcile_on_start` and on
-    /// periodic discovery ticks): closes any shared/paired session whose anchored harness process
-    /// is dead (`!process_is_live`) AND that has no active MCP/IPC connection or listener.
+    /// periodic discovery ticks): parks any shared/paired session whose anchored harness process
+    /// is dead (`!process_is_live`) AND that has no active MCP/IPC connection or listener,
+    /// releasing confinement and clearing ephemeral anchors/proofs without revoking share links.
     ///
     /// Safety:
-    /// - Sessions with a live anchored process are never closed.
-    /// - Sessions with an open MCP IPC connection or active `mcp.wait` listener are never closed.
-    /// - Persistent host-managed endpoints (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`) stay alive
+    /// - Sessions with a live anchored process are never parked.
+    /// - Sessions with an open MCP IPC connection or active `mcp.wait` listener are never parked.
+    /// - Persistent host-managed endpoints (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`) stay live
     ///   while reported by `Endpoints::list()` (pruning only a dead child PID anchor/hook proof on
     ///   child runtime recycle) and wait `Limits::wake_grace_s` of continuous absence before
-    ///   auto-closing so brief host daemon restarts (`server restart`) never drop group rooms.
+    ///   parking so brief host daemon restarts (`server restart`) keep active state seamlessly.
     /// - Legacy/unanchored sessions with a built-in `ep_mcp_<pid>-<started_at_ms>_<16hex>` id
     ///   fall back to their embedded `(pid, started_at_ms)` anchor; other unanchored sessions
     ///   remain untouched until stopped manually or re-anchored.
@@ -1472,7 +1397,7 @@ impl Engine {
         let now = self.now();
         let host_grace_s = u64::from(self.limits().wake_grace_s);
 
-        let mut closed_total = 0usize;
+        let mut parked_total = 0usize;
         let mut anchors_pruned = false;
         let mut hooks_pruned = false;
 
@@ -1486,24 +1411,42 @@ impl Engine {
                 let conn_live = self.endpoint_has_live_connection(&ep).await;
                 let host_live = live_host_endpoints.contains(&ep);
                 if host_live || proc_live || conn_live {
+                    let was_parked = self.state().parked_endpoints.contains_key(&ep);
+                    {
+                        let mut st = self.state();
+                        st.host_endpoint_missing_since.remove(&ep);
+                        // Child harness recycled while the persistent host session is still alive:
+                        // drop only the dead child PID anchor/hook proof so the next child turn
+                        // re-anchors cleanly without closing shares or group rooms.
+                        if proc_ref.is_some() && !proc_live && !conn_live {
+                            if st.session_anchors.remove(&ep).is_some() {
+                                anchors_pruned = true;
+                            }
+                            if st
+                                .hooks
+                                .get(&ep)
+                                .and_then(|h| h.process)
+                                .is_some_and(|p| !self.process_is_live(p))
+                            {
+                                st.hooks.remove(&ep);
+                                hooks_pruned = true;
+                            }
+                        }
+                    }
+                    if was_parked {
+                        self.resume_parked_endpoint_all(&ep).await;
+                    }
+                    continue;
+                }
+                if self.state().parked_endpoints.contains_key(&ep) {
+                    // Already parked offline after absence; only clean up stray anchors/hooks.
                     let mut st = self.state();
                     st.host_endpoint_missing_since.remove(&ep);
-                    // Child harness recycled while the persistent host session is still alive:
-                    // drop only the dead child PID anchor/hook proof so the next child turn
-                    // re-anchors cleanly without closing shares or group rooms.
-                    if proc_ref.is_some() && !proc_live && !conn_live {
-                        if st.session_anchors.remove(&ep).is_some() {
-                            anchors_pruned = true;
-                        }
-                        if st
-                            .hooks
-                            .get(&ep)
-                            .and_then(|h| h.process)
-                            .is_some_and(|p| !self.process_is_live(p))
-                        {
-                            st.hooks.remove(&ep);
-                            hooks_pruned = true;
-                        }
+                    if st.session_anchors.remove(&ep).is_some() {
+                        anchors_pruned = true;
+                    }
+                    if st.hooks.remove(&ep).is_some() {
+                        hooks_pruned = true;
                     }
                     continue;
                 }
@@ -1517,7 +1460,7 @@ impl Engine {
                     continue;
                 }
                 if active_endpoints.contains(&ep) {
-                    closed_total += self.auto_close_dead_endpoint(&ep, "process_exit").await;
+                    parked_total += self.park_dead_endpoint(&ep, "host_absent").await;
                 } else {
                     let mut st = self.state();
                     st.host_endpoint_missing_since.remove(&ep);
@@ -1540,7 +1483,7 @@ impl Engine {
                 continue;
             }
             if active_endpoints.contains(&ep) {
-                closed_total += self.auto_close_dead_endpoint(&ep, "process_exit").await;
+                parked_total += self.park_dead_endpoint(&ep, "process_exit").await;
             } else {
                 let mut st = self.state();
                 if st.session_anchors.remove(&ep).is_some() {
@@ -1558,7 +1501,7 @@ impl Engine {
         if hooks_pruned {
             self.persist_hook_proofs().await;
         }
-        closed_total
+        parked_total
     }
 
     // -----------------------------------------------------------------------------------------
@@ -6283,12 +6226,40 @@ mod tests {
         assert_eq!(engine.reap_dead_sessions().await, 0);
         assert!(!engine.state().host_endpoint_missing_since.contains_key(&ep));
 
-        // 6. User genuinely deletes the Paseo agent -> after continuous `wake_grace_s`, cleanly closes
-        //    AND empty `inbox_leased` surfaces explicit disconnected warning instead of bare `No messages.`.
+        // 6. Paseo agent disappears past `wake_grace_s` -> parked offline (NOT permanently
+        //    stopped), idempotent on subsequent ticks, and explicit close still permanently stops
+        //    the session so `inbox_leased` reports not connected.
         endpoints.set_endpoints(Vec::new());
         assert_eq!(engine.reap_dead_sessions().await, 0);
         clock.advance_ms(u64::from(engine.limits().wake_grace_s) * 1_000);
         assert_eq!(engine.reap_dead_sessions().await, 1);
+        assert_eq!(
+            engine.reap_dead_sessions().await,
+            0,
+            "already-parked endpoint must not re-park on subsequent ticks"
+        );
+        assert!(engine.parked_endpoints().contains_key(&ep));
+        assert!(
+            !store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped,
+            "host absence must park the shared session rather than permanently stopping it"
+        );
+
+        // Explicit human close (`agentchat stop <session>`) permanently stops the parked session.
+        engine
+            .close_session(
+                &Caller::human(ClientKind::Shell),
+                agentchat_ipc_contract::CloseParams {
+                    peer: Some(sid.as_str().to_string()),
+                    all: false,
+                },
+            )
+            .await
+            .unwrap();
         assert!(
             store
                 .get_shared_session(&sid)
@@ -6297,30 +6268,19 @@ mod tests {
                 .unwrap()
                 .stopped
         );
+        assert!(!engine.parked_endpoints().contains_key(&ep));
 
-        let (first_empty, _) = engine
-            .inbox_leased(
-                &caller,
-                ConnId(90),
-                &agentchat_ipc_contract::InboxParams::default(),
-            )
-            .await;
-        assert!(first_empty.items.is_empty());
-        assert!(!first_empty.has_active_interest);
-        assert_eq!(
-            first_empty.guidance.as_deref(),
-            Some(agentchat_policy::guidance::INBOX_DISCONNECTED_GUIDANCE)
-        );
-
-        let (second_empty, _) = engine
+        let (empty_after_close, _) = engine
             .inbox_leased(
                 &caller,
                 ConnId(91),
                 &agentchat_ipc_contract::InboxParams::default(),
             )
             .await;
+        assert!(empty_after_close.items.is_empty());
+        assert!(!empty_after_close.has_active_interest);
         assert_eq!(
-            second_empty.guidance.as_deref(),
+            empty_after_close.guidance.as_deref(),
             Some(agentchat_policy::guidance::INBOX_NOT_CONNECTED_GUIDANCE)
         );
     }

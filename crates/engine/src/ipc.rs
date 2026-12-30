@@ -390,13 +390,13 @@ impl IpcServer {
                 }
             },
         };
-        let (mut session, pending_shim, daemon_build) =
+        let (mut session, pending_shim, daemon_build, shim_ctx) =
             match self.handshake(&first, peer.pid, peer.same_user).await {
-                Ok((session, resp, pending_shim, daemon_build)) => {
+                Ok((session, resp, pending_shim, daemon_build, shim_ctx)) => {
                     if !write_json(&mut writer, &resp).await {
                         return;
                     }
-                    (session, pending_shim, daemon_build)
+                    (session, pending_shim, daemon_build, shim_ctx)
                 }
                 Err(resp) => {
                     let _ = write_json(&mut writer, &resp).await;
@@ -423,8 +423,11 @@ impl IpcServer {
             self.engine
                 .record_session_anchor_for_peer(ep, session.peer_pid, None)
                 .await;
-            // The same session is back: resume group chats it was disconnected from.
-            self.engine.resume_parked_endpoint(ep).await;
+            // Inspect kernel-attested conversation identity (env/cmdline/codex marker), rebind any
+            // matching parked endpoint onto `ep`, and unpark `ep` if it returned in place.
+            self.engine
+                .observe_mcp_conversation_and_resume(ep, session.peer_pid, &shim_ctx)
+                .await;
             if daemon_build.restart_level == ShimRestartLevel::Required {
                 self.engine.maybe_enqueue_required_restart_notice(ep).await;
             }
@@ -509,6 +512,7 @@ impl IpcServer {
             JsonRpcResponse,
             Option<ConnectedShimRecord>,
             DaemonBuildInfo,
+            agentchat_ipc_contract::ShimContext,
         ),
         Box<JsonRpcResponse>,
     > {
@@ -567,11 +571,15 @@ impl IpcServer {
             )));
         }
         // Session binding comes ONLY from the kernel-attested peer PID (never a caller argument).
+        let shim_ctx = hello.shim.clone().unwrap_or_default();
         let endpoint = match hello.client {
             ClientKind::McpShim | ClientKind::Hook | ClientKind::Cli => match pid {
                 Some(_) => {
-                    let shim = hello.shim.clone().unwrap_or_default();
-                    self.engine.inner.endpoints.bind_client(pid, &shim).await
+                    self.engine
+                        .inner
+                        .endpoints
+                        .bind_client(pid, &shim_ctx)
+                        .await
                 }
                 None => None,
             },
@@ -656,6 +664,7 @@ impl IpcServer {
             resp,
             pending_shim,
             daemon_build,
+            shim_ctx,
         ))
     }
 

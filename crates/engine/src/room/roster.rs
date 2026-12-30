@@ -173,7 +173,7 @@ impl Engine {
             host: true,
             legacy: false,
             session: Some(room.session.clone()),
-            disconnected: false,
+            disconnected: room.host_disconnected_since.is_some(),
             private_capable: true,
             passive_wake: host_passive,
         });
@@ -261,7 +261,8 @@ impl Engine {
                 let is_self = m.session.as_ref() == Some(&room.session)
                     || (m.host && m.participant == me.participant && m.device == me.device);
                 let is_local = m.participant == me.participant && m.device == me.device;
-                let disconnected = m.disconnected && !is_self;
+                let disconnected =
+                    m.disconnected && (!is_self || room.host_disconnected_since.is_some());
                 let online = !disconnected
                     && (is_self
                         || is_local

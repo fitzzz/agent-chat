@@ -450,6 +450,61 @@ impl Engine {
             ));
         }
 
+        // Reconnect-by-link fallback for a parked hosted share: if the original hosting endpoint
+        // exited implicitly and is parked offline (with the share link still alive), reclaiming
+        // it with the valid `#k` link secret rebinds the parked hosted session onto `ep_b`
+        // instead of creating a dead same-PC local pair.
+        let host_is_parked = self
+            .state()
+            .parked_endpoints
+            .contains_key(&session_a.endpoint)
+            && !crate::live::is_managed_bot_endpoint(&ep_b)
+            && !crate::live::is_managed_bot_endpoint(&session_a.endpoint);
+        if host_is_parked {
+            self.rebind_parked_endpoint_locked(&session_a.endpoint, &ep_b)
+                .await?;
+            let host_room_opt = self
+                .state()
+                .host_rooms
+                .get(&session_a.id)
+                .filter(|r| r.active)
+                .cloned();
+            let (group_title, members, group_private_messages) = if let Some(room) = host_room_opt {
+                let members = self.host_room_member_summaries(&room, None).await;
+                let private_enabled = members.iter().any(|m| !m.is_self && m.private_capable);
+                (Some(room.title), members, Some(private_enabled))
+            } else {
+                (None, Vec::new(), None)
+            };
+            let peer_display = self
+                .grants_for_session(&session_a.id)
+                .await
+                .into_iter()
+                .next();
+            let mut peer_name = self.display_name();
+            let mut peer_device = None;
+            if let Some(grant_id) = peer_display
+                && let Ok(Some(g)) = self.inner.store.grant(&grant_id).await
+                && let Some(dev) = g.grantee_devices.first()
+            {
+                let (disp, _) = self.peer_display(dev).await;
+                peer_name = disp;
+                peer_device = self.peer_device_label(dev).await;
+            }
+            return Ok(Some(ConnectResult {
+                session: session_a.id.clone(),
+                peer_session: session_a.id,
+                peer_display: peer_name,
+                peer_device,
+                bidirectional: true,
+                peer_source: PeerOrigin::ThisComputer,
+                guidance: None,
+                group_title,
+                members,
+                group_private_messages,
+            }));
+        }
+
         let session_b = self.ensure_local_session(&ep_b).await?;
 
         // Idempotent reuse when these two sessions are already paired locally on the SAME link

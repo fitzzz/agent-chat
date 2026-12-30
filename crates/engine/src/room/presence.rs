@@ -74,8 +74,7 @@ impl Engine {
     /// Guest side, on an unexpected session stop: parks every remote group-chat membership bound
     /// to `endpoint` and tells each newly parked room's host the member is disconnected.
     ///
-    /// Returns every parked grant on `endpoint` (new and previously parked), which
-    /// `close_all_for_endpoint_keeping` must leave untouched.
+    /// Returns every parked grant on `endpoint` (new and previously parked).
     pub(crate) async fn park_group_memberships(&self, endpoint: &EndpointId) -> BTreeSet<GrantId> {
         let grants = self.remote_group_grants_on(endpoint);
         if grants.is_empty() {
@@ -115,9 +114,9 @@ impl Engine {
         grants.into_iter().collect()
     }
 
-    /// Resumes every membership parked on `endpoint` once that same endpoint is live again (an
-    /// `agentchat-mcp` shim connected or a hook fired from it).
-    pub(crate) async fn resume_parked_endpoint(&self, endpoint: &EndpointId) {
+    /// Resumes every remote group-chat membership parked on `endpoint` once that same endpoint is
+    /// live again (called from [`Engine::resume_parked_endpoint_all`]).
+    pub(crate) async fn resume_parked_group_memberships(&self, endpoint: &EndpointId) {
         let resumed: Vec<GrantId> = {
             let mut st = self.state();
             if !st
@@ -153,32 +152,52 @@ impl Engine {
         );
     }
 
-    /// `connect` from a NEW endpoint with the link of a parked membership: rebinds the existing
-    /// membership (received share, paired session, room, queued messages) to `new_endpoint`
-    /// instead of redeeming the link again as a second member. `None` when nothing is parked
-    /// for `share`.
+    /// `connect` from a NEW endpoint with the link of a parked membership OR parked 1:1 received
+    /// share: rebinds the existing connection (received share, paired session, room, queued
+    /// messages) to `new_endpoint` instead of redeeming the link again or hitting an
+    /// orphaned-grant collision. `None` when nothing is parked for `share`.
     pub(crate) async fn resume_parked_share(
         &self,
         share: &ShareId,
         new_endpoint: &EndpointId,
     ) -> Result<Option<ConnectResult>, EngineError> {
-        let parked_grants: BTreeMap<GrantId, ParkedMembership> =
-            self.state().parked_memberships.clone();
-        if parked_grants.is_empty() {
+        let (parked_grants, parked_eps) = {
+            let st = self.state();
+            (st.parked_memberships.clone(), st.parked_endpoints.clone())
+        };
+        if parked_grants.is_empty() && parked_eps.is_empty() {
             return Ok(None);
         }
         let new_is_bot = crate::live::is_managed_bot_endpoint(new_endpoint);
         let received = self.inner.store.list_received_shares().await?;
         let revoked = self.state().revoked_received.clone();
+        // Resolve the parked endpoint for a received share (either via `parked_memberships` for
+        // remote group rooms, OR via `parked_endpoints` for parked 1:1 guest connections).
+        let mut parked_owner_by_grant: BTreeMap<GrantId, EndpointId> = BTreeMap::new();
+        for r in &received {
+            if &r.share != share || revoked.contains(&r.grant) {
+                continue;
+            }
+            if let Some(p) = parked_grants.get(&r.grant) {
+                parked_owner_by_grant.insert(r.grant.clone(), p.endpoint.clone());
+            } else if let Some(ep) = self.received_share_owner_endpoint(r).await
+                && parked_eps.contains_key(&ep)
+            {
+                parked_owner_by_grant.insert(r.grant.clone(), ep);
+            }
+        }
+        if parked_owner_by_grant.is_empty() {
+            return Ok(None);
+        }
         // `FIX-C11` (`OPUS-08`): Prefer an exact parked membership belonging to `new_endpoint`.
         // Otherwise, if `new_endpoint` ALREADY holds an active (unparked) membership for `share`,
         // return `Ok(None)` so it never hijacks a sibling session's parked grant!
         let exact_match = received.iter().find(|r| {
             &r.share == share
                 && !revoked.contains(&r.grant)
-                && parked_grants
+                && parked_owner_by_grant
                     .get(&r.grant)
-                    .is_some_and(|p| p.endpoint == *new_endpoint)
+                    .is_some_and(|ep| ep == new_endpoint)
         });
         let mut record = if let Some(exact) = exact_match {
             exact.clone()
@@ -187,7 +206,7 @@ impl Engine {
             for r in &received {
                 if &r.share == share
                     && !revoked.contains(&r.grant)
-                    && !parked_grants.contains_key(&r.grant)
+                    && !parked_owner_by_grant.contains_key(&r.grant)
                     && self.received_share_owner_endpoint(r).await.as_ref() == Some(new_endpoint)
                 {
                     caller_has_active_membership = true;
@@ -201,13 +220,13 @@ impl Engine {
                 if &r.share != share || revoked.contains(&r.grant) {
                     return false;
                 }
-                let Some(parked) = parked_grants.get(&r.grant) else {
+                let Some(parked_ep) = parked_owner_by_grant.get(&r.grant) else {
                     return false;
                 };
                 // Managed bots on a shared container have distinct identities per slug: a new
                 // bot joining the room MUST NOT hijack a parked sibling bot's membership.
-                if new_is_bot || crate::live::is_managed_bot_endpoint(&parked.endpoint) {
-                    parked.endpoint == *new_endpoint
+                if new_is_bot || crate::live::is_managed_bot_endpoint(parked_ep) {
+                    parked_ep == new_endpoint
                 } else {
                     true
                 }
@@ -217,7 +236,8 @@ impl Engine {
             found
         };
         let grant = record.grant.clone();
-        let old_endpoint = parked_grants[&grant].endpoint.clone();
+        let is_group_parked = parked_grants.contains_key(&grant);
+        let old_endpoint = parked_owner_by_grant[&grant].clone();
         let paired_session = match self.inner.store.grant(&grant).await {
             Ok(Some(g)) => Some(g.session),
             _ => None,
@@ -237,7 +257,7 @@ impl Engine {
             if let Some(room) = st.guest_rooms.get_mut(&grant) {
                 room.local_endpoint = new_endpoint.clone();
             }
-            // Messages that arrived while the session was down move with the membership.
+            // Messages that arrived while the session was down move with the membership/share.
             let room_key = st
                 .guest_rooms
                 .get(&grant)
@@ -248,8 +268,12 @@ impl Engine {
                         .room_ref()
                         .is_some_and(|(h, s)| h == Some(host) && s == session)
                 });
+                let same_1to1 = entry.peer_route_grant.as_ref() == Some(&grant)
+                    || entry.session.as_ref() == Some(&record.session);
                 if entry.endpoint.as_ref() == Some(&old_endpoint)
-                    && (same_room || (paired_session.is_some() && entry.session == paired_session))
+                    && (same_room
+                        || same_1to1
+                        || (paired_session.is_some() && entry.session == paired_session))
                 {
                     entry.endpoint = Some(new_endpoint.clone());
                     inbox_moved = true;
@@ -308,15 +332,19 @@ impl Engine {
         {
             let mut st = self.state();
             st.parked_memberships.remove(&grant);
+            st.parked_endpoints.remove(new_endpoint);
         }
         self.persist_parked_memberships().await;
+        self.prune_parked_if_empty(&old_endpoint).await;
         if inbox_moved && self.guard_status(new_endpoint).admits_live() {
             self.ring_next_live(new_endpoint).await;
         }
-        self.send_room_presence(&grant, true).await;
-        // Skipped while parked. After the presence update, so the host announces the return once.
-        self.reannounce_room_caps_for_grant(&grant).await;
-        self.maybe_request_room_history(&grant, 0, true).await;
+        if is_group_parked {
+            self.send_room_presence(&grant, true).await;
+            // Skipped while parked. After the presence update, so the host announces the return once.
+            self.reannounce_room_caps_for_grant(&grant).await;
+            self.maybe_request_room_history(&grant, 0, true).await;
+        }
         self.refresh_sessions_view().await;
 
         let peer_device = self.peer_device_label(&record.owner).await;
@@ -337,7 +365,7 @@ impl Engine {
 
     /// Guest side: tells the room host this membership's session is down or back. Strictly
     /// capability-gated: older hosts never receive `Control::RoomPresence`.
-    async fn send_room_presence(&self, grant: &GrantId, connected: bool) {
+    pub(crate) async fn send_room_presence(&self, grant: &GrantId, connected: bool) {
         let spec = {
             let st = self.state();
             let host_supports = st

@@ -918,6 +918,10 @@ pub struct State {
     pub warned_passive_bots: BTreeSet<EndpointId>,
     /// Remote group-chat memberships kept while their local session is down (ICR ROOM-PRESENCE-001).
     pub parked_memberships: BTreeMap<GrantId, crate::room::presence::ParkedMembership>,
+    /// Endpoints whose harness exited implicitly while their shared sessions stay parked offline.
+    pub parked_endpoints: BTreeMap<EndpointId, crate::resume::ParkedEndpoint>,
+    /// Kernel-attested durable conversation bindings per endpoint (for `agy`/`claude`/`codex` resume).
+    pub conversation_bindings: BTreeMap<EndpointId, crate::resume::ConversationBinding>,
     /// Host-side bounded encrypted room history ring buffers keyed by host `SharedSessionId`,
     /// persisted encrypted in `agentchat/room-history` (`ICR ROOM-HISTORY-001`).
     pub room_history: BTreeMap<SharedSessionId, VecDeque<agentchat_protocol::RoomHistoryEntry>>,
@@ -2297,38 +2301,80 @@ impl Engine {
                 }
             }
         }
-        let rows = endpoints
+        let live_ep_ids: BTreeSet<&EndpointId> = endpoints.iter().map(|ep| &ep.id).collect();
+        let make_shared_state = |s: &SharedSessionRecord| {
+            let (group_title, group_member_count) = group_meta
+                .get(&s.id)
+                .map_or((None, 0), |(t, c)| (Some(t.clone()), *c));
+            SharedState {
+                session: s.id.clone(),
+                mode: s.mode,
+                share_url: None,
+                active_grants: u32::try_from(grants.get(&s.id).map_or(0, BTreeSet::len))
+                    .unwrap_or(u32::MAX),
+                action_policy: s.action_policy,
+                effective_action_policy: self.effective_action_policy(s),
+                connected_peers: peers.get(&s.id).cloned().unwrap_or_default(),
+                is_grantee: s.is_grantee,
+                group_title,
+                group_member_count,
+            }
+        };
+        let mut rows: Vec<SessionRow> = endpoints
             .iter()
             .map(|ep| {
-                let share = shared.iter().find(|s| s.endpoint == ep.id && !s.stopped);
+                let share = shared
+                    .iter()
+                    .find(|s| s.endpoint == ep.id && !s.stopped && !s.is_grantee)
+                    .or_else(|| shared.iter().find(|s| s.endpoint == ep.id && !s.stopped));
                 SessionRow {
                     key: ep.id.0.clone(),
                     title: ep.title.clone(),
                     runs_in: ep.runs_in.clone(),
-                    shared: share.map(|s| {
-                        let (group_title, group_member_count) = group_meta
-                            .get(&s.id)
-                            .map_or((None, 0), |(t, c)| (Some(t.clone()), *c));
-                        SharedState {
-                            session: s.id.clone(),
-                            mode: s.mode,
-                            share_url: None,
-                            active_grants: u32::try_from(
-                                grants.get(&s.id).map_or(0, BTreeSet::len),
-                            )
-                            .unwrap_or(u32::MAX),
-                            action_policy: s.action_policy,
-                            effective_action_policy: self.effective_action_policy(s),
-                            connected_peers: peers.get(&s.id).cloned().unwrap_or_default(),
-                            is_grantee: s.is_grantee,
-                            group_title,
-                            group_member_count,
-                        }
-                    }),
+                    shared: share.map(make_shared_state),
                     wakes_by_itself: ep.wakes_by_itself,
                 }
             })
             .collect();
+        // Also surface parked / offline shared sessions whose local harness process is not
+        // currently running so humans can inspect them in `agentchat sessions` / tray and stop
+        // them explicitly anytime via `agentchat stop <session>` or Stop sharing.
+        let parked_eps: BTreeSet<EndpointId> = {
+            let st = self.state();
+            let mut eps: BTreeSet<EndpointId> = st.parked_endpoints.keys().cloned().collect();
+            for p in st.parked_memberships.values() {
+                eps.insert(p.endpoint.clone());
+            }
+            eps
+        };
+        let mut parked_by_ep: BTreeMap<&EndpointId, &SharedSessionRecord> = BTreeMap::new();
+        for s in &shared {
+            if s.stopped || live_ep_ids.contains(&s.endpoint) || !parked_eps.contains(&s.endpoint) {
+                continue;
+            }
+            parked_by_ep
+                .entry(&s.endpoint)
+                .and_modify(|existing| {
+                    if existing.is_grantee && !s.is_grantee {
+                        *existing = s;
+                    }
+                })
+                .or_insert(s);
+        }
+        for (ep, s) in parked_by_ep {
+            let runs_in = if s.runs_in.to_ascii_lowercase().contains("offline") {
+                s.runs_in.clone()
+            } else {
+                format!("{} · offline", s.runs_in)
+            };
+            rows.push(SessionRow {
+                key: ep.0.clone(),
+                title: s.title.clone(),
+                runs_in,
+                shared: Some(make_shared_state(s)),
+                wakes_by_itself: false,
+            });
+        }
         self.inner.views.emit(&DomainEvent::SessionsUpdated(rows));
     }
 

@@ -281,6 +281,11 @@ pub struct HostRoom {
     /// Latest monotonic room history sequence recorded in `agentchat/room-history` (`ROOM-HISTORY-001`).
     #[serde(default)]
     pub latest_history_seq: u64,
+    /// Set while the host's local agent session is parked offline after an implicit process exit
+    /// (harness exit, `SessionEnd`, closed tab); guests stay in the room and see the host as
+    /// disconnected until the host resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_disconnected_since: Option<Timestamp>,
 }
 
 impl HostRoom {
@@ -305,6 +310,7 @@ impl HostRoom {
             next_seq_by_member: BTreeMap::new(),
             recent_optional_tasks: BTreeMap::new(),
             latest_history_seq: 0,
+            host_disconnected_since: None,
         }
     }
 

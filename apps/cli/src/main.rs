@@ -164,7 +164,7 @@ enum Command {
     /// Connect to a teammate's shared session from a link they sent.
     Connect { url: String },
     /// Close a shared session or disconnect from a peer (notifies the other side).
-    #[command(visible_aliases = ["unshare", "disconnect"])]
+    #[command(visible_aliases = ["stop", "unshare", "disconnect"])]
     Close {
         /// Session ID, share ID, title, or peer/computer name to close.
         session: Option<String>,
@@ -714,6 +714,14 @@ mod tests {
         let close_cmd = Cli::try_parse_from(["agentchat", "close", "billing-api"]).unwrap();
         assert!(matches!(
             close_cmd.command,
+            Command::Close {
+                session: Some(ref s),
+                all: false
+            } if s == "billing-api"
+        ));
+        let stop_cmd = Cli::try_parse_from(["agentchat", "stop", "billing-api"]).unwrap();
+        assert!(matches!(
+            stop_cmd.command,
             Command::Close {
                 session: Some(ref s),
                 all: false

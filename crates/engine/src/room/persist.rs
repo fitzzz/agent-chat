@@ -1097,7 +1097,12 @@ impl Engine {
         };
         // `T-24` (`AST-046`): Allow dual-role endpoints (hosting a share with
         // `is_grantee == false` while also holding a matching active `ReceivedShare`).
-        if local_session.stopped {
+        if local_session.stopped
+            || self
+                .state()
+                .parked_endpoints
+                .contains_key(&local_session.endpoint)
+        {
             return ReannounceOutcome::Skipped;
         }
         let Ok(Some(owner_pin)) = self.inner.store.get_pinned_device(&record.owner).await else {

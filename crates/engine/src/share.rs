@@ -2121,6 +2121,7 @@ impl Engine {
                     });
                 }
                 self.prune_revoked_peer_routes(&revoked_devices).await;
+                self.prune_parked_if_empty(&session.endpoint).await;
                 self.refresh_sessions_view().await;
                 self.bump();
                 return Ok((closed, notified_peers));
@@ -2276,6 +2277,7 @@ impl Engine {
             self.bump();
             // Revoke LAN direct routes for any peer that no longer has an active grant/share.
             self.prune_revoked_peer_routes(&revoked_devices).await;
+            self.prune_parked_if_empty(&session.endpoint).await;
             self.refresh_sessions_view().await;
             self.bump();
             let peer_display = (!peer_names.is_empty()).then(|| peer_names.join(", "));
@@ -2502,10 +2504,14 @@ impl Engine {
                 .await?;
             return Ok((vec![summary], notified, summary_override));
         }
+        let owner_ep = self.received_share_owner_endpoint(record).await;
         let notified = self.disconnect_received_from(record, initiator_ep).await?;
         let mut revoked_devices = BTreeSet::new();
         revoked_devices.insert(record.owner.clone());
         self.prune_revoked_peer_routes(&revoked_devices).await;
+        if let Some(ep) = owner_ep {
+            self.prune_parked_if_empty(&ep).await;
+        }
         self.refresh_sessions_view().await;
         self.bump();
         Ok((
@@ -2525,25 +2531,6 @@ impl Engine {
         caller: &Caller,
         ep: &EndpointId,
     ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
-        self.close_all_for_endpoint_keeping(caller, ep, &BTreeSet::new())
-            .await
-    }
-
-    /// `close_all_for_endpoint`, except that the group-chat memberships in `keep` (parked after an
-    /// unexpected session stop, ICR ROOM-PRESENCE-001) keep their received share and paired
-    /// grantee session, so the person stays in those groups as disconnected.
-    pub(crate) async fn close_all_for_endpoint_keeping(
-        &self,
-        caller: &Caller,
-        ep: &EndpointId,
-        keep: &BTreeSet<GrantId>,
-    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
-        let mut kept_sessions: BTreeSet<SharedSessionId> = BTreeSet::new();
-        for grant in keep {
-            if let Ok(Some(g)) = self.inner.store.grant(grant).await {
-                kept_sessions.insert(g.session);
-            }
-        }
         // T-18: Bump per-endpoint connect cancel generation so any concurrent `connect_share`
         // on this endpoint aborts instead of creating a mirror grant after close.
         {
@@ -2624,9 +2611,7 @@ impl Engine {
             .filter(|r| !revoked.contains(&r.grant))
             .collect();
         for r in received {
-            if keep.contains(&r.grant)
-                || self.received_share_owner_endpoint(&r).await.as_ref() != Some(ep)
-            {
+            if self.received_share_owner_endpoint(&r).await.as_ref() != Some(ep) {
                 continue;
             }
             if let Ok(Some(g)) = self.inner.store.grant(&r.grant).await
@@ -2647,7 +2632,7 @@ impl Engine {
             .list_shared_sessions()
             .await?
             .into_iter()
-            .filter(|s| s.endpoint == *ep && !s.stopped && !kept_sessions.contains(&s.id))
+            .filter(|s| s.endpoint == *ep && !s.stopped)
             .collect();
         for s in sessions {
             let (c, n) = self.revoke_share_detailed(caller, &s.id).await?;
@@ -2672,6 +2657,7 @@ impl Engine {
         for g in pending_grants {
             self.forget_pending_redeem(&g).await;
         }
+        self.prune_parked_if_empty(ep).await;
         Ok((closed, notified_peers))
     }
 

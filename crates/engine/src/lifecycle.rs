@@ -127,6 +127,8 @@ impl Engine {
         self.load_account_action_policy().await;
         self.load_session_anchors().await;
         self.load_parked_memberships().await;
+        self.load_parked_endpoints().await;
+        self.load_conversation_bindings().await;
         self.load_hook_proofs().await;
         self.load_pending_terminal_closes().await;
         self.load_pending_hook_proof().await;

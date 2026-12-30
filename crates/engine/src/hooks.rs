@@ -223,6 +223,14 @@ impl Engine {
         }
         if matches!(event.as_str(), "sessionend" | "session_end") {
             if let Some(endpoint) = caller.endpoint.as_ref() {
+                self.record_hook_conversation_only(
+                    endpoint,
+                    peer_pid,
+                    require_process_anchor,
+                    &params.harness,
+                    &params.payload,
+                )
+                .await;
                 if crate::live::is_host_managed_endpoint(endpoint) {
                     // Persistent host-managed endpoints (Paseo, Herdr, T3 Code) keep their
                     // shares and group room memberships across child harness recycles (`server
@@ -230,15 +238,23 @@ impl Engine {
                     // anchor while `reap_dead_sessions` enforces the host-absence grace window.
                     self.on_host_child_recycle(endpoint).await;
                 } else {
-                    self.auto_close_dead_endpoint(endpoint, "session_end_hook")
-                        .await;
+                    self.park_dead_endpoint(endpoint, "session_end_hook").await;
                 }
             }
             return Ok(json!({ "decision": "allow" }));
         }
         if let Some(endpoint) = caller.endpoint.as_ref() {
-            // A hook from this endpoint proves its session is live again.
-            self.resume_parked_endpoint(endpoint).await;
+            // A hook from this endpoint proves its session is live again and may carry a
+            // verified conversation ID matching a parked session (`agy resume`, `claude --resume`,
+            // `codex resume`).
+            self.observe_hook_conversation_and_resume(
+                endpoint,
+                peer_pid,
+                require_process_anchor,
+                &params.harness,
+                &params.payload,
+            )
+            .await;
         }
         if let Some(endpoint) = caller.endpoint.as_ref()
             && let Some(resp) = self
