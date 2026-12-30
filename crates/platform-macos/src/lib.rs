@@ -15,6 +15,7 @@
 //! `UNUserNotificationCenter`, Keychain secret store, `SMAppService` login item, Touch ID user
 //! presence.
 
+pub mod fs;
 pub mod inspector;
 #[cfg(unix)]
 pub mod uds;
@@ -319,7 +320,9 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
     let paths = paths.with_socket_name(socket);
     Ok(HeadlessPlatform::from_parts(capabilities(), paths)
         .with_secret_writer(Arc::new(write_private_file))
-        .with_ipc_hooks(Arc::new(ensure_private_dir), Arc::new(harden_socket_file)))
+        .with_ipc_hooks(Arc::new(ensure_private_dir), Arc::new(harden_socket_file))
+        .with_private_fs(Arc::new(fs::MacosPrivateFs))
+        .with_received_files(Arc::new(fs::MacosReceivedFiles)))
 }
 
 /// # Errors

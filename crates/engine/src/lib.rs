@@ -51,8 +51,8 @@ use agentchat_brand::Brand;
 use agentchat_platform_api::DaemonPlatform;
 use agentchat_policy::Limits;
 use agentchat_ports::{
-    AnswerError, Answerer, Clock, Directory, Endpoints, Entropy, Link, RepoReader,
-    SharedSessionRecord, Store,
+    AnswerError, Answerer, AttachmentVault, BlobStore, Clock, Directory, Endpoints, Entropy, Link,
+    RepoReader, SharedSessionRecord, Store,
 };
 use agentchat_protocol::RepoPolicy;
 use agentchat_scanner::Scanner;
@@ -227,6 +227,8 @@ pub struct DaemonParts {
     pub directory: Arc<dyn Directory>,
     pub endpoints: Arc<dyn Endpoints>,
     pub answerers: Vec<Arc<dyn Answerer>>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub vault: Arc<dyn AttachmentVault>,
 }
 
 impl fmt::Debug for DaemonParts {

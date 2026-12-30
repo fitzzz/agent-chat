@@ -3524,6 +3524,8 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
         directory: Arc::new(agentchat_testkit::FakeDirectory::new()),
         endpoints,
         answerers: vec![],
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     };
     let alice = Engine::new(parts, DaemonConfig::default(), identity);
 

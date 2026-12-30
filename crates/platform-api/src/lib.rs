@@ -4,7 +4,7 @@
 //! `DaemonPlatform` / `ShellPlatform` bundles, and generic conformance test suite.
 
 use core::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentchat_protocol::HoldId;
@@ -459,6 +459,68 @@ pub trait PanelHost: Send + Sync {
     async fn stop(&self) -> Result<(), PlatformError>;
 }
 
+// --- 12. PrivateFs (TOCTOU-safe regular-file opening & owner-only private directories) ---
+
+/// OS-specific private filesystem primitives used by the encrypted local attachment vault
+/// (ICR ATTACH-001; keeps all OS flags, UID checks, and Windows DACLs strictly in Ring 3).
+pub trait PrivateFs: Send + Sync {
+    /// Opens an existing regular file without following symlinks/reparse points and without
+    /// blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat().is_file()` on Unix;
+    /// rejects UNC/device paths, `FILE_FLAG_OPEN_REPARSE_POINT` + disk file check on Windows).
+    fn open_regular_nofollow(&self, path: &Path) -> Result<std::fs::File, PlatformError>;
+
+    /// Creates `dir` (and parents) with owner-only permissions (`0700` + UID check on Unix;
+    /// current user token SID DACL on Windows — never `S-1-5-32-544`), refusing symlinks.
+    fn ensure_private_dir(&self, dir: &Path) -> Result<(), PlatformError>;
+
+    /// Atomically writes a read-only quarantined file (`0400` on Unix; `FILE_ATTRIBUTE_READONLY`
+    /// on Windows) inside an owner-only parent directory, optionally stamping the OS untrusted
+    /// download marker (`com.apple.quarantine` on macOS, NTFS `Zone.Identifier` on Windows,
+    /// non-executable `0400` on Linux).
+    fn write_readonly_quarantine_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        mark_untrusted: bool,
+    ) -> Result<(), PlatformError>;
+
+    /// Removes `path` if it exists (clearing read-only attributes on Windows when needed),
+    /// treating missing files as `Ok(())`.
+    fn remove_file_if_exists(&self, path: &Path) -> Result<(), PlatformError>;
+
+    /// Creates a new owner-only read/write file at `path` (`0600` on Unix; inherits owner-only
+    /// DACL on Windows) failing if `path` already exists. Used for ephemeral staging snapshots.
+    fn create_private_file(&self, path: &Path) -> Result<std::fs::File, PlatformError> {
+        if let Some(parent) = path.parent() {
+            self.ensure_private_dir(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| PlatformError::Io(format!("create {}: {e}", path.display())))
+    }
+}
+
+// --- 13. ReceivedFiles (OS viewer launch, folder reveal, and untrusted download markers) ---
+
+/// OS-specific received-file actions and quarantine markers (ICR ATTACH-001).
+#[async_trait]
+pub trait ReceivedFiles: Send + Sync {
+    /// Opens an inert materialized attachment in the OS default viewer (`xdg-open`, `open`,
+    /// `ShellExecuteW`).
+    async fn open_viewer(&self, path: &Path) -> Result<(), PlatformError>;
+
+    /// Reveals `path` in the OS file manager without executing or rendering it (`open -R`,
+    /// `explorer.exe /select,`, Linux parent-folder reveal).
+    async fn reveal_in_folder(&self, path: &Path) -> Result<(), PlatformError>;
+
+    /// Applies the OS untrusted-file marker (`com.apple.quarantine` on macOS, NTFS
+    /// `Zone.Identifier` ADS on Windows, non-executable `0400` on Linux).
+    fn apply_untrusted_marker(&self, path: &Path) -> Result<(), PlatformError>;
+}
+
 // --- Narrow Bundles (Rule A2 / Law L1) ---
 
 /// What `apps/daemon` receives — ZERO desktop/tray dependencies.
@@ -472,6 +534,8 @@ pub struct DaemonPlatform {
     pub sandbox: Arc<dyn Sandbox>,
     pub lifecycle: Arc<dyn Lifecycle>,
     pub presence: Arc<dyn UserPresence>,
+    pub fs: Arc<dyn PrivateFs>,
+    pub files: Arc<dyn ReceivedFiles>,
 }
 
 impl fmt::Debug for DaemonPlatform {

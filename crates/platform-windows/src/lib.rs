@@ -14,6 +14,8 @@
 //! `PIPE_REJECT_REMOTE_CLIENTS`, DPAPI keyring store, per-user logon task (never a Session 0
 //! service), `Shell_NotifyIcon`, WinRT toasts, WSL2 subordinate bridge.
 
+pub mod fs;
+
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -71,7 +73,9 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
     let paths =
         PortablePaths::for_brand(brand)?.with_socket_name(pipe_name(brand, user.as_deref()));
     Ok(HeadlessPlatform::from_parts(capabilities(), paths)
-        .with_secret_writer(Arc::new(write_private_file)))
+        .with_secret_writer(Arc::new(write_private_file))
+        .with_private_fs(Arc::new(fs::WindowsPrivateFs))
+        .with_received_files(Arc::new(fs::WindowsReceivedFiles)))
 }
 
 /// # Errors

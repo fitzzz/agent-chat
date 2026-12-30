@@ -21,6 +21,8 @@ desktop = []
 agentchat-brand.workspace = true
 agentchat-platform-api.workspace = true
 agentchat-platform-portable.workspace = true
+async-trait.workspace = true
+open.workspace = true
 
 [dev-dependencies]
 agentchat-platform-api = { workspace = true, features = ["conformance"] }

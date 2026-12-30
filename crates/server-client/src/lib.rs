@@ -12,6 +12,7 @@
 //! * Relay: see [`relay`] — challenge-prove handshake, cursor resume, contiguous watermark
 //!   delete-on-ack, backpressure, and nack retry.
 
+mod blobs;
 mod relay;
 mod sse;
 
@@ -21,8 +22,8 @@ use std::time::Duration;
 
 use agentchat_connector_api::BoxStream;
 use agentchat_ports::{
-    AckToken, ActiveDeviceGrant, Directory, DirectoryError, Disposition, Incoming, Link, LinkError,
-    LinkKind, Reachability,
+    AckToken, ActiveDeviceGrant, BlobStore, Directory, DirectoryError, Disposition, Incoming, Link,
+    LinkError, LinkKind, Reachability,
 };
 use agentchat_protocol::{
     AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, ParticipantId, ReasonCode,
@@ -31,13 +32,13 @@ use agentchat_protocol::{
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
-    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
-    DirectoryParticipant, MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate,
-    RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestAckRequest,
-    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
-    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
-    UpdateSessionModeRequest, UserSettingsDto,
+    ActivityEventDto, BlobStoreInfo, ConnectGrantRequest, CreateShareRequest,
+    DeviceLoginPollRequest, DeviceLoginPollResponse, DeviceLoginStartRequest,
+    DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant, MailboxPostOutcome,
+    MailboxPostRequest, PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse,
+    ServerInfo, SettingRequestAckRequest, SettingRequestDto, ShareDescriptorResponse, ShareRecord,
+    SignedConnectorFeedDto, UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest,
+    UpdateSessionActionPolicyRequest, UpdateSessionModeRequest, UserSettingsDto,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -48,6 +49,7 @@ use tokio::task::JoinHandle;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+pub use blobs::{BLOB_PART_TRANSFER_TIMEOUT, HEADER_BLOB_TOKEN, HEADER_PART_SHA256, HttpBlobStore};
 pub use relay::{INCOMING_CHANNEL_CAPACITY, RELAY_HELLO_DOMAIN, RelayMode, RelayTuning};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,6 +130,7 @@ pub(crate) struct Core {
     endpoint: RwLock<EndpointConfig>,
     auth: RwLock<Auth>,
     prover: RwLock<Option<Arc<dyn RelayProver>>>,
+    blobs_info: RwLock<Option<Option<BlobStoreInfo>>>,
     tuning: RelayTuning,
     relay: relay::RelayState,
 }
@@ -508,6 +511,7 @@ impl ServerClient {
                 token: cfg.bearer_token.clone(),
             }),
             prover: RwLock::new(None),
+            blobs_info: RwLock::new(None),
             tuning,
             relay: relay::RelayState::default(),
         });
@@ -545,6 +549,11 @@ impl ServerClient {
     #[must_use]
     pub fn relay_link(&self) -> Arc<dyn Link> {
         Arc::new(self.clone())
+    }
+
+    #[must_use]
+    pub fn blob_store(&self) -> Arc<dyn BlobStore> {
+        Arc::new(HttpBlobStore::new(self.clone()))
     }
 
     /// Installs the device-key prover used for the WebSocket challenge (without it the relay
@@ -595,6 +604,12 @@ impl ServerClient {
             changed
         };
         if changed {
+            *self
+                .inner
+                .core
+                .blobs_info
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.inner.core.relay.reset_session(true, false);
         }
         Ok(())
@@ -852,10 +867,18 @@ impl ServerClient {
 #[async_trait]
 impl Directory for ServerClient {
     async fn server_info(&self) -> Result<ServerInfo, DirectoryError> {
-        self.inner
+        let info: ServerInfo = self
+            .inner
             .core
             .send_json::<(), _>(Method::GET, &[".well-known", "agent-chat"], None, false)
-            .await
+            .await?;
+        *self
+            .inner
+            .core
+            .blobs_info
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(info.blobs.clone());
+        Ok(info)
     }
 
     async fn start_device_login(

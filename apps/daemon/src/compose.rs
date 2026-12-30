@@ -17,9 +17,12 @@ use agentchat_engine::{
     Daemon, DaemonConfig, DaemonParts, LocalIdentity, NamedSecret, RepoAccess, rng::IdGen,
 };
 use agentchat_platform_api::{DaemonPlatform, RuntimeProfile, SecretStore};
-use agentchat_ports::{AnswerError, Clock, Entropy, Link, SharedSessionRecord, WorkerRuntime};
-use agentchat_server_client::{ServerClient, ServerClientConfig};
-use agentchat_store::SqliteStore;
+use agentchat_ports::{
+    AnswerError, AttachmentVault, BlobStore, Clock, Entropy, Link, SharedSessionRecord,
+    WorkerRuntime,
+};
+use agentchat_server_client::{HttpBlobStore, ServerClient, ServerClientConfig};
+use agentchat_store::{FsAttachmentVault, SqliteStore};
 use agentchat_transport::{HybridRouter, RouterConfig};
 use agentchat_transport_iroh::{IrohLink, PeerAllowlist};
 use tokio_util::sync::CancellationToken;
@@ -771,6 +774,13 @@ pub async fn compose(
     );
     let local_secrets = collect_local_secrets(extra_secrets);
 
+    let blobs: Arc<dyn BlobStore> = Arc::new(HttpBlobStore::new(server.clone()));
+    let vault: Arc<dyn AttachmentVault> = Arc::new(FsAttachmentVault::new(
+        data_dir.clone(),
+        Arc::clone(&platform.fs),
+        Arc::clone(&platform.files),
+    ));
+
     Ok(ComposedDaemon {
         parts: DaemonParts {
             platform,
@@ -781,6 +791,8 @@ pub async fn compose(
             directory: Arc::new(server),
             endpoints,
             answerers,
+            blobs,
+            vault,
         },
         direct_link,
         configured_server_url,
@@ -1238,6 +1250,12 @@ mod tests {
             .unwrap(),
         );
         let link = server.relay_link();
+        let blobs = server.blob_store();
+        let vault: Arc<dyn AttachmentVault> = Arc::new(FsAttachmentVault::new(
+            data_dir.clone(),
+            Arc::clone(&platform.fs),
+            Arc::clone(&platform.files),
+        ));
         let secrets_handle = Arc::clone(&platform.secrets);
         let engine = Engine::new(
             DaemonParts {
@@ -1249,6 +1267,8 @@ mod tests {
                 directory: server,
                 endpoints: Arc::clone(&host) as Arc<dyn agentchat_ports::Endpoints>,
                 answerers: Vec::new(),
+                blobs,
+                vault,
             },
             DaemonConfig::default(),
             identity,

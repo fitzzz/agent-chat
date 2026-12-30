@@ -532,6 +532,8 @@ fn build_spy_engine(
         directory: dir.clone(),
         endpoints: Arc::new(FakeEndpoints::default()),
         answerers: Vec::new(),
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     };
     let engine = Engine::new(parts, DaemonConfig::default(), identity);
     (engine, clock, counts, link, dir, store)

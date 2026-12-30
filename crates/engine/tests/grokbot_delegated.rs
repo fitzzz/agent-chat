@@ -136,6 +136,8 @@ impl Bot {
                 directory: Arc::new(node.directory.clone()),
                 endpoints: Arc::new(self.fake.clone()),
                 answerers: vec![node.m1.clone(), node.m2.clone()],
+                blobs: Arc::new(agentchat_ports::NoBlobStore),
+                vault: Arc::new(agentchat_testkit::MemVault::new()),
             },
             node.cfg.clone(),
             identity,

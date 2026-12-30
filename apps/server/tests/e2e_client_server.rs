@@ -1470,6 +1470,8 @@ mod e2e_t05 {
                 directory: Arc::new(client.clone()),
                 endpoints,
                 answerers: Vec::new(),
+                blobs: Arc::new(agentchat_ports::NoBlobStore),
+                vault: Arc::new(agentchat_testkit::MemVault::new()),
             },
             cfg,
             identity,

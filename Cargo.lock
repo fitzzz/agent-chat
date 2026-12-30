@@ -586,6 +586,8 @@ dependencies = [
  "agentchat-brand",
  "agentchat-platform-api",
  "agentchat-platform-portable",
+ "async-trait",
+ "open",
  "tempfile",
  "tokio",
 ]
@@ -615,10 +617,12 @@ name = "agentchat-ports"
 version = "0.1.0"
 dependencies = [
  "agentchat-connector-api",
+ "agentchat-crypto",
  "agentchat-ipc-contract",
  "agentchat-platform-api",
  "agentchat-policy",
  "agentchat-protocol",
+ "agentchat-scanner",
  "agentchat-server-contract",
  "async-trait",
  "futures-core",
@@ -724,6 +728,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -769,6 +774,7 @@ name = "agentchat-store"
 version = "0.1.0"
 dependencies = [
  "agentchat-crypto",
+ "agentchat-platform-api",
  "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
@@ -779,6 +785,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "zeroize",
@@ -802,6 +809,7 @@ dependencies = [
  "futures-util",
  "rand_core 0.10.1",
  "serde_json",
+ "sha2",
  "tokio",
  "zeroize",
 ]

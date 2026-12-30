@@ -6,12 +6,13 @@
 
 use core::fmt;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentchat_connector_api::{
     BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, VerifiedCompatFeed,
 };
+use agentchat_crypto::{BlobKeys, BlobLayout};
 use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::Pid;
 use agentchat_policy::{
@@ -19,18 +20,19 @@ use agentchat_policy::{
     QuietNote, Receipt,
 };
 use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, ContentRef, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId,
-    GrantId, HoldId, Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId,
-    SharedSessionId, TaskId, TaskState, Timestamp, TrustLevel,
+    ActionPolicy, AnsweringMode, AttachmentId, BlobId, ContentRef, DeviceAddr, DeviceId,
+    DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent, NoteId, ParticipantId, ReasonCode,
+    SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState, Timestamp, TrustLevel,
 };
+use agentchat_scanner::ViewExt;
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
-    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
-    DirectoryParticipant, PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse,
-    ServerInfo, SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
-    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
-    UserSettingsDto,
+    ActivityEventDto, BlobStatus, BlobStoreInfo, ConnectGrantRequest, CreateBlobRequest,
+    CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse, DeviceLoginStartRequest,
+    DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant, PeerPresence, PresenceUpdate,
+    RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestDto,
+    ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto, UpdateAccountActionPolicyRequest,
+    UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest, UserSettingsDto,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -955,3 +957,382 @@ pub trait WorkerRuntime: Send + Sync {
 
 /// Optional helper alias for consistent `DeviceId` re-export across ports consumers.
 pub type LocalDeviceId = DeviceId;
+
+// --- Blind Encrypted Blob Store (ICR ATTACH-001) ---
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum BlobError {
+    #[error("server does not support attachments")]
+    Unsupported,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("blob not found or expired")]
+    NotFound,
+    #[error("blob exceeds size limit")]
+    TooLarge,
+    #[error("blob quota exceeded")]
+    Quota,
+    #[error("blob part conflict")]
+    Conflict,
+    #[error("network error: {0}")]
+    Network(String),
+}
+
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    async fn info(&self) -> Option<BlobStoreInfo>;
+    async fn create(&self, req: &CreateBlobRequest) -> Result<BlobStatus, BlobError>;
+    async fn put_part(
+        &self,
+        blob: &BlobId,
+        n: u32,
+        sha256: &[u8; 32],
+        bytes: Vec<u8>,
+    ) -> Result<(), BlobError>;
+    async fn complete(&self, blob: &BlobId) -> Result<BlobStatus, BlobError>;
+    async fn status(
+        &self,
+        blob: &BlobId,
+        token: Option<&[u8; 32]>,
+    ) -> Result<BlobStatus, BlobError>;
+    async fn get_part(&self, blob: &BlobId, n: u32, token: &[u8; 32])
+    -> Result<Vec<u8>, BlobError>;
+    async fn ack(&self, blob: &BlobId, token: &[u8; 32]) -> Result<(), BlobError>;
+    async fn delete(&self, blob: &BlobId) -> Result<(), BlobError>;
+}
+
+/// Fail-closed stand-in when no remote blob store is configured or supported.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBlobStore;
+
+#[async_trait]
+impl BlobStore for NoBlobStore {
+    async fn info(&self) -> Option<BlobStoreInfo> {
+        None
+    }
+    async fn create(&self, _req: &CreateBlobRequest) -> Result<BlobStatus, BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn put_part(
+        &self,
+        _blob: &BlobId,
+        _n: u32,
+        _sha256: &[u8; 32],
+        _bytes: Vec<u8>,
+    ) -> Result<(), BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn complete(&self, _blob: &BlobId) -> Result<BlobStatus, BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn status(
+        &self,
+        _blob: &BlobId,
+        _token: Option<&[u8; 32]>,
+    ) -> Result<BlobStatus, BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn get_part(
+        &self,
+        _blob: &BlobId,
+        _n: u32,
+        _token: &[u8; 32],
+    ) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn ack(&self, _blob: &BlobId, _token: &[u8; 32]) -> Result<(), BlobError> {
+        Err(BlobError::Unsupported)
+    }
+    async fn delete(&self, _blob: &BlobId) -> Result<(), BlobError> {
+        Err(BlobError::Unsupported)
+    }
+}
+
+// --- Local Encrypted Attachment Vault (ICR ATTACH-001) ---
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum VaultError {
+    #[error("attachment path is invalid or forbidden: {0}")]
+    InvalidPath(String),
+    #[error("attachment file is empty")]
+    EmptyFile,
+    #[error("attachment exceeds maximum size ({max_bytes} bytes)")]
+    TooLarge { max_bytes: u64 },
+    #[error("attachment not found: {0}")]
+    NotFound(String),
+    #[error("destination already exists: {0}")]
+    AlreadyExists(String),
+    #[error("attachment decryption or integrity failure: {0}")]
+    Integrity(String),
+    #[error("attachment text is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("vault I/O error: {0}")]
+    Io(String),
+    #[error("not yet implemented ({0})")]
+    NotImplemented(&'static str),
+}
+
+type StagedRangeReader = Box<dyn Fn(u64, usize) -> Result<Vec<u8>, VaultError> + Send + Sync>;
+
+/// Immutable daemon-owned staging snapshot of an outbound source file.
+///
+/// Dropping a `StagedFile` deletes its ephemeral staging file automatically via the RAII cleanup
+/// callback supplied by the Ring-2 vault adapter (keeping `agentchat-ports` free of `std::fs`).
+pub struct StagedFile {
+    path: PathBuf,
+    size: u64,
+    sha256: [u8; 32],
+    head: Vec<u8>,
+    reader: StagedRangeReader,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for StagedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedFile")
+            .field("path", &self.path)
+            .field("size", &self.size)
+            .field("head_len", &self.head.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagedFile {
+    /// Creates a staged file backed by a custom range reader and RAII drop cleanup hook.
+    pub fn new(
+        path: PathBuf,
+        size: u64,
+        sha256: [u8; 32],
+        head: Vec<u8>,
+        reader: impl Fn(u64, usize) -> Result<Vec<u8>, VaultError> + Send + Sync + 'static,
+        cleanup: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            path,
+            size,
+            sha256,
+            head,
+            reader: Box::new(reader),
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    /// Creates an in-memory staged snapshot (used by `MemVault` in tests).
+    #[must_use]
+    pub fn in_memory(path: PathBuf, sha256: [u8; 32], bytes: Vec<u8>) -> Self {
+        let size = bytes.len() as u64;
+        let head = bytes[..bytes.len().min(65_536)].to_vec();
+        let shared = Arc::new(bytes);
+        Self {
+            path,
+            size,
+            sha256,
+            head,
+            reader: Box::new(move |offset, len| {
+                let start = usize::try_from(offset)
+                    .map_err(|_| VaultError::Integrity("staged read offset overflow".into()))?;
+                if start >= shared.len() || len == 0 {
+                    return Ok(Vec::new());
+                }
+                let end = start.saturating_add(len).min(shared.len());
+                Ok(shared[start..end].to_vec())
+            }),
+            cleanup: None,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    /// First up to 64 KiB of the staged bytes captured during staging (for magic/header checks).
+    #[must_use]
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    /// Reads up to `len` untouched bytes starting at `offset` from this immutable staged snapshot.
+    pub fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, VaultError> {
+        (self.reader)(offset, len)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+#[async_trait]
+pub trait AttachmentVault: Send + Sync {
+    async fn stage_source(&self, resolved: &Path, max_bytes: u64)
+    -> Result<StagedFile, VaultError>;
+    async fn save_outbound_part(
+        &self,
+        blob: &BlobId,
+        part: u32,
+        sealed: &[u8],
+    ) -> Result<(), VaultError>;
+    async fn load_outbound_part(&self, blob: &BlobId, part: u32) -> Result<Vec<u8>, VaultError>;
+    async fn delete_outbound_parts(&self, blob: &BlobId) -> Result<(), VaultError>;
+    async fn store_received_sealed(
+        &self,
+        id: &AttachmentId,
+        sealed_parts: &[Vec<u8>],
+    ) -> Result<(), VaultError>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "ICR ATTACH-001 frozen AttachmentVault::read_text_page port signature"
+    )]
+    async fn read_text_page(
+        &self,
+        id: &AttachmentId,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<(String, Option<u64>, bool), VaultError>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "ICR ATTACH-001 frozen AttachmentVault::materialize_view port signature"
+    )]
+    async fn materialize_view(
+        &self,
+        endpoint_hash: &str,
+        id: &AttachmentId,
+        ordinal: u8,
+        ext: ViewExt,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+    ) -> Result<PathBuf, VaultError>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "ICR ATTACH-001 frozen AttachmentVault::export_file port signature"
+    )]
+    async fn export_file(
+        &self,
+        id: &AttachmentId,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+        dest: &Path,
+        force: bool,
+    ) -> Result<(), VaultError>;
+    async fn remove_local(&self, id: &AttachmentId) -> Result<(), VaultError>;
+    async fn remove_endpoint_views(&self, endpoint_hash: &str) -> Result<(), VaultError>;
+    async fn purge_staging_and_views(&self) -> Result<(), VaultError>;
+    async fn prune(
+        &self,
+        now: Timestamp,
+        retention_s: u64,
+        view_ttl_s: u64,
+    ) -> Result<u64, VaultError>;
+    async fn usage_bytes(&self) -> Result<u64, VaultError>;
+}
+
+/// Fail-closed stand-in when no attachment vault is wired.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoAttachmentVault;
+
+#[async_trait]
+impl AttachmentVault for NoAttachmentVault {
+    async fn stage_source(
+        &self,
+        _resolved: &Path,
+        _max_bytes: u64,
+    ) -> Result<StagedFile, VaultError> {
+        Err(VaultError::NotImplemented("stage_source"))
+    }
+    async fn save_outbound_part(
+        &self,
+        _blob: &BlobId,
+        _part: u32,
+        _sealed: &[u8],
+    ) -> Result<(), VaultError> {
+        Err(VaultError::NotImplemented("save_outbound_part"))
+    }
+    async fn load_outbound_part(&self, _blob: &BlobId, _part: u32) -> Result<Vec<u8>, VaultError> {
+        Err(VaultError::NotImplemented("load_outbound_part"))
+    }
+    async fn delete_outbound_parts(&self, _blob: &BlobId) -> Result<(), VaultError> {
+        Ok(())
+    }
+    async fn store_received_sealed(
+        &self,
+        _id: &AttachmentId,
+        _sealed_parts: &[Vec<u8>],
+    ) -> Result<(), VaultError> {
+        Err(VaultError::NotImplemented("store_received_sealed"))
+    }
+    async fn read_text_page(
+        &self,
+        _id: &AttachmentId,
+        _keys: &BlobKeys,
+        _layout: &BlobLayout,
+        _plain_size: u64,
+        _offset: u64,
+        _max_bytes: u32,
+    ) -> Result<(String, Option<u64>, bool), VaultError> {
+        Err(VaultError::NotImplemented("read_text_page"))
+    }
+    async fn materialize_view(
+        &self,
+        _endpoint_hash: &str,
+        _id: &AttachmentId,
+        _ordinal: u8,
+        _ext: ViewExt,
+        _keys: &BlobKeys,
+        _layout: &BlobLayout,
+        _plain_size: u64,
+    ) -> Result<PathBuf, VaultError> {
+        Err(VaultError::NotImplemented("materialize_view"))
+    }
+    async fn export_file(
+        &self,
+        _id: &AttachmentId,
+        _keys: &BlobKeys,
+        _layout: &BlobLayout,
+        _plain_size: u64,
+        _dest: &Path,
+        _force: bool,
+    ) -> Result<(), VaultError> {
+        Err(VaultError::NotImplemented("export_file"))
+    }
+    async fn remove_local(&self, _id: &AttachmentId) -> Result<(), VaultError> {
+        Ok(())
+    }
+    async fn remove_endpoint_views(&self, _endpoint_hash: &str) -> Result<(), VaultError> {
+        Ok(())
+    }
+    async fn purge_staging_and_views(&self) -> Result<(), VaultError> {
+        Ok(())
+    }
+    async fn prune(
+        &self,
+        _now: Timestamp,
+        _retention_s: u64,
+        _view_ttl_s: u64,
+    ) -> Result<u64, VaultError> {
+        Ok(0)
+    }
+    async fn usage_bytes(&self) -> Result<u64, VaultError> {
+        Ok(0)
+    }
+}
