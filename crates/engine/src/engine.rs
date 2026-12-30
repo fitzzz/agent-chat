@@ -115,40 +115,14 @@ const PENDING_SERVER_STOPS_KEY: &str = "agentchat/pending-server-stops";
 const HOLD_DRAFTS_SECRET_KEY: &str = "agentchat/hold-drafts";
 
 /// Strips ANSI/C1 escapes (CSI, OSC, DCS, SOS, PM, APC), ASCII/Unicode control chars,
-/// BiDi override characters, zero-width formatters, and invisible Unicode Tag characters
-/// (`U+E0000..=U+E007F`) from untrusted peer labels before showing them in doorbells,
-/// inbox metadata, or approval cards.
+/// BiDi override characters, zero-width formatters, invisible Unicode Tag characters
+/// (`U+E0000..=U+E007F`), Private Use Area, and noncharacters from peer labels while
+/// preserving `<`, `>`, emojis, Unicode, and punctuation for human display views and
+/// stored/wire room titles. LLM wake prompts and framed banners must still pass through
+/// Ring-0 [`agentchat_policy::SafeLabel`].
 #[must_use]
 pub fn sanitize_label(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let (cleaned, _) = agentchat_policy::sanitize(raw);
-    let mut out = String::with_capacity(cleaned.len().min(max_chars));
-    let mut prev_space = true;
-    let mut count = 0usize;
-    for c in cleaned.chars() {
-        if c.is_control() || c.is_whitespace() {
-            if !prev_space {
-                if count >= max_chars {
-                    break;
-                }
-                out.push(' ');
-                count += 1;
-                prev_space = true;
-            }
-            continue;
-        }
-        if count >= max_chars {
-            break;
-        }
-        prev_space = false;
-        out.push(c);
-        count += 1;
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
+    agentchat_policy::sanitize_display_label(raw, max_chars, fallback)
 }
 
 /// Typed engine error mapped onto JSON-RPC error codes by the IPC server.

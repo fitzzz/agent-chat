@@ -447,7 +447,8 @@ impl Engine {
         let ticket = self.inner.ids.task();
         let thread = self.inner.ids.thread();
         let now = self.now();
-        let safe_title = SafeLabel::new(room_title).as_str().to_string();
+        let display_title = sanitize_label(room_title, MAX_LABEL_CHARS, "Group chat");
+        let wake_base = SafeLabel::new(&display_title);
         let entry = InboxEntry {
             endpoint: Some(ep.clone()),
             item: InboxItem {
@@ -461,7 +462,7 @@ impl Engine {
                 source: PeerOrigin::Peer,
                 from_device: None,
                 item_kind: Some(InboxItemKind::DaemonNotice),
-                room: Some(safe_title.clone()),
+                room: Some(display_title),
                 to: None,
                 participants,
                 reply_expected: None,
@@ -546,7 +547,7 @@ impl Engine {
                     )
             };
             if should_ring {
-                let topic = self.decorate_wake_title(ep, &safe_title);
+                let topic = self.decorate_wake_title(ep, wake_base.as_str());
                 let bell = build_daemon_notice_doorbell(
                     self.inner.ids.envelope(),
                     self.inner.cfg.brand.product_name,
@@ -595,7 +596,7 @@ impl Engine {
         if self.state().own_handle_cache.is_none() || self.state().own_device_name_cache.is_none() {
             self.refresh_own_identity_cache().await;
         }
-        let safe_title = SafeLabel::new(&session.title).as_str().to_string();
+        let display_title = sanitize_label(&session.title, MAX_LABEL_CHARS, "Shared session");
         let epoch = self.next_room_epoch();
         let should_rebroadcast = {
             let mut st = self.state();
@@ -604,8 +605,8 @@ impl Engine {
                 .entry(session.id.clone())
                 .or_insert_with(|| HostRoom::new(session, epoch));
             entry.group_capable = true;
-            let title_changed = entry.title != safe_title;
-            entry.title = safe_title;
+            let title_changed = entry.title != display_title;
+            entry.title = display_title;
             entry.endpoint = session.endpoint.clone();
             entry.group_shares.insert(share_id.clone());
             if entry.active && title_changed {
@@ -733,7 +734,7 @@ impl Engine {
         }
 
         let safe_dev = sanitize_label(reg.device_name, MAX_LABEL_CHARS, "");
-        let safe_title = SafeLabel::new(reg.session_title).as_str().to_string();
+        let safe_title = sanitize_label(reg.session_title, MAX_LABEL_CHARS, "");
         let epoch = self.next_room_epoch();
         let me = self.me();
         self.current_passive_wake(&reg.owner_session.endpoint).await;
@@ -797,9 +798,8 @@ impl Engine {
                 .host_rooms
                 .entry(reg.owner_session.id.clone())
                 .or_insert_with(|| HostRoom::new(reg.owner_session, epoch));
-            room.title = SafeLabel::new(&reg.owner_session.title)
-                .as_str()
-                .to_string();
+            room.title =
+                sanitize_label(&reg.owner_session.title, MAX_LABEL_CHARS, "Shared session");
             let was_active = room.active;
             let prev_member = room.members.get(reg.grant).cloned().or(prev_rebound);
             let existed = prev_member.is_some();
@@ -1050,7 +1050,7 @@ impl Engine {
                 grant: member.grant.clone(),
                 session: room.session.clone(),
                 rev: room.rev,
-                title: SafeLabel::new(&room.title).as_str().to_string(),
+                title: sanitize_label(&room.title, MAX_LABEL_CHARS, "Shared session"),
                 members: wire_members,
                 epoch: room.epoch,
                 latest_history_seq: room.latest_history_seq,
@@ -1090,7 +1090,7 @@ impl Engine {
         just_joined_grant: Option<&GrantId>,
     ) {
         let me = self.me();
-        let safe_title = SafeLabel::new(&room.title).as_str().to_string();
+        let display_title = sanitize_label(&room.title, MAX_LABEL_CHARS, "Shared session");
         let mut local_notices: Vec<(EndpointId, String)> = Vec::new();
         // Update in-memory GuestRoom for every same-PC local-pair member.
         {
@@ -1109,7 +1109,7 @@ impl Engine {
                     host_session: room.session.clone(),
                     local_endpoint: ep_b.clone(),
                     rev: room.rev,
-                    title: safe_title.clone(),
+                    title: display_title.clone(),
                     default_thread: prev
                         .as_ref()
                         .and_then(|p| p.default_thread.clone())
@@ -1146,7 +1146,7 @@ impl Engine {
                 };
                 if just_joined_grant != Some(&member.grant)
                     && let Some(notice) = diff_roster_notice(
-                        &safe_title,
+                        &display_title,
                         prev.as_ref().map(|p| p.members.as_slice()),
                         roster,
                         &me,
@@ -1165,7 +1165,7 @@ impl Engine {
             for (ep, text) in local_notices {
                 self.emit_room_daemon_notice(
                     &ep,
-                    &safe_title,
+                    &display_title,
                     text,
                     participants.clone(),
                     Some(room.session.clone()),
@@ -1412,7 +1412,7 @@ impl Engine {
             .unwrap_or(local_session.endpoint.clone());
 
         let me = self.me();
-        let clean_title = SafeLabel::new(title).as_str().to_string();
+        let clean_title = sanitize_label(title, MAX_LABEL_CHARS, "Group chat");
         let clean_members: Vec<RoomMember> = members
             .into_iter()
             .map(|m| RoomMember {

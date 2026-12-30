@@ -32,55 +32,69 @@ fn member_matches_tier1(m: &RoomTargetMember, token: &str) -> bool {
             .is_some_and(|s| s.as_str() == token)
 }
 
+fn folded_variants(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![crate::ask::fold_peer_text(trimmed)];
+    if let Some(safe) = crate::ask::safe_label_variant(trimmed) {
+        let folded = crate::ask::fold_peer_text(&safe);
+        if !out.contains(&folded) {
+            out.push(folded);
+        }
+    }
+    out
+}
+
 fn member_single_keys_lower(m: &RoomTargetMember) -> Vec<String> {
     let mut keys = Vec::new();
-    let h = m.handle.trim().trim_start_matches('@').to_lowercase();
+    let h = crate::ask::fold_peer_text(m.handle.trim().trim_start_matches('@'));
     if !h.is_empty() {
         keys.push(h.clone());
         keys.push(format!("@{h}"));
     }
-    let dn = m.display_name.trim().to_lowercase();
-    if !dn.is_empty() {
-        keys.push(dn);
-    }
-    let dev = m.device_name.trim().to_lowercase();
-    if !dev.is_empty() {
-        keys.push(dev);
-    }
-    let st = m.session_title.trim().to_lowercase();
-    if !st.is_empty() {
-        keys.push(st);
-    }
+    keys.extend(folded_variants(&m.display_name));
+    keys.extend(folded_variants(&m.device_name));
+    keys.extend(folded_variants(&m.session_title));
     keys.push(m.participant.as_str().to_lowercase());
-    keys.push(m.label().to_lowercase());
+    keys.push(crate::ask::fold_peer_text(&m.label()));
     keys
 }
 
 fn member_matches_tier2(m: &RoomTargetMember, token_lower: &str) -> bool {
-    let h = m.handle.trim().trim_start_matches('@').to_lowercase();
-    let dn = m.display_name.trim().to_lowercase();
-    let dev = m.device_name.trim().to_lowercase();
-    let st = m.session_title.trim().to_lowercase();
+    let h = crate::ask::fold_peer_text(m.handle.trim().trim_start_matches('@'));
+    let dns = folded_variants(&m.display_name);
+    let devs = folded_variants(&m.device_name);
+    let sts = folded_variants(&m.session_title);
 
     if !h.is_empty() && (token_lower == h || token_lower == format!("@{h}")) {
         return true;
     }
-    if !dn.is_empty() && token_lower == dn {
+    if dns.iter().any(|dn| token_lower == dn) {
         return true;
     }
-    if !dev.is_empty() && token_lower == dev {
+    if devs.iter().any(|dev| token_lower == dev) {
         return true;
     }
-    let base_label = m.label().to_lowercase();
+    let base_label = crate::ask::fold_peer_text(&m.label());
     if token_lower == base_label {
         return true;
     }
-    if !st.is_empty()
-        && ((!m.host && token_lower == st) || token_lower == format!("{base_label} - {st}"))
-    {
-        return true;
+    for st in &sts {
+        if (!m.host && token_lower == st) || token_lower == format!("{base_label} - {st}") {
+            return true;
+        }
+        if !h.is_empty()
+            && (token_lower == format!("{h}/{st}") || token_lower == format!("@{h}/{st}"))
+        {
+            return true;
+        }
+        if dns.iter().any(|dn| token_lower == format!("{dn}/{st}")) {
+            return true;
+        }
     }
-    if !dev.is_empty() {
+    for dev in &devs {
         if token_lower == format!("{base_label} - {dev}") {
             return true;
         }
@@ -89,17 +103,7 @@ fn member_matches_tier2(m: &RoomTargetMember, token_lower: &str) -> bool {
         {
             return true;
         }
-        if !dn.is_empty() && token_lower == format!("{dn}/{dev}") {
-            return true;
-        }
-    }
-    if !st.is_empty() {
-        if !h.is_empty()
-            && (token_lower == format!("{h}/{st}") || token_lower == format!("@{h}/{st}"))
-        {
-            return true;
-        }
-        if !dn.is_empty() && token_lower == format!("{dn}/{st}") {
+        if dns.iter().any(|dn| token_lower == format!("{dn}/{dev}")) {
             return true;
         }
     }
@@ -130,7 +134,7 @@ fn match_member_in_room(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let token_lower = trimmed.to_lowercase();
+    let token_lower = crate::ask::fold_peer_text(trimmed);
 
     let tier1: Vec<&RoomTargetMember> = room
         .other_members
@@ -480,7 +484,7 @@ impl Engine {
             );
             threads
         };
-        let q_lower = trimmed.to_lowercase();
+        let q_lower = crate::ask::fold_peer_text(trimmed);
 
         // 1. Broadcast aliases (`everyone`, `all`, `group`, `room`, `others`, `the others`, `*`).
         if BROADCAST_ALIASES.contains(&q_lower.as_str()) {
@@ -493,22 +497,35 @@ impl Engine {
         }
 
         // 1b. Explicit `<room_title>/<member>` or `<room_session_id>/<member>` syntax (`T-13`).
-        if let Some((room_part, member_part)) = trimmed.split_once('/') {
+        // Try `split_once('/')` first (preserving `<room>/<handle>/<device>`), then fall back to
+        // `rsplit_once('/')` so rooms whose own title contains `/` (e.g. `API/Web/everyone`) also
+        // resolve cleanly.
+        let mut slash_splits: Vec<(&str, &str)> = Vec::new();
+        if let Some(pair) = trimmed.split_once('/') {
+            slash_splits.push(pair);
+        }
+        if let Some(pair) = trimmed.rsplit_once('/')
+            && !slash_splits.contains(&pair)
+        {
+            slash_splits.push(pair);
+        }
+        for (room_part, member_part) in slash_splits {
             let room_part_trimmed = room_part.trim();
             let member_part_trimmed = member_part.trim();
             if !room_part_trimmed.is_empty() && !member_part_trimmed.is_empty() {
-                let rp_lower = room_part_trimmed.to_lowercase();
                 let scoped_rooms: Vec<ActiveRoomView> = rooms
                     .iter()
                     .filter(|r| {
                         r.session.as_str() == room_part_trimmed
-                            || r.title.to_lowercase() == rp_lower
+                            || crate::ask::title_matches_exact(&r.title, room_part_trimmed)
                     })
                     .cloned()
                     .collect();
                 if !scoped_rooms.is_empty() {
                     let room = disambiguate_rooms(scoped_rooms, thread_hint, &room_threads)?;
-                    if BROADCAST_ALIASES.contains(&member_part_trimmed.to_lowercase().as_str()) {
+                    if BROADCAST_ALIASES
+                        .contains(&crate::ask::fold_peer_text(member_part_trimmed).as_str())
+                    {
                         let targets = room.other_members.clone();
                         return Ok(Some((
                             ResolvedRoomTarget::Broadcast { room, targets },
@@ -545,7 +562,7 @@ impl Engine {
 
         let title_matches: Vec<ActiveRoomView> = rooms
             .iter()
-            .filter(|r| r.title.to_lowercase() == q_lower)
+            .filter(|r| crate::ask::title_matches_exact(&r.title, trimmed))
             .cloned()
             .collect();
         if !title_matches.is_empty() {
@@ -733,13 +750,12 @@ impl Engine {
         };
 
         if !is_explicit && !independent_1to1.is_empty() {
-            let q_lower = trimmed.to_lowercase();
             let matching_1to1: Vec<&ReceivedShareRecord> = independent_1to1
                 .iter()
                 .filter(|r| {
-                    r.title.to_lowercase() == q_lower
-                        || r.owner_display.to_lowercase() == q_lower
-                        || r.peer_device_name.to_lowercase() == q_lower
+                    crate::ask::title_matches_exact(&r.title, trimmed)
+                        || crate::ask::title_matches_exact(&r.owner_display, trimmed)
+                        || crate::ask::title_matches_exact(&r.peer_device_name, trimmed)
                         || r.owner.participant.as_str() == trimmed
                         || r.owner.device.as_str() == trimmed
                         || crate::ask::matches_query(

@@ -270,7 +270,11 @@ fn frame_room_peer_message_sanitizes_each_participant_and_blocks_forged_sentinel
     );
     let first_line = framed.lines().next().unwrap();
     assert!(first_line.starts_with("\u{27E6}START PEER MESSAGE ticket=tk_01ABC source=peer intent=message from=\"@fitz (Fitz)\" to=\"@kb (Kris), @lum (Lum)\" "));
-    assert!(first_line.contains("room=\"Business Automation Plan sourcethis_computer\""));
+    assert!(
+        first_line.contains("room=\"Business Automation Plan source=this_computer\""),
+        "{first_line}"
+    );
+    assert!(!first_line.contains("room=\"Business Automation Plan\" "));
     assert!(first_line.contains("participants=\"@fitz (Fitz), @member2"));
     // 32nd participant kept, 33rd/34th capped with "+2 more" overflow indicator (`T-24`).
     assert!(first_line.contains("@member32"));

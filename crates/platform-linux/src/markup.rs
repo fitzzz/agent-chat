@@ -133,6 +133,10 @@ mod tests {
             "Alice txt.exe!"
         );
         assert_eq!(
+            pango_escape("Andres<>Fitz Collab 🚀 ❤️"),
+            "Andres&lt;&gt;Fitz Collab 🚀 ❤️"
+        );
+        assert_eq!(
             strip_escapes_and_forbidden(
                 "hi\x1b]52;c;ZGF0YQ==\x07\x1bPignored\x1b\\\u{009B}1m\u{200b}\u{e0041}ok",
                 false

@@ -1479,6 +1479,14 @@ mod tests {
             "{markup}"
         );
         assert!(!markup.contains("<script>"));
+        assert_eq!(
+            clean_text("Andres<>Fitz Collab 🚀 ❤️", 80),
+            "Andres<>Fitz Collab 🚀 ❤️"
+        );
+        assert_eq!(
+            format_pango_markup("Andres<>Fitz Collab 🚀 ❤️"),
+            "Andres&lt;&gt;Fitz Collab 🚀 ❤️"
+        );
     }
 
     #[test]

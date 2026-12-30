@@ -5599,3 +5599,122 @@ async fn an_ordinary_next_turn_session_is_never_marked_passive() {
     assert!(!asked.recipient_passive_wake);
     assert_eq!(asked.guidance, None);
 }
+
+#[tokio::test]
+async fn unicode_emoji_and_angle_bracket_room_titles_preserve_human_ui_and_strip_wake_prompts() {
+    let world = World::new();
+    let title = "Andres<>Fitz Collab 🚀";
+    let safe_title = "AndresFitz Collab 🚀";
+    let ((fitz, _), (kris, _), (lum, _), ..) = setup_three_party_group(&world, title).await;
+
+    // 1. Human-facing room summaries (`find_peer` / `agentchat who`) preserve `<`, `>`, and 🚀
+    //    verbatim on host AND guests, and `find_peer` matches BOTH display and SafeLabel queries.
+    for node in [&fitz, &kris, &lum] {
+        let found = node
+            .engine
+            .find_peer_for(&room_mcp(node), "")
+            .await
+            .unwrap();
+        assert_eq!(found.group_chats.len(), 1);
+        assert_eq!(found.group_chats[0].title, title);
+
+        let by_display = node
+            .engine
+            .find_peer_for(&room_mcp(node), "Andres<>Fitz Collab")
+            .await
+            .unwrap();
+        assert_eq!(by_display.group_chats.len(), 1);
+        assert_eq!(by_display.group_chats[0].title, title);
+
+        let by_safe = node
+            .engine
+            .find_peer_for(&room_mcp(node), "AndresFitz Collab")
+            .await
+            .unwrap();
+        assert_eq!(by_safe.group_chats.len(), 1);
+        assert_eq!(by_safe.group_chats[0].title, title);
+    }
+
+    // Drain any join notices so the doorbell check below observes the live message ring cleanly.
+    let _ = release_inbox(&fitz, 9_000).await;
+    fitz.endpoints.rings.lock().unwrap().clear();
+
+    // 2. Guest addresses the room using the verbatim display title (`Andres<>Fitz Collab 🚀`).
+    let res1 = kris
+        .engine
+        .ask(&room_mcp(&kris), ask(title, "Hello with angle brackets", 0))
+        .await
+        .unwrap();
+    assert_eq!(res1.room_title.as_deref(), Some(title));
+
+    assert!(
+        eventually(3_000, || !fitz.endpoints.rings.lock().unwrap().is_empty()).await,
+        "host must receive doorbell for room message"
+    );
+    let rings = fitz.endpoints.rings.lock().unwrap().clone();
+    let bell_rendered = rings
+        .iter()
+        .map(|(_, b)| b.render())
+        .find(|r| r.contains(safe_title))
+        .expect("doorbell must render SafeLabel room title with emoji");
+    assert!(
+        !bell_rendered.contains('<') && !bell_rendered.contains('>'),
+        "Doorbell::render must strip < and >: {bell_rendered}"
+    );
+
+    let fitz_items = release_inbox(&fitz, 9_010).await.items;
+    let msg1 = fitz_items
+        .iter()
+        .find(|i| i.framed_text.contains("Hello with angle brackets"))
+        .expect("host inbox must receive message 1");
+    assert_eq!(msg1.room.as_deref(), Some(title));
+
+    // Close Fitz's active turn before sending the next message.
+    fitz.engine
+        .reply(
+            &room_mcp(&fitz),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: msg1.ticket.clone(),
+                text: "ack 1".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Guest addresses the SAME room using the SafeLabel title seen in Doorbell/framed banners
+    //    (`AndresFitz Collab 🚀`) AND `<safe_title>/<member>`.
+    let res2 = kris
+        .engine
+        .ask(
+            &room_mcp(&kris),
+            ask(safe_title, "Hello via SafeLabel title", 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.room_title.as_deref(), Some(title));
+
+    let res3 = kris
+        .engine
+        .ask(
+            &room_mcp(&kris),
+            ask(&format!("{safe_title}/fitz"), "Directed via SafeLabel", 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3.room_title.as_deref(), Some(title));
+
+    // 4. Curly apostrophe parity (`Chillz’s Lab` <-> `Chillz's Lab`).
+    let world2 = World::new();
+    let curly_title = "Chillz\u{2019}s Lab ❤️";
+    let ((_h, _), (g1, _), (_g2, _), ..) = setup_three_party_group(&world2, curly_title).await;
+    let res_curly = g1
+        .engine
+        .ask(
+            &room_mcp(&g1),
+            ask("Chillz's Lab ❤️", "Curly apostrophe parity", 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_curly.room_title.as_deref(), Some(curly_title));
+}

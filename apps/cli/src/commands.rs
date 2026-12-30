@@ -18,8 +18,8 @@ use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
 use agentchat_policy::confine::HarnessKind;
 use agentchat_policy::{
-    FRAME_CLOSE_SENTINEL, FRAME_OPEN_SENTINEL, InboxItemKind, OwnerDecision, SafeLabel,
-    format_participant_label, guidance,
+    FRAME_CLOSE_SENTINEL, FRAME_OPEN_SENTINEL, InboxItemKind, OwnerDecision,
+    format_participant_label, guidance, sanitize_display_label,
 };
 use agentchat_presenter::copy;
 use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskState};
@@ -226,11 +226,8 @@ fn sanitize_cli_opt_label(raw: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let (stripped, _) = agentchat_policy::sanitize(trimmed);
-    if stripped.trim().is_empty() {
-        return None;
-    }
-    Some(SafeLabel::new(&stripped).as_str().to_string())
+    let cleaned = sanitize_display_label(trimmed, copy::MAX_LABEL_CHARS, "");
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn sanitize_cli_to(raw: &str) -> String {
@@ -5279,5 +5276,97 @@ mod tests {
             let old_daemon = render(unset, false);
             assert!(old_daemon.contains("unavailable (this computer needs 'agentchat update')"));
         }
+    }
+
+    #[test]
+    fn cli_human_views_preserve_unicode_emojis_and_angle_brackets_while_stripping_hazards() {
+        use agentchat_protocol::{ParticipantId, TaskId, ThreadId};
+
+        let ss = SharedSessionId::from_timestamp_and_random(41, [1; 10]);
+        let pt = ParticipantId::from_timestamp_and_random(42, [2; 10]);
+        let tk = TaskId::from_timestamp_and_random(43, [3; 10]);
+        let th = ThreadId::from_timestamp_and_random(44, [4; 10]);
+
+        let mut who_out = Vec::new();
+        render_who_value(
+            &json!({
+                "group_chats": [{
+                    "session": ss,
+                    "title": "Andres<>Fitz Collab 🚀\x1b[31m\u{202E}",
+                    "host_display": "@fitz (Fitz ❤️)",
+                    "members": [{
+                        "participant": pt,
+                        "handle": "fitz",
+                        "display_name": "Fitz ❤️",
+                        "device": "office-pc",
+                        "session_title": "Andres<>Fitz Collab 🚀",
+                        "host": true,
+                        "is_self": true,
+                        "online": true,
+                        "legacy": false
+                    }]
+                }],
+                "peers": []
+            }),
+            true,
+            false,
+            &mut who_out,
+        )
+        .unwrap();
+        let who_text = String::from_utf8(who_out).unwrap();
+        assert!(
+            who_text.contains("Andres<>Fitz Collab 🚀 (host: @fitz (Fitz ❤️), 1 person)"),
+            "{who_text}"
+        );
+        assert!(
+            who_text.contains(
+                "@fitz (Fitz ❤️) [host] (you) · office-pc · Andres<>Fitz Collab 🚀 · ONLINE"
+            ),
+            "{who_text}"
+        );
+        assert!(!who_text.contains('\x1b') && !who_text.contains('\u{202E}'));
+
+        let mut ask_out = Vec::new();
+        render_ask_value(
+            &json!({
+                "ticket": tk,
+                "thread": th,
+                "state": "completed",
+                "posted_to": ["@fitz (Fitz ❤️)"],
+                "room_title": "Andres<>Fitz Collab 🚀"
+            }),
+            false,
+            &mut ask_out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(ask_out).unwrap().trim(),
+            "Posted to Andres<>Fitz Collab 🚀: @fitz (Fitz ❤️)"
+        );
+
+        let mut inbox_out = Vec::new();
+        render_inbox_value(
+            &json!({
+                "items": [{
+                    "ticket": tk,
+                    "thread": th,
+                    "from_display": "@fitz (Fitz ❤️)",
+                    "intent": "ask",
+                    "framed_text": "Ready to ship 🚀",
+                    "received_at": 100,
+                    "room": "Andres<>Fitz Collab 🚀",
+                    "to": "everyone"
+                }]
+            }),
+            &mut inbox_out,
+        )
+        .unwrap();
+        let inbox_text = String::from_utf8(inbox_out).unwrap();
+        assert!(
+            inbox_text.contains(&format!(
+                "[Andres<>Fitz Collab 🚀] @fitz (Fitz ❤️) -> everyone: ({tk})"
+            )),
+            "{inbox_text}"
+        );
     }
 }

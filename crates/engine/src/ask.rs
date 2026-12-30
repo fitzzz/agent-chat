@@ -264,8 +264,52 @@ fn device_is_online(d: &DeviceRecord, participant_online: bool, now: Timestamp) 
     }
 }
 
-fn fold_peer_text(raw: &str) -> String {
-    raw.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'")
+pub(crate) fn fold_peer_text(raw: &str) -> String {
+    agentchat_policy::normalize_nfc(raw)
+        .to_lowercase()
+        .replace(['\u{2018}', '\u{2019}'], "'")
+}
+
+/// Returns the Ring-0 [`agentchat_policy::SafeLabel`] form of `raw` when it is non-empty,
+/// not a synthetic `"unnamed"` fallback, and differs from `raw` after case/quote folding.
+/// Enables agents addressing a room or session by the `SafeLabel` seen in a doorbell or framed
+/// banner (e.g. `"AndresFitz Collab"`) to resolve the verbatim display title
+/// (`"Andres<>Fitz Collab"`).
+pub(crate) fn safe_label_variant(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let safe = agentchat_policy::SafeLabel::new(trimmed);
+    let s = safe.as_str();
+    if s == "unnamed" && fold_peer_text(trimmed) != "unnamed" {
+        return None;
+    }
+    (fold_peer_text(s) != fold_peer_text(trimmed)).then(|| s.to_string())
+}
+
+/// Exact case/quote/NFC-folded match against either `title` verbatim or its Ring-0 `SafeLabel`
+/// form (stripped of `<`/`>` etc. at wake/banner boundaries).
+pub(crate) fn title_matches_exact(title: &str, query: &str) -> bool {
+    let q = fold_peer_text(query.trim());
+    if q.is_empty() {
+        return false;
+    }
+    if fold_peer_text(title.trim()) == q {
+        return true;
+    }
+    safe_label_variant(title).is_some_and(|s| fold_peer_text(&s) == q)
+}
+
+fn title_matches_exact_ignore_at(candidate: &str, query_no_at: &str) -> bool {
+    if query_no_at.is_empty() {
+        return false;
+    }
+    if fold_peer_text(candidate.trim()).trim_start_matches('@') == query_no_at {
+        return true;
+    }
+    safe_label_variant(candidate)
+        .is_some_and(|s| fold_peer_text(&s).trim_start_matches('@') == query_no_at)
 }
 
 pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
@@ -274,11 +318,16 @@ pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
         return true;
     }
     let q_no_at = q.trim_start_matches('@');
-    let lowered: Vec<String> = haystacks
-        .iter()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| fold_peer_text(h))
-        .collect();
+    let mut lowered: Vec<String> = Vec::with_capacity(haystacks.len());
+    for h in haystacks {
+        if h.trim().is_empty() {
+            continue;
+        }
+        lowered.push(fold_peer_text(h));
+        if let Some(safe) = safe_label_variant(h) {
+            lowered.push(fold_peer_text(&safe));
+        }
+    }
     if lowered
         .iter()
         .any(|h| h.contains(&q) || (!q_no_at.is_empty() && h.contains(q_no_at)))
@@ -340,18 +389,25 @@ pub(crate) fn share_match_candidates(
         share.share.as_str().to_string(),
     ];
     let mut names = vec![share.title.clone(), share.owner_display.clone()];
+    let safe_title = safe_label_variant(&share.title);
+    let push_with_title = |names: &mut Vec<String>, prefix: &str| {
+        names.push(format!("{prefix}/{}", share.title));
+        if let Some(ref st) = safe_title {
+            names.push(format!("{prefix}/{st}"));
+        }
+    };
     if !share.owner_display.is_empty() {
-        names.push(format!("{}/{}", share.owner_display, share.title));
+        push_with_title(&mut names, &share.owner_display);
     }
     if let Some(p) = participant {
         if !p.handle.is_empty() {
             names.push(p.handle.clone());
             names.push(format!("@{}", p.handle));
-            names.push(format!("{}/{}", p.handle, share.title));
+            push_with_title(&mut names, &p.handle);
         }
         if !p.display_name.is_empty() {
             names.push(p.display_name.clone());
-            names.push(format!("{}/{}", p.display_name, share.title));
+            push_with_title(&mut names, &p.display_name);
         }
     }
     let device_name = device_name
@@ -359,14 +415,14 @@ pub(crate) fn share_match_candidates(
         .or_else(|| Some(share.peer_device_name.as_str()).filter(|d| !d.is_empty()));
     if let Some(dev) = device_name {
         names.push(dev.to_string());
-        names.push(format!("{dev}/{}", share.title));
+        push_with_title(&mut names, dev);
         if !share.owner_display.is_empty() {
             names.push(format!("{}/{dev}", share.owner_display));
         }
         if let Some(p) = participant {
             if !p.handle.is_empty() {
                 names.push(format!("{}/{dev}", p.handle));
-                names.push(format!("{}/{dev}/{}", p.handle, share.title));
+                push_with_title(&mut names, &format!("{}/{dev}", p.handle));
             }
             if !p.display_name.is_empty() {
                 names.push(format!("{}/{dev}", p.display_name));
@@ -775,9 +831,9 @@ impl Engine {
                 names
                     .iter()
                     .skip(skip_title)
-                    .any(|n| fold_peer_text(n).trim_start_matches('@') == q_exact)
+                    .any(|n| title_matches_exact_ignore_at(n, q_exact))
             } else {
-                names.iter().any(|n| fold_peer_text(n) == q_lower)
+                names.iter().any(|n| title_matches_exact(n, trimmed))
             };
             if matched && seen_sessions.insert(share.session.clone()) {
                 exact_matches.push(share);

@@ -43,7 +43,9 @@ use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub use sanitize::{has_mixed_script_token, is_forbidden_code_point, removal_total, sanitize};
+pub use sanitize::{
+    has_mixed_script_token, is_forbidden_code_point, normalize_nfc, removal_total, sanitize,
+};
 pub use tripwires::{TRIPWIRES_TOML, risk_chips};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -93,8 +95,49 @@ impl<T> Cleared<T> {
 /// Maximum length of a [`SafeLabel`] in characters.
 pub const SAFE_LABEL_MAX_CHARS: usize = 60;
 
-/// Sanitized safe display label (`[\p{L}\p{N} ._'-@()]{1,60}`), NFC-normalized, zero
-/// controls/bidi/tags/markup. Deserialization re-sanitizes, so a persisted or received
+fn is_safe_label_base_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                ' ' | '.'
+                    | '_'
+                    | '\''
+                    | '-'
+                    | '@'
+                    | '('
+                    | ')'
+                    | '&'
+                    | '+'
+                    | ':'
+                    | '#'
+                    | '~'
+                    | '['
+                    | ']'
+                    | '?'
+                    | '!'
+                    | '/'
+                    | '%'
+                    | '='
+                    | '*'
+            )
+    } else {
+        !ch.is_control()
+            && !sanitize::is_forbidden_code_point(ch)
+            && !sanitize::is_pua_or_noncharacter(ch)
+            && !sanitize::is_basic_vs(u32::from(ch))
+            && ch != FRAME_OPEN_SENTINEL
+            && ch != FRAME_CLOSE_SENTINEL
+    }
+}
+
+/// Sanitized safe label for LLM wake prompts (`Doorbell`, `QuietNote`) and framed banners
+/// (`from="..."`, `room="..."`, `participants="..."`). Preserves Unicode letters/numbers,
+/// emojis/symbols/punctuation (including valid `U+FE00..=U+FE0F` variation selectors directly
+/// after a visible base char), and safe everyday ASCII punctuation, while stripping terminal
+/// escapes, controls/BiDi/tags/invisibles, PUA/noncharacters, `<`, `>`, `"`, `⟦`, `⟧`, `,`,
+/// `` ` ``, `\`, `;`, `$`, and leading `/` or `!`. NFC-normalized, length-capped at 60 chars,
+/// and iterated to a fixed point. Deserialization re-sanitizes, so a persisted or received
 /// label can never smuggle free text past the constructor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
 #[serde(transparent)]
@@ -108,7 +151,8 @@ impl SafeLabel {
         let mut stripped = String::with_capacity(raw.len());
         let _ = sanitize::strip_escapes(raw, &mut stripped);
         // Filtering can bring composable characters together (e.g. Hangul jamo split by a
-        // removed control), so iterate filter+NFC to a fixed point (bounded).
+        // removed control) or expose leading `/` / `!` / orphan variation selectors, so iterate
+        // filter+NFC to a fixed point (bounded).
         let mut current = Self::filter_once(&stripped);
         for _ in 0..8 {
             let next = Self::filter_once(&current);
@@ -132,25 +176,49 @@ impl SafeLabel {
                 '\u{2018}' | '\u{2019}' => '\'',
                 other => other,
             };
-            let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
-                || matches!(ch, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')');
-            if allowed {
+            if sanitize::is_basic_vs(u32::from(ch)) {
+                let prev_ok = filtered
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| !p.is_whitespace() && !sanitize::is_basic_vs(u32::from(p)));
+                if prev_ok {
+                    filtered.push(ch);
+                }
+            } else if is_safe_label_base_char(ch) {
                 filtered.push(ch);
             }
         }
         let mut out = String::with_capacity(filtered.len());
         let mut count = 0usize;
         let mut last_space = true;
+        let mut last_amp = false;
         for ch in filtered.nfc() {
             if count >= SAFE_LABEL_MAX_CHARS {
                 break;
             }
-            let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
-                || matches!(ch, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')');
-            if !allowed || (ch == ' ' && last_space) {
+            if out.is_empty() && matches!(ch, ' ' | '/' | '!') {
+                continue;
+            }
+            if sanitize::is_basic_vs(u32::from(ch)) {
+                let prev_ok = out
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| !p.is_whitespace() && !sanitize::is_basic_vs(u32::from(p)));
+                if !prev_ok {
+                    continue;
+                }
+                last_space = false;
+                last_amp = false;
+                out.push(ch);
+                count += 1;
+                continue;
+            }
+            if !is_safe_label_base_char(ch) || (ch == ' ' && last_space) || (ch == '&' && last_amp)
+            {
                 continue;
             }
             last_space = ch == ' ';
+            last_amp = ch == '&';
             out.push(ch);
             count += 1;
         }
@@ -167,6 +235,108 @@ impl SafeLabel {
     pub fn is_mixed_script(&self) -> bool {
         sanitize::has_mixed_script_token(&self.0)
     }
+}
+
+/// Sanitizes a human-facing display label (session/room title, peer display name, device name):
+/// - Strips terminal escape sequences with their payloads.
+/// - Strips all forbidden code points (C0/C1 controls, DEL, BiDi overrides, Unicode Tags,
+///   zero-width/invisibles including ZWJ, supplementary variation selectors), Private Use Area,
+///   Unicode noncharacters, `U+FFFC`, and `U+FFFD`.
+/// - Demotes frame sentinels `⟦`/`⟧` to `[`/`]`.
+/// - Preserves basic variation selectors (`U+FE00..=U+FE0F`) only directly after a visible
+///   non-whitespace non-VS base character.
+/// - Collapses whitespace to single ASCII `' '`, NFC-normalizes, trims, and caps at `max_chars`.
+/// - Preserves `<`, `>`, emojis, Unicode, and punctuation verbatim for human UI views (CLI,
+///   tray/panel, web dashboard, stored/wire room titles). LLM wake prompts and framed banners
+///   must still use [`SafeLabel`].
+#[must_use]
+pub fn sanitize_display_label(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let _ = sanitize::strip_escapes(raw, &mut stripped);
+    let mut current = filter_display_label_once(&stripped, max_chars);
+    for _ in 0..8 {
+        let next = filter_display_label_once(&current, max_chars);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    if current.is_empty() {
+        fallback.to_string()
+    } else {
+        current
+    }
+}
+
+fn filter_display_label_once(raw: &str, max_chars: usize) -> String {
+    let mut filtered = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let ch = if ch.is_whitespace() {
+            ' '
+        } else {
+            demote_sentinel(ch)
+        };
+        if sanitize::is_basic_vs(u32::from(ch)) {
+            let prev_ok = filtered
+                .chars()
+                .next_back()
+                .is_some_and(|p| !p.is_whitespace() && !sanitize::is_basic_vs(u32::from(p)));
+            if prev_ok {
+                filtered.push(ch);
+            }
+            continue;
+        }
+        if ch != ' '
+            && (ch.is_control()
+                || sanitize::is_forbidden_code_point(ch)
+                || sanitize::is_pua_or_noncharacter(ch))
+        {
+            continue;
+        }
+        filtered.push(ch);
+    }
+
+    let mut out = String::with_capacity(filtered.len().min(max_chars));
+    let mut count = 0usize;
+    let mut last_space = true;
+    for ch in filtered.nfc() {
+        if count >= max_chars {
+            break;
+        }
+        if sanitize::is_basic_vs(u32::from(ch)) {
+            let prev_ok = out
+                .chars()
+                .next_back()
+                .is_some_and(|p| !p.is_whitespace() && !sanitize::is_basic_vs(u32::from(p)));
+            if !prev_ok {
+                continue;
+            }
+            last_space = false;
+            out.push(ch);
+            count += 1;
+            continue;
+        }
+        if ch != ' '
+            && (ch.is_control()
+                || sanitize::is_forbidden_code_point(ch)
+                || sanitize::is_pua_or_noncharacter(ch))
+        {
+            continue;
+        }
+        if ch == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+            out.push(' ');
+            count += 1;
+        } else {
+            last_space = false;
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out.trim().to_string()
 }
 
 impl<'de> Deserialize<'de> for SafeLabel {

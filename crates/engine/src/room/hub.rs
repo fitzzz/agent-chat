@@ -1638,7 +1638,12 @@ impl Engine {
         let reply_expected = spec.delivery_class.reply_expected();
         let quiet = spec.delivery_class.quiet();
         let reply_optional = !reply_expected;
-        let safe_room_title = SafeLabel::new(&spec.room.title).as_str().to_string();
+        let display_room_title = crate::engine::sanitize_label(
+            &spec.room.title,
+            crate::engine::MAX_LABEL_CHARS,
+            "Group chat",
+        );
+        let wake_room_title = SafeLabel::new(&spec.room.title).as_str().to_string();
         // ICR ROOM-PRIVATE-001: private records reference the room only through `private_room`.
         let private_room = spec
             .private_peer
@@ -1657,11 +1662,11 @@ impl Engine {
         };
         let activity = if is_private {
             format!(
-                "{} messaged you privately in {safe_room_title}",
+                "{} messaged you privately in {display_room_title}",
                 spec.from_label
             )
         } else {
-            format!("{} posted in {safe_room_title}", spec.from_label)
+            format!("{} posted in {display_room_title}", spec.from_label)
         };
 
         // Rebind cleared delivery onto `local_task` (Law L6: minted inside `policy`, `T-04`).
@@ -1814,7 +1819,7 @@ impl Engine {
                     source: PeerOrigin::Peer,
                     from_device: None,
                     item_kind: Some(InboxItemKind::Inform),
-                    room: Some(safe_room_title.clone()),
+                    room: Some(display_room_title.clone()),
                     to: Some(spec.to_label.to_string()),
                     participants: spec.participants,
                     reply_expected: Some(false),
@@ -1895,7 +1900,7 @@ impl Engine {
                             source: PeerOrigin::Peer,
                             from_device: None,
                             item_kind: Some(InboxItemKind::Inform),
-                            room: Some(safe_room_title.clone()),
+                            room: Some(display_room_title.clone()),
                             to: Some(spec.to_label.to_string()),
                             participants: spec.participants,
                             reply_expected: Some(false),
@@ -1999,7 +2004,7 @@ impl Engine {
                     source: PeerOrigin::Peer,
                     from_device: None,
                     item_kind: Some(InboxItemKind::Request),
-                    room: Some(safe_room_title.clone()),
+                    room: Some(display_room_title.clone()),
                     to: Some(spec.to_label.to_string()),
                     participants: spec.participants,
                     reply_expected: Some(reply_expected),
@@ -2057,7 +2062,7 @@ impl Engine {
             let topic = if is_private {
                 super::private::private_wake_title(&spec.room.title)
             } else {
-                safe_room_title.clone()
+                wake_room_title.clone()
             };
             let busy = match self.confined_turn(&session.endpoint) {
                 None => false,

@@ -75,8 +75,29 @@ const fn is_supplementary_vs(cp: u32) -> bool {
     matches!(cp, 0xE0100..=0xE01EF)
 }
 
-const fn is_basic_vs(cp: u32) -> bool {
+pub(crate) const fn is_basic_vs(cp: u32) -> bool {
     matches!(cp, 0xFE00..=0xFE0F)
+}
+
+/// Private Use Area (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, `U+100000..=U+10FFFD`),
+/// Unicode noncharacters (`U+FDD0..=U+FDEF` and `cp & 0xFFFE == 0xFFFE`), and
+/// object/replacement characters (`U+FFFC`, `U+FFFD`).
+pub(crate) fn is_pua_or_noncharacter(c: char) -> bool {
+    let cp = u32::from(c);
+    matches!(
+        cp,
+        0xE000..=0xF8FF
+            | 0xFDD0..=0xFDEF
+            | 0xFFFC..=0xFFFD
+            | 0xF0000..=0xFFFFD
+            | 0x100000..=0x10FFFD
+    ) || (cp & 0xFFFE) == 0xFFFE
+}
+
+/// Applies Unicode NFC normalization to `text`.
+#[must_use]
+pub fn normalize_nfc(text: &str) -> String {
+    text.nfc().collect()
 }
 
 /// Removes terminal escape sequences (with payloads). Returns the number removed.
