@@ -278,6 +278,7 @@ async fn server_info() -> Json<ServerInfo> {
         max_envelope_bytes: 262_144,
         mailbox_ttl_s: 259_200,
         server_origins: Vec::new(),
+        blobs: None,
     })
 }
 

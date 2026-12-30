@@ -147,6 +147,7 @@ fn ask_card() -> ApprovalCard {
         received_at: at(12),
         peer_device: Some("bob-laptop".to_string()),
         action_request: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -169,6 +170,7 @@ fn action_card() -> ApprovalCard {
         received_at: at(14),
         peer_device: None,
         action_request: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -190,6 +192,7 @@ fn draft_card() -> ApprovalCard {
         received_at: at(20),
         peer_device: None,
         action_request: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -214,6 +217,7 @@ fn escalation_card() -> ApprovalCard {
             command_preview: None,
             wait_deadline_ms: Some(Timestamp(at(30).as_millis() + 25_000)),
         }),
+        attachments: Vec::new(),
     }
 }
 

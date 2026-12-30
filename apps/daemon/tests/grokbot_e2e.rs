@@ -352,6 +352,7 @@ fn ask(peer: &str, text: &str) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(0),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -408,6 +409,7 @@ async fn two_bots_in_one_container_never_see_each_others_messages() {
                 ticket: items[0].ticket.clone(),
                 text: "done".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await

@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "BlobId": {
+      "description": "Opaque server ciphertext blob identifier (`bl_<ULID>`).",
+      "type": "string"
+    },
+    "GrantId": {
+      "description": "Peer grant identifier (`gr_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /api/v1/blobs`: register a new encrypted attachment blob upload session (ICR ATTACH-001).\nLaw L7: carries ONLY opaque IDs, ciphertext sizes, digests, and cohort grants — zero filenames,\nMIME types, captions, or plaintext keys.",
+  "properties": {
+    "delete_on_ack": {
+      "default": false,
+      "type": "boolean"
+    },
+    "fetch_verifier": {
+      "$ref": "#/$defs/B64"
+    },
+    "grant": {
+      "$ref": "#/$defs/GrantId"
+    },
+    "id": {
+      "$ref": "#/$defs/BlobId"
+    },
+    "part_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "recipient_grants": {
+      "description": "Explicit recipient grant list (validated against the live session cohort) so the server\ntracks per-recipient acks in `blob_recipients` and hard-deletes the blob immediately once\nall intended 1:1 or group recipients download (Fitz `#889` / `T-164`).",
+      "items": {
+        "$ref": "#/$defs/GrantId"
+      },
+      "type": "array"
+    },
+    "sealed_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sealed_sha256": {
+      "$ref": "#/$defs/B64"
+    }
+  },
+  "required": [
+    "id",
+    "grant",
+    "fetch_verifier",
+    "sealed_bytes",
+    "part_bytes",
+    "sealed_sha256"
+  ],
+  "title": "CreateBlobRequest",
+  "type": "object"
+}

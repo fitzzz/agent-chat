@@ -197,6 +197,7 @@ impl Bot {
                     ticket: ticket.clone(),
                     text: "done".into(),
                     refs: Vec::new(),
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -234,6 +235,7 @@ fn ask(peer: &str, text: &str) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(0),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -1157,6 +1159,7 @@ async fn group_notices_cool_down_in_the_short_window_from_the_latest_exchange() 
                 ticket: fyi.ticket.clone(),
                 text: "noted".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1553,6 +1556,7 @@ async fn multiple_grokbots_on_one_container_share_one_group_link_with_isolated_r
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1625,6 +1629,7 @@ async fn multiple_grokbots_on_one_container_share_one_group_link_with_isolated_r
                 ticket: item.ticket.clone(),
                 text: "Lead bot finished private task".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

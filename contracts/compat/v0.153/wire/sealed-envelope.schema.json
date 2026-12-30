@@ -1,0 +1,33 @@
+{
+  "$defs": {
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Outer wire unit carried identically over iroh LAN QUIC, raw WebSocket relay, SSE, and mailbox.",
+  "properties": {
+    "ct": {
+      "$ref": "#/$defs/B64"
+    },
+    "enc": {
+      "$ref": "#/$defs/B64"
+    },
+    "hdr": {
+      "$ref": "#/$defs/B64"
+    },
+    "sig": {
+      "$ref": "#/$defs/B64"
+    }
+  },
+  "required": [
+    "hdr",
+    "enc",
+    "ct",
+    "sig"
+  ],
+  "title": "SealedEnvelope",
+  "type": "object"
+}

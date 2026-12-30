@@ -1,0 +1,226 @@
+{
+  "$defs": {
+    "InboxItem": {
+      "properties": {
+        "framed_text": {
+          "description": "Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).",
+          "type": "string"
+        },
+        "from_device": {
+          "description": "Optional daemon-attested peer computer name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_display": {
+          "type": "string"
+        },
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "item_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InboxItemKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices."
+        },
+        "participants": {
+          "description": "Connected owner labels in the group chat (ICR GROUP-CHAT-001).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "private": {
+          "description": "`true` iff only the sender and this session can see this group message\n(ICR ROOM-PRIVATE-001).",
+          "type": "boolean"
+        },
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "reply_expected": {
+          "description": "`Some(true)` = directed group ticket requiring `reply`; `Some(false)` = reply-optional.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "room": {
+          "description": "Group chat title when this item belongs to a group chat (ICR GROUP-CHAT-001).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier (defaults fail-closed to `Peer`)."
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "to": {
+          "description": "Addressed recipient label(s) in a group chat (e.g. `\"everyone\"`, `\"@lum (Lum)\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turns_remaining": {
+          "description": "Automatic turns left on this thread's budget (when a budget applies).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ticket",
+        "thread",
+        "from_display",
+        "intent",
+        "framed_text",
+        "received_at"
+      ],
+      "type": "object"
+    },
+    "InboxItemKind": {
+      "description": "Kind of item queued in an agent's inbox so the MCP shim renders requests, async replies,\npeer informs, and daemon-authored notices accurately.",
+      "enum": [
+        "request",
+        "reply",
+        "inform",
+        "daemon_notice"
+      ],
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "PeerOrigin": {
+      "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
+      "oneOf": [
+        {
+          "const": "peer",
+          "description": "External teammate, revoked/re-keyed device, group-chat relay, or legacy item without local evidence.",
+          "type": "string"
+        },
+        {
+          "const": "own_computer",
+          "description": "Another active computer signed into this same account.",
+          "type": "string"
+        },
+        {
+          "const": "this_computer",
+          "description": "Another local agent session bound to this exact daemon over in-process loopback.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "WakePath": {
+      "oneOf": [
+        {
+          "const": "native",
+          "description": "Native agent or enclosing host door wakes this session without model action.",
+          "type": "string"
+        },
+        {
+          "const": "listening",
+          "description": "Live MCP listener is currently parked or waking this session.",
+          "type": "string"
+        },
+        {
+          "const": "next_turn",
+          "description": "No active wake path; messages wait in inbox until next turn.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "deferred_count": {
+      "default": 0,
+      "description": "Unsolicited peer requests held until the active human turn ends (ICR\nHUMAN-TURN-DEFER-001). A count only: it carries no peer-authored text (Law L6).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "guidance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "has_active_interest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/InboxItem"
+      },
+      "type": "array"
+    },
+    "preamble_own": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "preamble_peer": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "wake": {
+      "$ref": "#/$defs/WakePath",
+      "default": "next_turn"
+    },
+    "withheld_count": {
+      "description": "Unread entries for this session that this call could not release (an open peer turn,\nunverified confinement, a pause, another reader, or the owner's review). A count only: it\ncarries no peer-authored text (Law L6).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "InboxResult",
+  "type": "object"
+}

@@ -334,6 +334,7 @@ impl Desk {
                     ticket: ticket.clone(),
                     text: "done".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -384,6 +385,7 @@ fn ask(peer: &str, text: &str) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(0),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 

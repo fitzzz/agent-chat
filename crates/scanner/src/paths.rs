@@ -44,6 +44,28 @@ pub const DEFAULT_DENY_GLOBS: &[&str] = &[
     "**/agent-chat/cache/**",
     "**/agent-chat/grokbot/**",
     "**/agent-chat/profiles/**",
+    "**/agent-chat/attachments/**",
+    "**/agentchat/attachments/**",
+    "**/agentchat.db",
+    "**/agentchat.db-wal",
+    "**/agentchat.db-shm",
+    // Browser credential & cookie SQLite stores (Linux, macOS, Windows)
+    "**/google-chrome/**",
+    "**/chromium/**",
+    "**/brave-browser/**",
+    "**/microsoft-edge/**",
+    "**/Google/Chrome/**",
+    "**/BraveSoftware/**",
+    "**/Microsoft/Edge/**",
+    "**/.mozilla/firefox/**",
+    "**/Mozilla/Firefox/**",
+    "**/Library/Application Support/Firefox/**",
+    "**/Library/Cookies/**",
+    "**/Library/Safari/**",
+    "**/cookies.sqlite",
+    "**/key4.db",
+    "**/logins.json",
+    "**/Login Data",
 ];
 
 /// Why a path was refused. Deliberately coarse: callers surface only `PolicyDenied`.
@@ -464,5 +486,33 @@ mod tests {
         );
         assert_eq!(f.check(&ok(".ssh")), Err(PathDenied::DeniedGlob));
         assert_eq!(f.check(&ok("a/secrets")), Err(PathDenied::DeniedGlob));
+    }
+
+    #[test]
+    fn sqlite_workspace_dbs_allowed_while_agentchat_and_browser_credential_dbs_denied() {
+        let f = PathFence::new(&[".".to_string()], &[]).unwrap();
+        assert_eq!(f.check(&ok("data/app.sqlite")).unwrap(), "data/app.sqlite");
+        assert_eq!(
+            f.check(&ok("fixtures/sample.db")).unwrap(),
+            "fixtures/sample.db"
+        );
+        for blocked in [
+            "agentchat.db",
+            "state/agentchat.db-wal",
+            "state/agentchat.db-shm",
+            ".mozilla/firefox/default/cookies.sqlite",
+            "profiles/key4.db",
+            "profiles/logins.json",
+            "Default/Login Data",
+            "Google/Chrome/Default/Cookies",
+            "Library/Cookies/Cookies.binarycookies",
+            "agent-chat/attachments/blobs/bl_123",
+        ] {
+            assert_eq!(
+                f.check(&ok(blocked)),
+                Err(PathDenied::DeniedGlob),
+                "{blocked} must be denied by DEFAULT_DENY_GLOBS"
+            );
+        }
     }
 }

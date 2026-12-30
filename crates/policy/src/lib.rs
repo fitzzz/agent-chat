@@ -19,6 +19,7 @@
 //! constants (never peer text). Rejections expose only coarse [`ReasonCode`]s to the
 //! sender (zero-oracle: every authorization failure is `NotAuthorized`).
 
+pub mod attach;
 pub mod confine;
 pub mod guidance;
 mod sanitize;
@@ -43,8 +44,19 @@ use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+pub use attach::{
+    ACTIVE_PDF_BLOCKED_MESSAGE, ARCHIVE_BLOCKED_MESSAGE, ATTACHMENTS_DISABLED_MESSAGE,
+    AttachCaller, AttachFacts, AttachScope, AttachVerdict, AttachmentFrame, AttachmentLine,
+    DENIED_PATH_MESSAGE, EMPTY_FILE_MESSAGE, ENCRYPTED_PDF_BLOCKED_MESSAGE,
+    EXECUTABLE_BLOCKED_MESSAGE, FILE_TOO_LARGE_MESSAGE, IMAGE_DIMS_EXCEEDED_MESSAGE,
+    MAX_ATTACHMENT_CAPTION_CHARS, OFFICE_MACRO_BLOCKED_MESSAGE, OutboundAttachment,
+    OutboundAttachmentInput, SAFE_FILE_NAME_MAX_CHARS, SCOPE_DENIED_MESSAGE, SafeFileName,
+    UNSUPPORTED_BINARY_BLOCKED_MESSAGE, attach_scope, clear_outbound_attachment,
+    frame_attachment_list, frame_peer_attachment, is_attachment_view_path,
+};
 pub use sanitize::{
     has_mixed_script_token, is_forbidden_code_point, normalize_nfc, removal_total, sanitize,
+    sanitize_attachment_text,
 };
 pub use tripwires::{TRIPWIRES_TOML, risk_chips};
 
@@ -587,6 +599,66 @@ const fn default_delegated_cooling_s() -> u32 {
     15
 }
 
+const fn default_attach_max_per_message() -> u16 {
+    32
+}
+
+const fn default_attach_max_file_bytes() -> u64 {
+    67_108_864
+}
+
+const fn default_attach_max_message_bytes() -> u64 {
+    268_435_456
+}
+
+const fn default_attach_part_plain_bytes() -> u32 {
+    26_214_384
+}
+
+const fn default_blob_ttl_s() -> u32 {
+    604_800
+}
+
+const fn default_attach_inline_upload_budget_ms() -> u32 {
+    8_000
+}
+
+const fn default_attach_fetch_grace_ms() -> u32 {
+    8_000
+}
+
+const fn default_attach_auto_fetch_bytes() -> u64 {
+    33_554_432
+}
+
+const fn default_attach_read_page_bytes() -> u32 {
+    32_768
+}
+
+const fn default_attach_inline_image_max_bytes() -> u32 {
+    524_288
+}
+
+const fn default_attach_image_max_dim() -> u32 {
+    16_384
+}
+
+const fn default_attach_image_max_pixels() -> u64 {
+    67_108_864
+}
+
+const fn default_attach_unhooked_quiet_s() -> u32 {
+    900
+}
+
+const fn default_attach_quarantine_max_bytes() -> u64 {
+    2_147_483_648
+}
+
+const fn default_attach_retention_s() -> u64 {
+    2_592_000
+}
+
 /// Derived Limits Ledger matching `docs/rules/limits.md` (Law L10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Limits {
@@ -623,6 +695,57 @@ pub struct Limits {
     /// Anti-chain `Cooling` window after a host-delegated live turn replies.
     #[serde(default = "default_delegated_cooling_s")]
     pub delegated_cooling_s: u32,
+    /// Maximum attachments per message (`ICR ATTACH-001`).
+    #[serde(default = "default_attach_max_per_message")]
+    pub attach_max_per_message: u16,
+    /// Maximum single attachment file size in bytes (64 MiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_max_file_bytes")]
+    #[ts(type = "number")]
+    pub attach_max_file_bytes: u64,
+    /// Maximum aggregate attachment bytes per message (256 MiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_max_message_bytes")]
+    #[ts(type = "number")]
+    pub attach_max_message_bytes: u64,
+    /// Plaintext bytes per encrypted STREAM chunk (`25 MiB - 16 B`, Fitz `T-163`).
+    #[serde(default = "default_attach_part_plain_bytes")]
+    pub attach_part_plain_bytes: u32,
+    /// Maximum server blob TTL in seconds (7 days, matching `max_ttl_s`, Fitz `#889` / `T-164`).
+    #[serde(default = "default_blob_ttl_s")]
+    pub blob_ttl_s: u32,
+    /// Inline upload wait budget before returning a ticket in `Uploading` state (`ICR ATTACH-001`).
+    #[serde(default = "default_attach_inline_upload_budget_ms")]
+    pub attach_inline_upload_budget_ms: u32,
+    /// Longest doorbell wake waits for eager attachment prefetch before waking (`ICR ATTACH-001`).
+    #[serde(default = "default_attach_fetch_grace_ms")]
+    pub attach_fetch_grace_ms: u32,
+    /// Per-message eager ciphertext prefetch budget (32 MiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_auto_fetch_bytes")]
+    #[ts(type = "number")]
+    pub attach_auto_fetch_bytes: u64,
+    /// Default text page size returned by `read_attachment` (32 KiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_read_page_bytes")]
+    pub attach_read_page_bytes: u32,
+    /// Maximum raw image size inlined as MCP `ContentBlock::image` (512 KiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_inline_image_max_bytes")]
+    pub attach_inline_image_max_bytes: u32,
+    /// Maximum image width or height parsed from container headers (`ICR ATTACH-001`).
+    #[serde(default = "default_attach_image_max_dim")]
+    pub attach_image_max_dim: u32,
+    /// Maximum image pixel count `width * height` (64 MP, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_image_max_pixels")]
+    #[ts(type = "number")]
+    pub attach_image_max_pixels: u64,
+    /// Quiet window required before a hookless harness may attach workspace files (`ICR ATTACH-001`).
+    #[serde(default = "default_attach_unhooked_quiet_s")]
+    pub attach_unhooked_quiet_s: u32,
+    /// Local encrypted attachment vault cap per device (2 GiB, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_quarantine_max_bytes")]
+    #[ts(type = "number")]
+    pub attach_quarantine_max_bytes: u64,
+    /// Local encrypted attachment vault retention in seconds (30 days, `ICR ATTACH-001`).
+    #[serde(default = "default_attach_retention_s")]
+    #[ts(type = "number")]
+    pub attach_retention_s: u64,
 }
 
 impl Default for Limits {
@@ -655,6 +778,21 @@ impl Default for Limits {
             catchup_coalesce_ms: default_catchup_coalesce_ms(),
             delegated_turn_grace_s: default_delegated_turn_grace_s(),
             delegated_cooling_s: default_delegated_cooling_s(),
+            attach_max_per_message: default_attach_max_per_message(),
+            attach_max_file_bytes: default_attach_max_file_bytes(),
+            attach_max_message_bytes: default_attach_max_message_bytes(),
+            attach_part_plain_bytes: default_attach_part_plain_bytes(),
+            blob_ttl_s: default_blob_ttl_s(),
+            attach_inline_upload_budget_ms: default_attach_inline_upload_budget_ms(),
+            attach_fetch_grace_ms: default_attach_fetch_grace_ms(),
+            attach_auto_fetch_bytes: default_attach_auto_fetch_bytes(),
+            attach_read_page_bytes: default_attach_read_page_bytes(),
+            attach_inline_image_max_bytes: default_attach_inline_image_max_bytes(),
+            attach_image_max_dim: default_attach_image_max_dim(),
+            attach_image_max_pixels: default_attach_image_max_pixels(),
+            attach_unhooked_quiet_s: default_attach_unhooked_quiet_s(),
+            attach_quarantine_max_bytes: default_attach_quarantine_max_bytes(),
+            attach_retention_s: default_attach_retention_s(),
         }
     }
 }
@@ -1157,6 +1295,56 @@ impl Limits {
                 "delegated_cooling_s must be between 1 and wake_grace_s",
             ));
         }
+        if self.attach_max_per_message == 0 || self.attach_max_per_message > self.max_refs {
+            return Err(LimitsError(
+                "attach_max_per_message must be between 1 and max_refs",
+            ));
+        }
+        if self.attach_max_file_bytes == 0
+            || self.attach_max_file_bytes > self.attach_max_message_bytes
+        {
+            return Err(LimitsError(
+                "attach_max_file_bytes must be between 1 and attach_max_message_bytes",
+            ));
+        }
+        if self.attach_part_plain_bytes == 0
+            || u64::from(self.attach_part_plain_bytes).saturating_add(16) > 26_214_400
+        {
+            return Err(LimitsError(
+                "attach_part_plain_bytes + 16 must be between 17 and 26,214,400 (25 MiB)",
+            ));
+        }
+        if self.blob_ttl_s == 0 || self.blob_ttl_s > self.max_ttl_s {
+            return Err(LimitsError(
+                "blob_ttl_s must be between 1 and max_ttl_s (7 days)",
+            ));
+        }
+        if self.attach_read_page_bytes == 0 || self.attach_read_page_bytes > self.max_body_bytes {
+            return Err(LimitsError(
+                "attach_read_page_bytes must be between 1 and max_body_bytes",
+            ));
+        }
+        if self.attach_inline_upload_budget_ms == 0
+            || u64::from(self.attach_inline_upload_budget_ms)
+                >= u64::from(self.inbox_wait_max_s).saturating_mul(1_000)
+        {
+            return Err(LimitsError(
+                "attach_inline_upload_budget_ms must be positive and < inbox_wait_max_s * 1000",
+            ));
+        }
+        if self.attach_fetch_grace_ms == 0
+            || self.attach_auto_fetch_bytes == 0
+            || self.attach_inline_image_max_bytes == 0
+            || self.attach_image_max_dim == 0
+            || self.attach_image_max_pixels < u64::from(self.attach_image_max_dim)
+            || self.attach_unhooked_quiet_s == 0
+            || self.attach_quarantine_max_bytes < self.attach_max_message_bytes
+            || self.attach_retention_s == 0
+        {
+            return Err(LimitsError(
+                "attachment timing, dimension, and vault retention limits must be positive and coherent",
+            ));
+        }
         Ok(())
     }
 }
@@ -1304,6 +1492,24 @@ fn analyze_body(body: &EnvelopeBody) -> (EnvelopeBody, Content) {
                 sanitized_refs.push(clean_ref);
             }
             req.refs = sanitized_refs;
+            for att in &mut req.attachments {
+                let safe_name = SafeFileName::new(&att.name);
+                att.name = safe_name.as_str().to_string();
+                ref_strs.push(att.name.clone());
+                if let Some(raw_cap) = att.caption.take() {
+                    let (clean_cap, cs) = sanitize(&raw_cap);
+                    stats.merge(&cs);
+                    let trimmed = clean_cap.trim();
+                    if !trimmed.is_empty() {
+                        let capped: String = trimmed
+                            .chars()
+                            .take(attach::MAX_ATTACHMENT_CAPTION_CHARS)
+                            .collect();
+                        ref_strs.push(capped.clone());
+                        att.caption = Some(capped);
+                    }
+                }
+            }
             let chips = risk_chips(
                 core::iter::once(clean.as_str()).chain(ref_strs.iter().map(String::as_str)),
             );
@@ -1333,6 +1539,24 @@ fn analyze_body(body: &EnvelopeBody) -> (EnvelopeBody, Content) {
                 collect_ref_strings(r, &mut ref_strs);
             }
             reply.provenance = clean_prov;
+            for att in &mut reply.attachments {
+                let safe_name = SafeFileName::new(&att.name);
+                att.name = safe_name.as_str().to_string();
+                ref_strs.push(att.name.clone());
+                if let Some(raw_cap) = att.caption.take() {
+                    let (clean_cap, cs) = sanitize(&raw_cap);
+                    stats.merge(&cs);
+                    let trimmed = clean_cap.trim();
+                    if !trimmed.is_empty() {
+                        let capped: String = trimmed
+                            .chars()
+                            .take(attach::MAX_ATTACHMENT_CAPTION_CHARS)
+                            .collect();
+                        ref_strs.push(capped.clone());
+                        att.caption = Some(capped);
+                    }
+                }
+            }
             let chips = risk_chips(
                 core::iter::once(clean.as_str()).chain(ref_strs.iter().map(String::as_str)),
             );
@@ -1748,6 +1972,11 @@ pub fn evaluate_inbound(
             {
                 return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
             }
+            if let Err((code, note)) =
+                attach::validate_inbound_attachments(&reply.attachments, limits)
+            {
+                return ev.reject(Stage::Size, note, code, true);
+            }
             ev.pass(Stage::Size);
             let (clean_body, content) = analyze_body(body);
             ev.pass(Stage::Sanitize);
@@ -1892,12 +2121,15 @@ fn evaluate_request(
     }
     ev.pass(Stage::Hops);
 
-    // G7: size and ref count.
+    // G7: size, ref count, and inbound attachment metadata bounds (before any blob fetch!).
     if opened.body().len() > limits.max_body_bytes as usize
         || req.text.len() > limits.max_body_bytes as usize
         || req.refs.len() > usize::from(limits.max_refs)
     {
         return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
+    }
+    if let Err((code, note)) = attach::validate_inbound_attachments(&req.attachments, limits) {
+        return ev.reject(Stage::Size, note, code, true);
     }
     ev.pass(Stage::Size);
 
@@ -2313,12 +2545,14 @@ pub fn rebind_room_local_delivery(
         BodyKind::Reply(reply) => {
             let text = reply.text.clone();
             let refs = reply.refs.clone();
+            let attachments = reply.attachments.clone();
             inner.body.kind = BodyKind::Request(Request {
                 intent: Intent::Ask,
                 text,
                 refs,
                 turn_budget: None,
                 room: Some(room_tag),
+                attachments,
             });
         }
         BodyKind::Status(_) | BodyKind::Control(_) => {}
@@ -2389,6 +2623,7 @@ pub fn build_room_catchup_delivery(
                 refs: Vec::new(),
                 turn_budget: None,
                 room: Some(room_tag),
+                attachments: Vec::new(),
             }),
         },
         route: Route::AutoLiveReadOnly,
@@ -2752,20 +2987,34 @@ fn outbound_receipt(
 /// so one secret-bearing message never blocks clean room history replay (`ICR ROOM-HISTORY-001`).
 pub const ROOM_HISTORY_WITHHELD_TEXT: &str = "[message withheld by outbound secret scanner]";
 
-/// Deterministic outbound DLP & tainted-turn gate.
+/// Deterministic outbound DLP & tainted-turn gate (attachment-free messages).
 ///
-/// * `hops != 0` is blocked (`max_hops = 1` enforced in both directions).
-/// * During a tainted turn (`ApproveLive` lease) new requests and share/grant controls
-///   are blocked; replies and status updates may proceed (still scanned).
-/// * Oversize bodies / too many refs are blocked.
-/// * Citations of denied paths, exact local secrets, private keys, and any `High`+
-///   finding hold for the owner; `Low` findings are redacted only when
-///   `allow_redacted_low`, otherwise held.
+/// Enforces Law L6: any `Request` or `Reply` carrying `AttachmentRef`s MUST go through
+/// [`evaluate_outbound_with_attachments`] with matching [`Cleared<OutboundAttachment>`] (or
+/// [`Cleared<InboundDelivery>`] for `HubRelay`) custody proofs.
 #[must_use]
 pub fn evaluate_outbound(
+    body: EnvelopeBody,
+    ctx: &OutboundContext<'_>,
+    scanner: &Scanner,
+) -> OutboundVerdict {
+    evaluate_outbound_with_attachments(body, ctx, scanner, &[], None)
+}
+
+/// Deterministic outbound DLP, tainted-turn, and Law L6 attachment custody gate.
+///
+/// * Every `AttachmentRef` on `Request` / `Reply` must match either a
+///   `Cleared<OutboundAttachment>` by `(sha256, size)` OR an exact `(blob, secret, sha256, size)`
+///   descriptor from `relay_delivery` (`Cleared<InboundDelivery>` for `HubRelay`).
+/// * Attachment basenames and captions are scanned by `scanner` (metadata only; file bytes are
+///   NOT content-DLP-scanned per Fitz Override `T-162`).
+#[must_use]
+pub fn evaluate_outbound_with_attachments(
     mut body: EnvelopeBody,
     ctx: &OutboundContext<'_>,
     scanner: &Scanner,
+    cleared_attachments: &[Cleared<OutboundAttachment>],
+    relay_delivery: Option<&Cleared<InboundDelivery>>,
 ) -> OutboundVerdict {
     let limits = ctx.limits;
     if body.hops >= limits.max_hops {
@@ -2773,6 +3022,66 @@ pub fn evaluate_outbound(
             code: ReasonCode::PolicyDenied,
             receipt: outbound_receipt(ctx, false, 0, "out:hop_limit"),
         };
+    }
+    // Law L6 custody check for any AttachmentRef on outbound Request / Reply.
+    let outbound_attachments: &[agentchat_protocol::AttachmentRef] = match &body.kind {
+        BodyKind::Request(r) => &r.attachments,
+        BodyKind::Reply(r) => &r.attachments,
+        BodyKind::Status(_) | BodyKind::Control(_) => &[],
+    };
+    if !outbound_attachments.is_empty() {
+        if let Err((code, note)) =
+            attach::validate_inbound_attachments(outbound_attachments, limits)
+        {
+            return OutboundVerdict::Block {
+                code,
+                receipt: outbound_receipt(ctx, false, 0, note),
+            };
+        }
+        let relay_refs: &[agentchat_protocol::AttachmentRef] = relay_delivery
+            .map(|d| match &d.get().body.kind {
+                BodyKind::Request(r) => r.attachments.as_slice(),
+                BodyKind::Reply(r) => r.attachments.as_slice(),
+                BodyKind::Status(_) | BodyKind::Control(_) => &[],
+            })
+            .unwrap_or(&[]);
+        for att in outbound_attachments {
+            let matches_cleared = cleared_attachments.iter().any(|c| {
+                c.get().size() == att.size && c.get().sha256().as_slice() == att.sha256.as_bytes()
+            });
+            let matches_relay = relay_refs.iter().any(|r| {
+                r.blob == att.blob
+                    && r.secret == att.secret
+                    && r.sha256 == att.sha256
+                    && r.size == att.size
+            });
+            if !matches_cleared && !matches_relay {
+                return OutboundVerdict::Block {
+                    code: ReasonCode::PolicyDenied,
+                    receipt: outbound_receipt(ctx, false, 0, "out:uncleared_attachment"),
+                };
+            }
+            if scanner.path_is_denied(&att.name) {
+                return OutboundVerdict::HoldForOwner {
+                    worst: Severity::Critical,
+                    receipt: outbound_receipt(ctx, false, 0, "out:denied_attachment_name"),
+                };
+            }
+            if let Some(worst) = scanner.scan(&att.name).worst_severity() {
+                return OutboundVerdict::HoldForOwner {
+                    worst,
+                    receipt: outbound_receipt(ctx, false, 0, "out:secret_in_attachment_name"),
+                };
+            }
+            if let Some(cap) = att.caption.as_deref()
+                && let Some(worst) = scanner.scan(cap).worst_severity()
+            {
+                return OutboundVerdict::HoldForOwner {
+                    worst,
+                    receipt: outbound_receipt(ctx, false, 0, "out:secret_in_attachment_caption"),
+                };
+            }
+        }
     }
     if ctx.tainted_turn_active {
         let blocked = match &body.kind {

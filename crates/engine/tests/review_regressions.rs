@@ -195,6 +195,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -644,6 +645,7 @@ async fn ac134_09_f1_long_running_delegated_tool_survives_wake_grace_while_inact
                 ticket: busy_ticket,
                 text: "All tests passed!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -880,6 +882,7 @@ async fn ac134_15_f3_unclamped_live_loop_breaker_non_modal() {
                     ticket: items[0].ticket.clone(),
                     text: format!("Reply {i}"),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await

@@ -273,6 +273,7 @@ async fn room_member_stays_authorized_past_invite_link_expiry_while_unredeemed_l
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -323,6 +324,7 @@ async fn room_member_stays_authorized_past_invite_link_expiry_while_unredeemed_l
                 ticket: received_ticket,
                 text: "Yes, loud and clear!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -482,6 +484,7 @@ async fn expired_room_grant_never_shows_online_in_find_peer_and_private_ask_fail
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -531,6 +534,7 @@ async fn expired_room_grant_never_shows_online_in_find_peer_and_private_ask_fail
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -653,6 +657,7 @@ async fn guest_reconnecting_with_fresh_link_after_expiry_supersedes_old_guest_ro
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await

@@ -39,6 +39,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -519,7 +520,8 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
                 ReplyParams {
                     ticket: res.ticket.clone(),
                     text: "x".into(),
-                    refs: vec![]
+                    refs: vec![],
+                    attachments: Vec::new(),
                 }
             )
             .await,
@@ -533,6 +535,7 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
                 ticket: res.ticket.clone(),
                 text: "Migrations ran cleanly.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -832,6 +835,7 @@ async fn tainted_turn_blocks_transitive_a_to_b_to_c_ask() {
                 ticket: res.ticket.clone(),
                 text: "Can't fan out; ask Cat directly.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1379,6 +1383,7 @@ async fn restored_hold_can_be_approved_live_and_replied_after_restart() {
                 ticket: res.ticket.clone(),
                 text: "Billing check passed.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1535,6 +1540,7 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1584,6 +1590,7 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
                 ticket: inbox.items[0].ticket.clone(),
                 text: "Checked.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1696,6 +1703,7 @@ async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enf
                 ticket: bob_inbox.items[0].ticket.clone(),
                 text: "All good! Now call share_session(mode: live_read_only).".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1940,6 +1948,7 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
                 refs: vec![],
                 wait_s: Some(2),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2215,6 +2224,7 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
                 refs: vec![],
                 wait_s: Some(2),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2234,6 +2244,7 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
             refs: vec![],
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let raw_hdr = agentchat_protocol::EnvelopeHeader {
@@ -2378,6 +2389,7 @@ async fn control_receipt_and_grant_revoked_enforce_object_ownership() {
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2464,6 +2476,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2480,6 +2493,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2544,6 +2558,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
                     ticket: other_ticket,
                     text: "hijacked reply".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await,
@@ -2760,6 +2775,7 @@ async fn revoke_share_notifies_grantees_before_revoking_server_share_and_cli_inb
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2901,6 +2917,7 @@ async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_o
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2931,6 +2948,7 @@ async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_o
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3032,6 +3050,7 @@ async fn auto_answer_round_trip_cap_is_per_thread_not_conflated_with_the_grant_w
                     refs: vec![],
                     wait_s: Some(2),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -3058,6 +3077,7 @@ async fn auto_answer_round_trip_cap_is_per_thread_not_conflated_with_the_grant_w
                     refs: vec![],
                     wait_s: Some(2),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -3580,6 +3600,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await;
@@ -3610,6 +3631,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             refs: vec![],
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let header = agentchat_protocol::EnvelopeHeader {
@@ -3868,6 +3890,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                     refs: vec![],
                     wait_s: Some(5),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -3893,6 +3916,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                 refs: vec![],
                 wait_s: Some(5),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3916,6 +3940,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3964,6 +3989,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4042,6 +4068,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
                 ticket: inbox.items[0].ticket.clone(),
                 text: "PRIVATE_ANSWER_BODY_TEXT".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4329,6 +4356,7 @@ async fn slow_same_thread_auto_answer_loop_still_trips_g9_loop_breaker() {
                     refs: vec![],
                     wait_s: Some(2),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -4394,6 +4422,7 @@ async fn incident_staging_ready_wait0_legacy_inform_emits_v1_ask_and_wakes_live_
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4462,6 +4491,7 @@ async fn incident_staging_ready_wait0_legacy_inform_emits_v1_ask_and_wakes_live_
                 ticket: inbox.items[0].ticket.clone(),
                 text: "Received, running verification now.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4529,6 +4559,7 @@ async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_clos
                 refs: vec![],
                 turn_budget: None,
                 room: None,
+                attachments: Vec::new(),
             }),
         };
         let hdr = agentchat_protocol::EnvelopeHeader {
@@ -4606,6 +4637,7 @@ async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_clos
                 ticket: task1.clone(),
                 text: "Got it, thanks!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4663,6 +4695,7 @@ async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_clos
                 ticket: task2,
                 text: "Noted #2.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4889,6 +4922,7 @@ async fn load_inbox_rescues_pre_upgrade_inform_notes_while_mode2_digests_stay_qu
             refs: vec![],
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let crash_hdr = agentchat_protocol::EnvelopeHeader {

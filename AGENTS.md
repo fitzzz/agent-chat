@@ -55,6 +55,7 @@ See the generated full path table in [paths.md](docs/index/paths.md) and path tr
 | `apps/server/tests/seo.rs` | [rules/seo.md](docs/rules/seo.md) |
 | `cargo xtask arch-check` | [PLAN.md](docs/architecture/PLAN.md) |
 | `cargo xtask contracts --check` | [contracts.md](docs/architecture/contracts.md) |
+| `cargo xtask contracts --check`, `tools/check-compat.mjs` | [ATTACH-001.md](docs/architecture/icr/ATTACH-001.md) |
 | `cargo xtask contracts --check`, `tools/check-compat.mjs` | [GROUP-CHAT-001.md](docs/architecture/icr/GROUP-CHAT-001.md) |
 | `cargo xtask contracts --check`, `tools/check-compat.mjs` | [MSG-UNIFY-001.md](docs/architecture/icr/MSG-UNIFY-001.md) |
 | `tools/check-boundaries.mjs` | [architecture.md](docs/rules/architecture.md) |

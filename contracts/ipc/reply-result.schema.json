@@ -1,5 +1,86 @@
 {
   "$defs": {
+    "AttachmentId": {
+      "description": "Per-message E2EE attachment identifier (`at_<ULID>`).",
+      "type": "string"
+    },
+    "AttachmentKind": {
+      "description": "Coarse media category for an E2EE attachment (advisory on wire; receiver re-derives from\ndecrypted bytes). Hand-written lenient `Deserialize` maps unknown future tokens to `Other`.",
+      "enum": [
+        "text",
+        "image",
+        "pdf",
+        "audio",
+        "video",
+        "office",
+        "other"
+      ],
+      "type": "string"
+    },
+    "AttachmentSendState": {
+      "description": "Lifecycle state of an outbound attachment send. Hand-written lenient `Deserialize` maps\nunknown future states to [`Self::Failed`] (Invariant U3).",
+      "enum": [
+        "uploading",
+        "sent",
+        "blocked",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ReasonCode": {
+      "description": "Deliberately coarse to eliminate existence oracles.",
+      "enum": [
+        "policy_denied",
+        "not_authorized",
+        "rate_limited",
+        "expired",
+        "unavailable",
+        "held_for_owner",
+        "too_large",
+        "unsupported_version"
+      ],
+      "type": "string"
+    },
+    "SentAttachmentSummary": {
+      "description": "Compact status of one outbound attachment surfaced on `AskResult`, `ReplyResult`, and\n`TicketStatusResult`.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/AttachmentSendState",
+          "default": "failed"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
     "TaskId": {
       "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
       "type": "string"
@@ -58,6 +139,13 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
+    },
+    "sent_attachments": {
+      "description": "Status of outbound attachments sent with this `reply` (ICR ATTACH-001).",
+      "items": {
+        "$ref": "#/$defs/SentAttachmentSummary"
+      },
+      "type": "array"
     },
     "state": {
       "$ref": "#/$defs/TaskState"

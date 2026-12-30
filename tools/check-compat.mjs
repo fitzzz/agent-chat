@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPAT_ROOT = 'contracts/compat';
-const REQUIRED_BASELINES = ['v0.117', 'v0.121'];
+const REQUIRED_BASELINES = ['v0.117', 'v0.121', 'v0.153'];
 const VERSION_FILE = 'apps/installer/version.txt';
 const IPC_CONTRACT_LIB = 'crates/ipc-contract/src/lib.rs';
 const PROTOCOL_LIB = 'crates/protocol/src/lib.rs';
@@ -541,7 +541,7 @@ export function verifyBaselineManifest(baseAbsDir, baselineLabel) {
   }
 
   const actualFiles = new Set();
-  for (const sub of ['ipc', 'server']) {
+  for (const sub of ['ipc', 'server', 'wire']) {
     const subDir = join(baseAbsDir, sub);
     if (!existsSync(subDir)) continue;
     for (const file of readdirSync(subDir).filter((f) => f.endsWith('.schema.json')).sort()) {
@@ -883,7 +883,7 @@ function runRepoChecks() {
       failures.push(...verifyBaselineManifest(baseAbs, label));
 
       let baselineCount = 0;
-      for (const kind of ['ipc', 'server']) {
+      for (const kind of ['ipc', 'server', 'wire']) {
         const subBaseAbs = join(baseAbs, kind);
         if (!existsSync(subBaseAbs)) continue;
         const curAbs = join(ROOT, 'contracts', kind);

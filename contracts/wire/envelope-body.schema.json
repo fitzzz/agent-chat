@@ -27,8 +27,129 @@
         }
       ]
     },
+    "AttachmentId": {
+      "description": "Per-message E2EE attachment identifier (`at_<ULID>`).",
+      "type": "string"
+    },
+    "AttachmentKind": {
+      "description": "Coarse media category for an E2EE attachment (advisory on wire; receiver re-derives from\ndecrypted bytes). Hand-written lenient `Deserialize` maps unknown future tokens to `Other`.",
+      "enum": [
+        "text",
+        "image",
+        "pdf",
+        "audio",
+        "video",
+        "office",
+        "other"
+      ],
+      "type": "string"
+    },
+    "AttachmentRef": {
+      "description": "E2EE attachment capability descriptor carried ONLY inside encrypted `Request`, `Reply`, or\n`RoomHistoryEntry` bodies (ICR ATTACH-001). `Debug` redacts `secret`.",
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/BlobId"
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dims": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind",
+          "default": "other"
+        },
+        "line_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "padded_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "part_size": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sealed_sha256": {
+          "$ref": "#/$defs/B64"
+        },
+        "secret": {
+          "$ref": "#/$defs/BlobSecret"
+        },
+        "sha256": {
+          "$ref": "#/$defs/B64"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "blob",
+        "secret",
+        "name",
+        "mime",
+        "size",
+        "padded_size",
+        "part_size",
+        "sha256",
+        "sealed_sha256",
+        "expires_at"
+      ],
+      "type": "object"
+    },
     "B64": {
       "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "BlobId": {
+      "description": "Opaque server ciphertext blob identifier (`bl_<ULID>`).",
+      "type": "string"
+    },
+    "BlobSecret": {
+      "description": "32-byte per-file random secret carried ONLY inside E2EE envelopes (unpadded base64url in JSON).\n`Debug` always prints `[REDACTED]`; zeroized on drop.",
       "type": "string"
     },
     "CipherSuite": {
@@ -620,6 +741,13 @@
     },
     "Reply": {
       "properties": {
+        "attachments": {
+          "description": "Additive push-only E2EE attachment descriptors (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/AttachmentRef"
+          },
+          "type": "array"
+        },
         "author": {
           "anyOf": [
             {
@@ -652,6 +780,13 @@
     },
     "Request": {
       "properties": {
+        "attachments": {
+          "description": "Additive push-only E2EE attachment descriptors (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/AttachmentRef"
+          },
+          "type": "array"
+        },
         "intent": {
           "$ref": "#/$defs/Intent"
         },
@@ -723,6 +858,13 @@
     "RoomHistoryEntry": {
       "description": "One chronological room message recorded by the host hub for encrypted catch-up replay\n(ICR ROOM-HISTORY-001).",
       "properties": {
+        "attachments": {
+          "description": "Additive E2EE attachment descriptors carried on this room message (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/AttachmentRef"
+          },
+          "type": "array"
+        },
         "author": {
           "$ref": "#/$defs/RoomAuthor"
         },
@@ -774,6 +916,10 @@
     "RoomMember": {
       "description": "One connected member inside a `Control::RoomState` roster broadcast (ICR GROUP-CHAT-001).",
       "properties": {
+        "attachments_capable": {
+          "description": "`true` iff this member's daemon advertised `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).",
+          "type": "boolean"
+        },
         "device": {
           "$ref": "#/$defs/DeviceId"
         },

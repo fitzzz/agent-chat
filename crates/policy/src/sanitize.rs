@@ -222,6 +222,35 @@ pub(crate) fn strip_escapes(text: &str, out: &mut String) -> u32 {
 /// and the second pass reports zero removals.
 #[must_use]
 pub fn sanitize(text: &str) -> (String, RemovalStats) {
+    let (stable, mut stats) = sanitize_attachment_text(text);
+
+    // (7) Leading slash-command / shell-escape lines (ignoring any leading whitespace,
+    // including Unicode whitespace such as NBSP / ideographic space).
+    let mut out = String::with_capacity(stable.len() + 8);
+    for (i, line) in stable.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+            let indent = line.len() - trimmed.len();
+            out.push_str(line.get(..indent).unwrap_or_default());
+            out.push('\\');
+            out.push_str(trimmed);
+            stats.leading_commands_escaped = stats.leading_commands_escaped.saturating_add(1);
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    stats.confusable_warning = has_mixed_script_token(&out);
+    (out, stats)
+}
+
+/// Sanitizer passes 1–6 (everything except pass 7 leading-`/`/`!` escaping) used when framing
+/// peer text attachments so `.patch`/`.diff`/source lines remain byte-faithful inside `│ ` gutters.
+#[must_use]
+pub fn sanitize_attachment_text(text: &str) -> (String, RemovalStats) {
     let mut stats = RemovalStats::default();
 
     // (1) Escape sequences.
@@ -284,27 +313,8 @@ pub fn sanitize(text: &str) -> (String, RemovalStats) {
         stable.push(c);
     }
 
-    // (7) Leading slash-command / shell-escape lines (ignoring any leading whitespace,
-    // including Unicode whitespace such as NBSP / ideographic space).
-    let mut out = String::with_capacity(stable.len() + 8);
-    for (i, line) in stable.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('/') || trimmed.starts_with('!') {
-            let indent = line.len() - trimmed.len();
-            out.push_str(line.get(..indent).unwrap_or_default());
-            out.push('\\');
-            out.push_str(trimmed);
-            stats.leading_commands_escaped = stats.leading_commands_escaped.saturating_add(1);
-        } else {
-            out.push_str(line);
-        }
-    }
-
-    stats.confusable_warning = has_mixed_script_token(&out);
-    (out, stats)
+    stats.confusable_warning = has_mixed_script_token(&stable);
+    (stable, stats)
 }
 
 /// `true` if any whitespace-separated token mixes scripts (e.g. Latin + Cyrillic).

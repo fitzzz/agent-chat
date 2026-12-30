@@ -271,3 +271,105 @@ fn safety_number_shape() {
         assert_eq!(sn.chars().filter(char::is_ascii_digit).count(), 18);
     }
 }
+
+#[test]
+fn blob_encryption_known_answer_vectors() {
+    use agentchat_crypto::{
+        BLOB_PART_PLAIN_BYTES_DEFAULT, BLOB_PART_SEALED_MAX_BYTES, BlobLayout, blob_part_count,
+        derive_blob_keys, expected_sealed_len, open_blob_part, padded_len, seal_blob_part,
+        verify_blob_fetch_token,
+    };
+    use agentchat_protocol::{BlobId, BlobSecret};
+
+    let blob = BlobId::from_timestamp_and_random(NOW.0, [0x33; 10]);
+    let secret = BlobSecret::from_bytes([0x55; 32]);
+    let keys = derive_blob_keys(&secret, &blob);
+    assert!(verify_blob_fetch_token(
+        &keys.fetch_verifier,
+        &keys.fetch_token
+    ));
+    assert_eq!(BLOB_PART_PLAIN_BYTES_DEFAULT, 26_214_384);
+    assert_eq!(BLOB_PART_SEALED_MAX_BYTES, 26_214_400);
+
+    // 1. Single-part vector using the canonical 25 MiB chunk size (`T-163`) on a 19-byte payload
+    //    padded by Padmé to 20 bytes.
+    let plain_bytes = b"hello attachment v1";
+    let padded_size = padded_len(plain_bytes.len() as u64);
+    assert_eq!(padded_size, 20);
+    let mut padded_plain = plain_bytes.to_vec();
+    padded_plain.resize(padded_size as usize, 0);
+
+    let layout = BlobLayout {
+        blob: blob.clone(),
+        padded_size,
+        part_size: BLOB_PART_PLAIN_BYTES_DEFAULT,
+    };
+    assert_eq!(blob_part_count(&layout), 1);
+    assert_eq!(expected_sealed_len(&layout), Some(36));
+
+    let ct0 = seal_blob_part(&keys, &layout, 0, &padded_plain).unwrap();
+    assert_eq!(
+        open_blob_part(&keys, &layout, 0, &ct0).unwrap(),
+        padded_plain
+    );
+
+    // 2. Two-part STREAM vector (`part_size = 16`, `padded_size = 24`: part 0 non-final, part 1 final).
+    let layout2 = BlobLayout {
+        blob,
+        padded_size: 24,
+        part_size: 16,
+    };
+    assert_eq!(blob_part_count(&layout2), 2);
+    assert_eq!(expected_sealed_len(&layout2), Some(56));
+    let m0 = seal_blob_part(&keys, &layout2, 0, b"0123456789abcdef").unwrap();
+    let m1 = seal_blob_part(&keys, &layout2, 1, b"ghij\0\0\0\0").unwrap();
+    assert_eq!(
+        open_blob_part(&keys, &layout2, 0, &m0).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert_eq!(
+        open_blob_part(&keys, &layout2, 1, &m1).unwrap(),
+        b"ghij\0\0\0\0"
+    );
+
+    kat!(
+        "blob.id",
+        layout2.blob.as_str().to_string(),
+        "bl_01KC06GS006CSK6CSK6CSK6CSK"
+    );
+    kat!(
+        "blob.enc_key",
+        hex(&keys.enc_key),
+        "7ac6a51dd45f1c422377c034df7b9b8115032ed8bd99744a8399fdded921d0eb"
+    );
+    kat!(
+        "blob.fetch_token",
+        hex(&keys.fetch_token),
+        "973afbe62716df010a2d3cd5240bf5a1928cc20e51ffe168bb3610b2faa5fecd"
+    );
+    kat!(
+        "blob.fetch_verifier",
+        hex(&keys.fetch_verifier),
+        "9dd4af9e313ca3245ab170ca78f73980af60658a8e9d4046a08cccad8bc6341a"
+    );
+    kat!(
+        "blob.nonce_prefix",
+        hex(&keys.nonce_prefix),
+        "e398eb4158f43087ceaf1870bc39aa4302470a"
+    );
+    kat!(
+        "blob.single.ct0",
+        hex(&ct0),
+        "1d5e8bf119a863a422b74d714d8975690dd64bee10d52d989fb6b43bc22b963525ff7be9"
+    );
+    kat!(
+        "blob.multi.ct0",
+        hex(&m0),
+        "32f93a7ebe8d930b5662cee2802d3e8d79aea48641c787adaddd14e952743d1d"
+    );
+    kat!(
+        "blob.multi.ct1",
+        hex(&m1),
+        "4050dd5d7e2d9c62be2fe41ba6ea06c27c5c47a6905cec01"
+    );
+}

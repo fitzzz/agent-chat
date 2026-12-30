@@ -200,6 +200,12 @@
             }
           ]
         },
+        "attachments": {
+          "items": {
+            "$ref": "#/$defs/AttachmentSummaryView"
+          },
+          "type": "array"
+        },
         "choices": {
           "items": {
             "$ref": "#/$defs/ActionButton"
@@ -277,6 +283,81 @@
       "required": [
         "waiting",
         "empty_message"
+      ],
+      "type": "object"
+    },
+    "AttachmentKind": {
+      "description": "Coarse media category for an E2EE attachment (advisory on wire; receiver re-derives from\ndecrypted bytes). Hand-written lenient `Deserialize` maps unknown future tokens to `Other`.",
+      "enum": [
+        "text",
+        "image",
+        "pdf",
+        "audio",
+        "video",
+        "office",
+        "other"
+      ],
+      "type": "string"
+    },
+    "AttachmentSummaryView": {
+      "description": "Compact attachment chip displayed on an [`ApprovalCard`] (ICR ATTACH-001).",
+      "properties": {
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chips": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dims": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "mime",
+        "size_bytes"
       ],
       "type": "object"
     },

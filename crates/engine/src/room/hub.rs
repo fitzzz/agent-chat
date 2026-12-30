@@ -387,6 +387,7 @@ impl Engine {
                     auto_paused_notice: false,
                     private: None,
                 }),
+                attachments: Vec::new(),
             }),
         };
         if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false).await {
@@ -786,6 +787,7 @@ impl Engine {
                     auto_paused_notice: false,
                     private: None,
                 }),
+                attachments: Vec::new(),
             }),
         };
         if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
@@ -997,6 +999,7 @@ impl Engine {
                 refs: req.refs.clone(),
                 turn_budget: req.turn_budget,
                 room: req_room,
+                attachments: Vec::new(),
             }),
         };
 
@@ -1294,6 +1297,7 @@ impl Engine {
                         refs: spec.refs.to_vec(),
                         turn_budget: None,
                         room: None,
+                        attachments: Vec::new(),
                     }),
                 };
                 match self
@@ -1410,6 +1414,7 @@ impl Engine {
                         auto_paused_notice: false,
                         private: None,
                     }),
+                    attachments: Vec::new(),
                 }),
             };
             match Box::pin(self.send_body(&target_device, send_grant, body, false)).await {
@@ -1564,6 +1569,7 @@ impl Engine {
                         auto_paused_notice: true, // `T-15`: intercepted pre-policy/pre-hold/pre-G9!
                         private: None,
                     }),
+                    attachments: Vec::new(),
                 }),
             };
             let _ = self
@@ -1824,6 +1830,7 @@ impl Engine {
                     participants: spec.participants,
                     reply_expected: Some(false),
                     private: false,
+                    attachments: Vec::new(),
                 },
                 is_note: false,
                 human_only: true,
@@ -1905,6 +1912,7 @@ impl Engine {
                             participants: spec.participants,
                             reply_expected: Some(false),
                             private: false,
+                            attachments: Vec::new(),
                         },
                         is_note: false,
                         human_only: true,
@@ -2009,6 +2017,7 @@ impl Engine {
                     participants: spec.participants,
                     reply_expected: Some(reply_expected),
                     private: is_private,
+                    attachments: Vec::new(),
                 },
                 is_note: false,
                 human_only: false,
@@ -2550,6 +2559,7 @@ impl Engine {
                 refs: reply.refs.clone(),
                 provenance: reply.provenance.clone(),
                 author: Some(bridge.target_author.clone()),
+                attachments: Vec::new(),
             }),
         };
         let bridged_envelope = match self
@@ -2780,6 +2790,7 @@ impl Engine {
                     auto_paused_notice: false,
                     private: None,
                 }),
+                attachments: Vec::new(),
             }),
         };
         if self

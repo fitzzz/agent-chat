@@ -108,6 +108,7 @@ fn ask_params(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: vec![],
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -339,6 +340,7 @@ async fn parked_sep2663_ask_ticket_survives_daemon_restart_via_rebuilt_outbound_
                 ticket: inbox_res.items[0].ticket.clone(),
                 text: "99.95% uptime SLA.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -434,6 +436,7 @@ async fn queued_live_question_survives_restart_and_triggers_confinement_on_relea
                 ticket: tk,
                 text: "Yes, write-through invalidation runs synchronously.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -955,6 +958,7 @@ async fn reply_completed_before_restart_survives_for_reconnecting_ask_waiter() {
                 ticket: inbox_res.items[0].ticket.clone(),
                 text: "All green before restart.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1246,6 +1250,7 @@ async fn two_queued_live_questions_survive_restart_and_terminal_live_entry_is_dr
                 ticket: tk1.clone(),
                 text: "Answer one.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1398,6 +1403,7 @@ async fn an_answer_being_read_by_another_connection_is_named() {
                 ticket,
                 text: "Yes.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

@@ -1,0 +1,24 @@
+{
+  "$defs": {
+    "DeviceId": {
+      "description": "Device identifier (`dv_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Legacy `device.confirm_own` params (retained for `v0.117`/`v0.121` IPC compatibility;\nactive devices signed into your account are trusted automatically).",
+  "properties": {
+    "device": {
+      "$ref": "#/$defs/DeviceId"
+    },
+    "safety_number": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "device",
+    "safety_number"
+  ],
+  "title": "DeviceConfirmOwnParams",
+  "type": "object"
+}

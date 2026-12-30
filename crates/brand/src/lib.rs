@@ -22,7 +22,9 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// Epoch 7: clarifies `share_session` tool schema (`mode` stays optional with flat `enum` listing
 /// default Auto-reply `live_read_only` first and explicit omit-by-default guidance) and updates
 /// `INSTRUCTIONS_*` so agents default to Auto-reply and always include the returned `share_url`.
-pub const SHIM_EPOCH: u32 = 7;
+/// Epoch 8 (ICR ATTACH-001): adds push-only E2EE attachments (`CAP_ATTACHMENTS_V1`), optional
+/// `attachments` on `ask`/`reply`, and on-demand `read_attachment` tool support.
+pub const SHIM_EPOCH: u32 = 8;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;

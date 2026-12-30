@@ -243,6 +243,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -596,6 +597,7 @@ async fn everyone_broadcast_reply_becomes_post_and_author_aware_repeat_digest() 
                 ticket: k_item.ticket.clone(),
                 text: "1) Stripe webhook retries, 2) CRM sync.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -715,6 +717,7 @@ async fn member_to_member_bridged_ticket_and_bystander_single_wake() {
                 ticket: lum_item.ticket.clone(),
                 text: "Exponential backoff up to 24h with idempotency_key.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -793,6 +796,7 @@ async fn strict_resolver_verified_compound_csv_subset_and_ambiguity_errors() {
                 ticket: kb_batch.items[0].ticket.clone(),
                 text: "Every 15 minutes.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1474,6 +1478,7 @@ async fn hub_restart_mid_bridge_completes_reply_and_wakes_bystanders() {
                 ticket: lum_batch.items[0].ticket.clone(),
                 text: "Yes, bridge survived restart!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1696,6 +1701,7 @@ async fn legacy_guest_prefix_and_legacy_own_device_isolation() {
                 ticket: lum_batch.items[0].ticket.clone(),
                 text: "Reply from legacy Lum!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2231,6 +2237,7 @@ async fn t01_forged_member_author_rejected_and_unauthenticated_1to1_room_strippe
                 auto_paused_notice: false,
                 private: None,
             }),
+            attachments: Vec::new(),
         }),
     };
     let hdr = EnvelopeHeader {
@@ -2333,6 +2340,7 @@ async fn t01_forged_member_author_rejected_and_unauthenticated_1to1_room_strippe
                 auto_paused_notice: false,
                 private: None,
             }),
+            attachments: Vec::new(),
         }),
     };
     let spoof_hdr = EnvelopeHeader {
@@ -2524,6 +2532,7 @@ async fn t04_t08_non_live_host_invariant_i3_hub_transit_decoupling_and_per_membe
                 ticket: lum_got.items[0].ticket.clone(),
                 text: "Yes, hub transit is decoupled!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3088,6 +3097,7 @@ async fn t10_t11_t18_per_member_isolation_local_pair_reply_optional_and_connect_
                 ticket: ep2_ticket,
                 text: "Reply via local-pair reply_optional_group!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3270,6 +3280,7 @@ async fn fitz_1a_group_room_workspace_actions_tripwires_dlp_catchup_and_clamps()
                 ticket: lum_ticket.clone(),
                 text: format!("Here is the key: {secret_val}"),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3992,6 +4003,7 @@ async fn shared_daemon_multiple_bots_join_one_group_with_isolated_routing_privat
                 ticket: lead_item.ticket.clone(),
                 text: "Lead bot private reply".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4073,6 +4085,7 @@ async fn shared_daemon_multiple_bots_join_one_group_with_isolated_routing_privat
                 ticket: lead_sib_item.ticket.clone(),
                 text: "Sibling bot DM reply".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4360,6 +4373,7 @@ fn verify_shared_daemon_directed_slug_post<'a>(
                     ticket: lead_dir.ticket.clone(),
                     text: "Lead public directed answer".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -5677,6 +5691,7 @@ async fn unicode_emoji_and_angle_bracket_room_titles_preserve_human_ui_and_strip
                 ticket: msg1.ticket.clone(),
                 text: "ack 1".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

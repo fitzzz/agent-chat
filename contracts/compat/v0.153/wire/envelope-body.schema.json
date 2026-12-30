@@ -1,0 +1,1092 @@
+{
+  "$defs": {
+    "AnsweredBy": {
+      "enum": [
+        "shared_context",
+        "side_helper",
+        "live_session",
+        "human"
+      ],
+      "type": "string"
+    },
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"Auto-reply\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
+    },
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "CipherSuite": {
+      "enum": [
+        "x25519-hkdfsha256-chacha20poly1305",
+        "xwing-sha256-chacha20poly1305"
+      ],
+      "type": "string"
+    },
+    "ContentRef": {
+      "oneOf": [
+        {
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "lines": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "remote_hash": {
+              "type": "string"
+            },
+            "type": {
+              "const": "repo_path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "remote_hash",
+            "commit",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/NoteId"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "const": "note",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Control": {
+      "oneOf": [
+        {
+          "properties": {
+            "control": {
+              "const": "receipt",
+              "type": "string"
+            },
+            "of": {
+              "$ref": "#/$defs/EnvelopeId"
+            }
+          },
+          "required": [
+            "control",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "const": "share_redeem",
+              "type": "string"
+            },
+            "device_keys": {
+              "$ref": "#/$defs/DevicePublicKeys"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "device_keys",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "caps": {
+              "description": "Additive owner-advertised wire capabilities (e.g. `[\"room_v1\", \"ttl_7d_v1\", \"room_history_v1\"]`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "control": {
+              "const": "share_accept",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "passive_wake": {
+              "description": "The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "grant",
+            "session",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "const": "grant_revoked",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            }
+          },
+          "required": [
+            "control",
+            "grant"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Grantee -> owner: pairs the grantee's own local shared session with the owner's grant so\nboth sides can initiate requests over ONE `GrantId` (bidirectional tunnel, AUTO-LIVE-001).",
+          "properties": {
+            "caps": {
+              "description": "Negotiated peer-daemon capabilities (e.g. `[\"room_v1\"]`, ICR GROUP-CHAT-001).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "control": {
+              "const": "session_connect",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "grantee_device_name": {
+              "type": "string"
+            },
+            "grantee_runs_in": {
+              "type": "string"
+            },
+            "grantee_session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "grantee_session_title": {
+              "type": "string"
+            },
+            "passive_wake": {
+              "description": "The grantee's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "grant",
+            "grantee_session",
+            "grantee_device_name",
+            "grantee_session_title",
+            "grantee_runs_in",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Either side: tears down a paired session route without revoking the whole grant.",
+          "properties": {
+            "control": {
+              "const": "session_disconnect",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Host hub -> room_v1-capable guest: authoritative group-chat roster snapshot\n(ICR GROUP-CHAT-001). Sent ONLY to peers advertising `\"room_v1\"` in `SessionConnect.caps`.",
+          "properties": {
+            "caps": {
+              "description": "Host-advertised peer capabilities (e.g. `[\"room_v1\", \"ttl_7d_v1\", \"room_history_v1\"]`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "control": {
+              "const": "room_state",
+              "type": "string"
+            },
+            "epoch": {
+              "description": "Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "latest_history_seq": {
+              "description": "Latest monotonic room history sequence recorded by the host hub (ICR ROOM-HISTORY-001).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "members": {
+              "items": {
+                "$ref": "#/$defs/RoomMember"
+              },
+              "type": "array"
+            },
+            "rev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "rev",
+            "title",
+            "members"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Guest -> host hub: request missed encrypted room history after `after_seq`\n(ICR ROOM-HISTORY-001). Sent ONLY when both peers advertised `\"room_history_v1\"`.",
+          "properties": {
+            "after_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "control": {
+              "const": "room_history_request",
+              "type": "string"
+            },
+            "epoch": {
+              "description": "Additive room incarnation epoch binding (0 for legacy peers).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "limit": {
+              "default": 0,
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "after_seq"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Host hub -> guest: bounded chronological replay of missed room history\n(ICR ROOM-HISTORY-001). Sent ONLY when the member advertised `\"room_history_v1\"`.",
+          "properties": {
+            "control": {
+              "const": "room_history_replay",
+              "type": "string"
+            },
+            "entries": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomHistoryEntry"
+              },
+              "type": "array"
+            },
+            "epoch": {
+              "description": "Additive room incarnation epoch binding (0 for legacy peers).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "from_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "to_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "from_seq",
+            "to_seq"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Guest -> host hub: the guest's local agent session for this membership stopped\nunexpectedly (`connected == false`) or came back (`connected == true`), without leaving\nthe group (ICR ROOM-PRESENCE-001). Sent ONLY when the host advertised\n`\"room_presence_v1\"`.",
+          "properties": {
+            "connected": {
+              "type": "boolean"
+            },
+            "control": {
+              "const": "room_presence",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "connected"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner -> upgraded peer: announces owner wire capabilities on 1:1 / 2-party shares\nwhere `Control::RoomState` is not emitted (ICR ROOM-HISTORY-001). Strictly capability-gated:\nNEVER emitted unless the peer advertised `\"ttl_7d_v1\"`.",
+          "properties": {
+            "caps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "control": {
+              "const": "peer_caps",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "passive_wake": {
+              "description": "The owner's session does not wake automatically (see [`RoomMember::passive_wake`]).",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "control",
+            "grant"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DeviceId": {
+      "description": "Device identifier (`dv_<ULID>`).",
+      "type": "string"
+    },
+    "DevicePublicKeys": {
+      "properties": {
+        "agree": {
+          "$ref": "#/$defs/B64"
+        },
+        "kem_cert_sig": {
+          "$ref": "#/$defs/B64"
+        },
+        "kem_key_id": {
+          "$ref": "#/$defs/KemKeyId"
+        },
+        "kem_not_after": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "sign": {
+          "$ref": "#/$defs/B64"
+        },
+        "suite": {
+          "$ref": "#/$defs/CipherSuite"
+        }
+      },
+      "required": [
+        "sign",
+        "kem_key_id",
+        "agree",
+        "suite",
+        "kem_cert_sig",
+        "kem_not_after"
+      ],
+      "type": "object"
+    },
+    "EnvelopeId": {
+      "description": "Wire envelope identifier (`env_<ULID>`).",
+      "type": "string"
+    },
+    "GrantId": {
+      "description": "Peer grant identifier (`gr_<ULID>`).",
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "KemKeyId": {
+      "description": "Rotatable HPKE KEM key identifier (`kem_<ULID>`).",
+      "type": "string"
+    },
+    "NoteId": {
+      "description": "Published shared note identifier (`nt_<ULID>`).",
+      "type": "string"
+    },
+    "ParticipantId": {
+      "description": "Participant identifier (`pt_<ULID>`).",
+      "type": "string"
+    },
+    "Provenance": {
+      "properties": {
+        "answered_by": {
+          "$ref": "#/$defs/AnsweredBy"
+        },
+        "as_of": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "binding_generation": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnsweringMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_owner": {
+          "type": "boolean"
+        },
+        "redactions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "answered_by",
+        "as_of",
+        "needs_owner",
+        "redactions",
+        "binding_generation"
+      ],
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Deliberately coarse to eliminate existence oracles.",
+      "enum": [
+        "policy_denied",
+        "not_authorized",
+        "rate_limited",
+        "expired",
+        "unavailable",
+        "held_for_owner",
+        "too_large",
+        "unsupported_version"
+      ],
+      "type": "string"
+    },
+    "Reply": {
+      "properties": {
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoomAuthor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present ONLY on hub-bridged group replies (ICR GROUP-CHAT-001)."
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "Request": {
+      "properties": {
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        },
+        "room": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoomTag"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Additive group-chat tag (ICR GROUP-CHAT-001). Absent on 1:1 messages."
+        },
+        "text": {
+          "type": "string"
+        },
+        "turn_budget": {
+          "description": "Optional human-stated turn budget for this thread (\"you have up to 15 turns\"), clamped\nby the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "intent",
+        "text"
+      ],
+      "type": "object"
+    },
+    "RoomAuthor": {
+      "description": "Daemon-attested speaker identity stamped ONLY by the host hub on relayed group messages\n(ICR GROUP-CHAT-001). Recipients never trust relayed content above `PeerOrigin::Peer`.",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "session_title": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "participant",
+        "device",
+        "display_name"
+      ],
+      "type": "object"
+    },
+    "RoomHistoryEntry": {
+      "description": "One chronological room message recorded by the host hub for encrypted catch-up replay\n(ICR ROOM-HISTORY-001).",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/RoomAuthor"
+        },
+        "envelope_id": {
+          "$ref": "#/$defs/EnvelopeId"
+        },
+        "reply_expected": {
+          "default": false,
+          "type": "boolean"
+        },
+        "sent_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "to": {
+          "items": {
+            "$ref": "#/$defs/ParticipantId"
+          },
+          "type": "array"
+        },
+        "to_sessions": {
+          "description": "Additive exact target sessions for sibling-session addressee disambiguation (`ROOM-HISTORY-001`).",
+          "items": {
+            "$ref": "#/$defs/SharedSessionId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "seq",
+        "envelope_id",
+        "sent_at",
+        "thread",
+        "author",
+        "text"
+      ],
+      "type": "object"
+    },
+    "RoomMember": {
+      "description": "One connected member inside a `Control::RoomState` roster broadcast (ICR GROUP-CHAT-001).",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "device_name": {
+          "default": "",
+          "type": "string"
+        },
+        "disconnected": {
+          "description": "The member's local agent session stopped unexpectedly (crash, harness or host restart):\nthey stay in the group, are shown as disconnected (never as connected), and catch up on\nmissed messages when their session returns (ICR ROOM-PRESENCE-001).",
+          "type": "boolean"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "host": {
+          "default": false,
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "passive_wake": {
+          "description": "`true` iff this member's session does not wake automatically and reads messages only on\nits next turn. Absent for every session that wakes, and from daemons that predate it.",
+          "type": "boolean"
+        },
+        "private_capable": {
+          "description": "`true` iff this member's daemon advertised `CAP_ROOM_PRIVATE_V1` (ICR ROOM-PRIVATE-001).",
+          "type": "boolean"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Globally unique session ID for this member (host's session or guest's paired session)."
+        },
+        "session_title": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "participant",
+        "device",
+        "display_name"
+      ],
+      "type": "object"
+    },
+    "RoomPrivate": {
+      "description": "Counterpart session binding for a private 1-member group message (ICR ROOM-PRIVATE-001).\n\n- Guest to hub: `peer` is the recipient member's session (`RoomTag.session` for the host).\n- Hub to recipient: `peer` is the sender member's session (`RoomTag.session` when the host\n  sent it).",
+      "properties": {
+        "peer": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "peer"
+      ],
+      "type": "object"
+    },
+    "RoomTag": {
+      "description": "Additive group-chat metadata carried inside an encrypted `Request` (ICR GROUP-CHAT-001).",
+      "properties": {
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoomAuthor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present ONLY on hub-relayed messages; absent means `header.from` is the author."
+        },
+        "auto": {
+          "default": false,
+          "description": "Daemon-set flag: `true` iff posted during a peer-triggered confined turn (hub breaker).",
+          "type": "boolean"
+        },
+        "auto_paused_notice": {
+          "description": "`true` iff this envelope carries the hub's auto-streak pause notice (intercepted pre-policy\non `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).",
+          "type": "boolean"
+        },
+        "in_reply_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional parent ticket when a member answers a reply-optional group post via `reply`."
+        },
+        "private": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoomPrivate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present ONLY on private 1-member group messages (ICR ROOM-PRIVATE-001): nobody but the\nsender and `private.peer` may ever receive the message, its reply, or its failure."
+        },
+        "quiet": {
+          "default": false,
+          "description": "`true` = quiet ride-along (store in inbox in order without ringing until next wake).",
+          "type": "boolean"
+        },
+        "reply_expected": {
+          "default": false,
+          "description": "`true` iff this recipient owes a `reply` on this ticket; `false` = optional (`Cooling`).",
+          "type": "boolean"
+        },
+        "seq": {
+          "default": 0,
+          "description": "Hub-assigned monotonic sequence number (`0` on guest -> hub posts).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId",
+          "description": "Host's shared session identifier (canonical room anchor)."
+        },
+        "to": {
+          "description": "Addressed member participants (empty = everyone in the group chat).",
+          "items": {
+            "$ref": "#/$defs/ParticipantId"
+          },
+          "type": "array"
+        },
+        "to_sessions": {
+          "description": "Exact addressed member session IDs (disambiguates multi-device and same-PC siblings).",
+          "items": {
+            "$ref": "#/$defs/SharedSessionId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "ShareId": {
+      "description": "Share link identifier (`sh_<ULID>`).",
+      "type": "string"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    },
+    "StatusUpdate": {
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "TaskState": {
+      "enum": [
+        "submitted",
+        "working",
+        "input_required",
+        "auth_required",
+        "completed",
+        "rejected",
+        "canceled",
+        "failed",
+        "delivery_uncertain"
+      ],
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Plaintext payload (A2A v1.0 aligned). Exists ONLY on the two endpoint devices.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Request",
+      "properties": {
+        "kind": {
+          "const": "request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Reply",
+      "properties": {
+        "kind": {
+          "const": "reply",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/StatusUpdate",
+      "properties": {
+        "kind": {
+          "const": "status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Control",
+      "properties": {
+        "kind": {
+          "const": "control",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "binding_generation": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hops": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "seq": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "task": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "thread": {
+      "$ref": "#/$defs/ThreadId"
+    }
+  },
+  "required": [
+    "thread",
+    "task",
+    "seq",
+    "hops",
+    "binding_generation"
+  ],
+  "title": "EnvelopeBody",
+  "type": "object"
+}

@@ -661,6 +661,7 @@ dependencies = [
 name = "agentchat-scanner"
 version = "0.1.0"
 dependencies = [
+ "agentchat-protocol",
  "aho-corasick",
  "base64 0.23.1",
  "globset",

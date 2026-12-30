@@ -304,6 +304,7 @@ impl Engine {
                 to_sessions: spec.to_sessions,
                 reply_expected: spec.reply_expected,
                 text,
+                attachments: Vec::new(),
             });
             while q.len() > max_entries {
                 q.pop_front();
@@ -1089,6 +1090,7 @@ impl Engine {
             participants,
             reply_expected: Some(false),
             private: false,
+            attachments: Vec::new(),
         };
 
         let entry = InboxEntry {

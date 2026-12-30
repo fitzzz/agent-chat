@@ -832,6 +832,7 @@ impl Directory for FakeDirectory {
             max_envelope_bytes: 262_144,
             mailbox_ttl_s,
             server_origins,
+            blobs: None,
         })
     }
 
@@ -2089,6 +2090,7 @@ mod tests {
                     sources: Vec::new(),
                 },
                 author: None,
+                attachments: Vec::new(),
             }),
         };
         let sealed = seal_envelope(
@@ -2230,6 +2232,7 @@ mod tests {
                 refs: Vec::new(),
                 turn_budget: None,
                 room: None,
+                attachments: Vec::new(),
             }),
         };
         let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();

@@ -21,6 +21,10 @@
     "GroupMemberSummary": {
       "description": "One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).",
       "properties": {
+        "attachments_capable": {
+          "description": "`true` iff this member's daemon advertised `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).",
+          "type": "boolean"
+        },
         "device": {
           "type": [
             "string",

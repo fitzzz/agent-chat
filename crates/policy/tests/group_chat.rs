@@ -38,6 +38,7 @@ fn sample_member(seed: u8, host: bool) -> RoomMember {
         disconnected: false,
         private_capable: false,
         passive_wake: false,
+        attachments_capable: false,
     }
 }
 
@@ -155,6 +156,7 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         refs: Vec::new(),
         turn_budget: None,
         room: Some(tag.clone()),
+        attachments: Vec::new(),
     }));
     let mut ctx = Ctx::new(&w);
     let grant = ctx.grant.as_mut().unwrap();
@@ -194,6 +196,7 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         refs: Vec::new(),
         turn_budget: None,
         room: Some(tag.clone()),
+        attachments: Vec::new(),
     }));
     match evaluate_inbound(&w.open(&handoff_req), &handoff_req, &ctx.ctx()) {
         InboundVerdict::Hold(held) => {
@@ -209,6 +212,7 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         refs: Vec::new(),
         turn_budget: None,
         room: Some(tag.clone()),
+        attachments: Vec::new(),
     }));
     match evaluate_inbound(&w.open(&ask_req), &ask_req, &ctx.ctx()) {
         InboundVerdict::Deliver(delivery) => {
@@ -223,6 +227,7 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         refs: Vec::new(),
         turn_budget: None,
         room: Some(tag),
+        attachments: Vec::new(),
     }));
     match evaluate_inbound(&w.open(&tripwired_ask), &tripwired_ask, &ctx.ctx()) {
         InboundVerdict::Deliver(delivery) => {
@@ -372,6 +377,7 @@ fn evaluate_outbound_redacts_secrets_in_room_state_and_author_titles() {
             auto_paused_notice: false,
             private: None,
         }),
+        attachments: Vec::new(),
     }));
     match evaluate_outbound(req_body, &ctx, &scanner) {
         OutboundVerdict::SendRedacted { message, removed } => {
@@ -407,6 +413,7 @@ fn rebind_room_local_delivery_rebinds_task_and_projects_reply_into_request() {
             sources: Vec::new(),
         },
         author: None,
+        attachments: Vec::new(),
     }));
     let mut ctx = Ctx::new(&w);
     ctx.matching_open_ticket = true;
@@ -509,6 +516,7 @@ fn room_history_controls_validate_inbound_and_outbound_dlp() {
         to_sessions: Vec::new(),
         reply_expected: false,
         text: text.to_string(),
+        attachments: Vec::new(),
     };
 
     // 2. RoomHistoryReplay accepts valid monotonic entries and mints Law-L6 catch-up doorbell + delivery (`F-01`, `F-06`).
@@ -767,6 +775,7 @@ fn room_request(intent: Intent, room: RoomTag) -> agentchat_protocol::EnvelopeBo
         refs: Vec::new(),
         turn_budget: None,
         room: Some(room),
+        attachments: Vec::new(),
     }))
 }
 

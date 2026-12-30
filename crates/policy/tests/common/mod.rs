@@ -114,6 +114,7 @@ pub fn request(intent: Intent, text: &str) -> EnvelopeBody {
         refs: Vec::new(),
         turn_budget: None,
         room: None,
+        attachments: Vec::new(),
     }))
 }
 
@@ -124,6 +125,7 @@ pub fn request_with_refs(intent: Intent, text: &str, refs: Vec<ContentRef>) -> E
         refs,
         turn_budget: None,
         room: None,
+        attachments: Vec::new(),
     }))
 }
 
@@ -141,6 +143,7 @@ pub fn reply(text: &str) -> EnvelopeBody {
             sources: Vec::new(),
         },
         author: None,
+        attachments: Vec::new(),
     }))
 }
 

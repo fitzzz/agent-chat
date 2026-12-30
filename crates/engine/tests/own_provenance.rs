@@ -222,6 +222,7 @@ fn ask_params(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -336,6 +337,7 @@ async fn own_account_device_trusted_automatically_and_revocation_downgrades_at_r
                 ticket: res_own.items[0].ticket.clone(),
                 text: "All green".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -601,6 +603,7 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
                 ticket: item_b.ticket.clone(),
                 text: "v2.4".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -739,6 +742,7 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
             refs: vec![],
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let mut rng = EntropyRng(entropy.as_ref());
@@ -891,6 +895,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
                     ticket: ticket.clone(),
                     text: "Skipped edit".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await,
@@ -926,6 +931,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
                 ticket: ticket.clone(),
                 text: "Updated src/lib.rs after user approval.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -948,6 +954,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
                     ticket,
                     text: "Duplicate".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await,
@@ -974,6 +981,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await

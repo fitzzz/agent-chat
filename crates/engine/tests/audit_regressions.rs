@@ -199,6 +199,7 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -237,6 +238,7 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
                 ticket,
                 text: "Yes, survived restart!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -279,6 +281,7 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -384,6 +387,7 @@ async fn es08_batched_inbox_fits_within_ipc_frame_limit() {
                     refs: vec![],
                     wait_s: Some(0),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -527,6 +531,7 @@ async fn es09_es10_loopback_last_turn_budget_and_restart_persistence() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: Some(1),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -560,6 +565,7 @@ async fn es09_es10_loopback_last_turn_budget_and_restart_persistence() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -615,6 +621,7 @@ async fn es11_delivered_inform_completes_outbound_ticket() {
                 refs: vec![],
                 wait_s: Some(2),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -846,6 +853,7 @@ async fn es24_revoke_purges_unread_approved_live_request() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -990,6 +998,7 @@ async fn es30_marker_write_failure_holds_instead_of_releasing_content() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1058,6 +1067,7 @@ async fn es31_es32_es33_es43_es44_es57_action_hold_lifecycle() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1147,6 +1157,7 @@ async fn es31_es32_es33_es43_es44_es57_action_hold_lifecycle() {
                 ticket,
                 text: "premature".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1261,6 +1272,7 @@ async fn es35_outbound_ticket_hydrated_on_restart() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1300,6 +1312,7 @@ async fn es36_es63_notice_ticket_wait_omits_provenance_and_retains_inbox_reply()
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1405,6 +1418,7 @@ async fn es40_unbound_mcp_ask_and_connect_rejected() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1454,6 +1468,7 @@ async fn es41_default_listener_wakes_on_terminal_status_notice() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1529,6 +1544,7 @@ async fn es45_concurrent_replies_only_send_once() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1569,6 +1585,7 @@ async fn es45_concurrent_replies_only_send_once() {
                 ticket: ticket.clone(),
                 text: "reply 1".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         ),
         alice.engine.reply(
@@ -1577,6 +1594,7 @@ async fn es45_concurrent_replies_only_send_once() {
                 ticket,
                 text: "reply 2".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         ),
     );
@@ -1650,6 +1668,7 @@ async fn es51_explicit_id_beats_matching_title_and_ambiguous_name_rejected() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1691,6 +1710,7 @@ async fn es51_explicit_id_beats_matching_title_and_ambiguous_name_rejected() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1776,6 +1796,7 @@ async fn es73_optional_target_none_routes_via_grant_session() {
             refs: vec![],
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let hdr = agentchat_protocol::EnvelopeHeader {

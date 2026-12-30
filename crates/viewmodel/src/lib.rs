@@ -7,7 +7,9 @@
 //! `ViewSnapshot` and emit `ViewIntent` / HMAC-bound `ActionToken`.
 
 use agentchat_policy::{HoldReason, OwnerDecision};
-use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
+use agentchat_protocol::{
+    ActionPolicy, AnsweringMode, AttachmentKind, HoldId, Intent, SharedSessionId, Timestamp,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -114,6 +116,23 @@ pub struct ActiveTurnBanner {
     pub started_at: Timestamp,
 }
 
+/// Compact attachment chip displayed on an [`ApprovalCard`] (ICR ATTACH-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentSummaryView {
+    pub id: String,
+    pub name: String,
+    pub kind: AttachmentKind,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ApprovalCard {
     pub hold: HoldId,
@@ -133,6 +152,8 @@ pub struct ApprovalCard {
     pub peer_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_request: Option<ActionRequestView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentSummaryView>,
 }
 
 #[allow(

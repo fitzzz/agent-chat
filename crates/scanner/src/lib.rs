@@ -21,6 +21,7 @@
 
 mod entropy;
 mod exact;
+pub mod media;
 mod pack;
 mod paths;
 
@@ -33,6 +34,10 @@ use thiserror::Error;
 
 pub use entropy::{high_entropy_spans, shannon_entropy};
 pub use exact::{DotenvEntry, Encoding, is_secret_env_name, parse_dotenv};
+pub use media::{
+    BlockedMediaReason, DEFAULT_BLOCK_OFFICE_MACROS, PdfFlags, Sniffed, ViewExt, image_dims,
+    scan_pdf_flags, sniff_bytes, sniff_bytes_with_policy,
+};
 pub use pack::{PatternHit, PatternPack, PatternRule};
 pub use paths::{DEFAULT_DENY_GLOBS, PathCandidate, PathDenied};
 

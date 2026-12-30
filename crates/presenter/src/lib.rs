@@ -17,9 +17,9 @@ use agentchat_policy::OwnerDecision;
 use agentchat_protocol::Intent;
 use agentchat_viewmodel::{
     ActionButton, ActionRequestView, ActionStyle, ActionToken, ActiveTurnBanner, ActivityItem,
-    ActivityView, ApprovalCard, ApprovalsView, ConnectionState, DomainEvent, RiskChip, Screen,
-    ScreenState, SessionRow, SessionsView, SettingRequestBanner, SetupView, SharedState, Tone,
-    TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
+    ActivityView, ApprovalCard, ApprovalsView, AttachmentSummaryView, ConnectionState, DomainEvent,
+    RiskChip, Screen, ScreenState, SessionRow, SessionsView, SettingRequestBanner, SetupView,
+    SharedState, Tone, TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
 };
 
 use crate::copy::{
@@ -325,6 +325,11 @@ impl Presenter {
                     .map(|d| humane_label(d, ""))
                     .filter(|d| !d.is_empty());
                 out.action_request = card.action_request.as_ref().map(humane_action_request);
+                out.attachments = card
+                    .attachments
+                    .iter()
+                    .map(humane_attachment_view)
+                    .collect();
                 out.risk_chips = merge_chips(
                     &card.risk_chips,
                     derived_risk_chips(card.why_held, card.intent, card.from_verified),
@@ -662,6 +667,30 @@ fn humane_action_request(view: &ActionRequestView) -> ActionRequestView {
     }
 }
 
+fn humane_attachment_view(att: &AttachmentSummaryView) -> AttachmentSummaryView {
+    AttachmentSummaryView {
+        id: att.id.clone(),
+        name: agentchat_policy::SafeFileName::new(&att.name)
+            .as_str()
+            .to_string(),
+        kind: att.kind,
+        mime: truncate_plain(&att.mime),
+        size_bytes: att.size_bytes,
+        dims: att.dims,
+        caption: att
+            .caption
+            .as_deref()
+            .map(truncate_plain)
+            .filter(|c| !c.is_empty()),
+        chips: att
+            .chips
+            .iter()
+            .map(|c| humane_label(c, ""))
+            .filter(|c| !c.is_empty())
+            .collect(),
+    }
+}
+
 /// Paths and command previews are quoted data: controls stripped and length capped, but never
 /// scrubbed of identifier-looking words (a file name is what the human must see).
 fn truncate_plain(raw: &str) -> String {
@@ -712,6 +741,7 @@ mod tests {
             received_at: Timestamp(1_765_000_000_000 + u64::from(n)),
             peer_device: None,
             action_request: None,
+            attachments: Vec::new(),
         }
     }
 

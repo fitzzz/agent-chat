@@ -10,6 +10,7 @@
 | Implementing connectors, SessionGraph, compat feeds, or hooks | [connectors.md](../architecture/connectors.md) |
 | ICRs or Ring 0/1 contracts and schemas | [contracts.md](../architecture/contracts.md) |
 | Daemon engine, IPC, live turns, or answering | [engine.md](../architecture/engine.md) |
+| Reviewing the ATTACH-001 push-only E2EE attachments ICR | [ATTACH-001.md](../architecture/icr/ATTACH-001.md) |
 | Reviewing the GROUP-CHAT-001 group chat and multi-agent threads ICR | [GROUP-CHAT-001.md](../architecture/icr/GROUP-CHAT-001.md) |
 | Reviewing the MSG-UNIFY-001 unified peer messaging and inform retirement ICR | [MSG-UNIFY-001.md](../architecture/icr/MSG-UNIFY-001.md) |
 | Platform crates, tray/notifications, installer, or local binaries | [platform.md](../architecture/platform.md) |

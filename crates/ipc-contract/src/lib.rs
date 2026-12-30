@@ -45,6 +45,7 @@ pub const CAP_ROOM_V1: &str = "room_v1";
 /// `inbox` read for a client that lacks this, so older shims are never locked out.
 pub const CAP_INBOX_DEFER_V1: &str = "inbox_defer_v1";
 pub use agentchat_protocol::{
+    AttachmentId, AttachmentKind, AttachmentOutboundPolicy, CAP_ATTACHMENTS_V1,
     CAP_ROOM_HISTORY_V1, CAP_ROOM_LARGE_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1,
     CAP_TTL_7D_V1,
 };
@@ -191,6 +192,20 @@ pub enum IpcMethod {
     DaemonPrepareRestart,
     #[serde(rename = "daemon.shutdown")]
     DaemonShutdown,
+    #[serde(rename = "mcp.read_attachment")]
+    McpReadAttachment,
+    #[serde(rename = "attachments.list")]
+    AttachmentsList,
+    #[serde(rename = "attachments.open")]
+    AttachmentsOpen,
+    #[serde(rename = "attachments.export")]
+    AttachmentsExport,
+    #[serde(rename = "attachments.remove")]
+    AttachmentsRemove,
+    #[serde(rename = "attachments.revoke")]
+    AttachmentsRevoke,
+    #[serde(rename = "account.set_attachment_policy")]
+    AccountSetAttachmentPolicy,
 }
 
 /// Pure Law L9 capability check matching PLAN.md §4.7.
@@ -268,6 +283,20 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             client,
             ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
         ),
+        IpcMethod::McpReadAttachment => matches!(client, ClientKind::McpShim | ClientKind::Cli),
+        IpcMethod::AttachmentsList => matches!(
+            client,
+            ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+        ),
+        IpcMethod::AttachmentsOpen
+        | IpcMethod::AttachmentsExport
+        | IpcMethod::AttachmentsRemove
+        | IpcMethod::AttachmentsRevoke
+        | IpcMethod::AccountSetAttachmentPolicy => match client {
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::McpShim | ClientKind::Hook => false,
+        },
     }
 }
 
@@ -613,6 +642,9 @@ pub struct GroupMemberSummary {
     /// its next turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passive_wake: bool,
+    /// `true` iff this member's daemon advertised `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachments_capable: bool,
 }
 
 /// Active group chat visible to the calling session (ICR GROUP-CHAT-001).
@@ -690,6 +722,250 @@ impl core::fmt::Debug for ShareSessionResult {
     }
 }
 
+/// One local file attachment input passed to `mcp.ask` or `mcp.reply` (ICR ATTACH-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentInput {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// Lifecycle state of a received attachment. Hand-written lenient `Deserialize` maps unknown
+/// future states to [`Self::Unavailable`] (Invariant U3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentState {
+    Ready,
+    Downloading,
+    Deferred,
+    Failed,
+    Expired,
+    Rejected,
+    #[default]
+    Unavailable,
+}
+
+impl AttachmentState {
+    #[must_use]
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Downloading => "downloading",
+            Self::Deferred => "deferred",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+            Self::Rejected => "rejected",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AttachmentState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "ready" => Self::Ready,
+            "downloading" => Self::Downloading,
+            "deferred" => Self::Deferred,
+            "failed" => Self::Failed,
+            "expired" => Self::Expired,
+            "rejected" => Self::Rejected,
+            _ => Self::Unavailable,
+        })
+    }
+}
+
+/// Lifecycle state of an outbound attachment send. Hand-written lenient `Deserialize` maps
+/// unknown future states to [`Self::Failed`] (Invariant U3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentSendState {
+    Uploading,
+    Sent,
+    Blocked,
+    #[default]
+    Failed,
+}
+
+impl<'de> Deserialize<'de> for AttachmentSendState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "uploading" => Self::Uploading,
+            "sent" => Self::Sent,
+            "blocked" => Self::Blocked,
+            _ => Self::Failed,
+        })
+    }
+}
+
+/// Compact receiver-attested summary of one received attachment surfaced over local IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentSummary {
+    pub id: AttachmentId,
+    pub name: String,
+    pub kind: AttachmentKind,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub state: AttachmentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<String>,
+}
+
+/// Compact status of one outbound attachment surfaced on `AskResult`, `ReplyResult`, and
+/// `TicketStatusResult`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SentAttachmentSummary {
+    pub id: AttachmentId,
+    pub name: String,
+    pub kind: AttachmentKind,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub state: AttachmentSendState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+}
+
+/// `read_attachment` MCP tool / `mcp.read_attachment` IPC params — ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReadAttachmentParams {
+    pub id: AttachmentId,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    #[serde(default)]
+    pub as_file: bool,
+}
+
+/// Result of `mcp.read_attachment`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReadAttachmentResult {
+    pub attachment: AttachmentSummary,
+    pub ticket: TaskId,
+    pub from_display: String,
+    #[serde(default)]
+    pub source: PeerOrigin,
+    /// Unframed sanitized UTF-8 page; framed ONCE locally by `agentchat-mcp` (Invariant U4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub next_offset: Option<u64>,
+    #[serde(default)]
+    pub eof: bool,
+    /// Daemon-made zero-peer-byte `0400` view path (zero image base64 bytes cross 1 MiB IPC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+/// `attachments.list` params (CLI / local human surfaces).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TaskId>,
+    #[serde(default)]
+    pub sent: bool,
+}
+
+/// One row returned by `attachments.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentListEntry {
+    pub attachment: AttachmentSummary,
+    pub ticket: TaskId,
+    pub from_display: String,
+    pub received_at: Timestamp,
+    #[serde(default)]
+    pub outbound: bool,
+}
+
+/// Result of `attachments.list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsListResult {
+    #[serde(default)]
+    pub items: Vec<AttachmentListEntry>,
+}
+
+/// `attachments.open` params (local human TTY / GUI surfaces only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsOpenParams {
+    pub id: AttachmentId,
+}
+
+/// Result of `attachments.open`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsOpenResult {
+    pub id: AttachmentId,
+    pub path: String,
+    #[serde(default)]
+    pub revealed_folder: bool,
+}
+
+/// `attachments.export` params (local human TTY / GUI surfaces only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsExportParams {
+    pub id: AttachmentId,
+    pub dest: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of `attachments.export`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsExportResult {
+    pub id: AttachmentId,
+    pub path: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+/// `attachments.remove` params (local human TTY / GUI surfaces only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsRemoveParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<AttachmentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_than_days: Option<u32>,
+}
+
+/// Result of `attachments.remove`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsRemoveResult {
+    pub removed_count: u32,
+}
+
+/// `attachments.revoke` params (local human TTY / GUI surfaces only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsRevokeParams {
+    pub ticket: TaskId,
+}
+
+/// Result of `attachments.revoke`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentsRevokeResult {
+    pub revoked_count: u32,
+}
+
+/// `account.set_attachment_policy` params (local human surfaces only, Law L9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AccountSetAttachmentPolicyParams {
+    pub policy: AttachmentOutboundPolicy,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AskParams {
     pub peer: String,
@@ -709,6 +985,9 @@ pub struct AskParams {
     /// you"), clamped to `Limits::max_auto_round_trips_per_thread`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_budget: Option<u16>,
+    /// Optional push-only local file attachments (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInput>,
 }
 
 #[allow(
@@ -774,6 +1053,16 @@ pub struct AskResult {
     /// only on its next turn. Never set on group broadcasts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recipient_passive_wake: bool,
+    /// Status of outbound attachments sent with this `ask` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_attachments: Vec<SentAttachmentSummary>,
+    /// Attachments included on an inline `reply` returned by `ask(wait_s)` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_attachments: Vec<AttachmentSummary>,
+    /// Legacy group members for whom attachments were omitted because they predate
+    /// `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments_omitted_for: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -782,6 +1071,9 @@ pub struct ReplyParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<ContentRef>,
+    /// Optional push-only local file attachments (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -799,6 +1091,9 @@ pub struct ReplyResult {
     /// sender (ICR ROOM-PRIVATE-001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// Status of outbound attachments sent with this `reply` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_attachments: Vec<SentAttachmentSummary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -852,6 +1147,9 @@ pub struct InboxItem {
     /// (ICR ROOM-PRIVATE-001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// Receiver-attested attachment summaries carried on this inbox item (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -922,6 +1220,15 @@ pub struct TicketStatusResult {
     /// only on its next turn. Never set on group broadcasts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recipient_passive_wake: bool,
+    /// Status of outbound attachments sent on this ticket (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_attachments: Vec<SentAttachmentSummary>,
+    /// Attachments included on the peer's reply to this ticket (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_attachments: Vec<AttachmentSummary>,
+    /// Legacy group members for whom attachments were omitted (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments_omitted_for: Vec<String>,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
@@ -1263,6 +1570,9 @@ pub struct AccountSetReadScopeParams {
 pub struct AccountSettingsResult {
     pub allow_own_computer_actions: bool,
     pub restrict_reads_to_workspace: bool,
+    /// Local outbound attachment policy (`AllowOwnComputerWorkspace` default, ICR ATTACH-001).
+    #[serde(default)]
+    pub attachment_outbound_policy: AttachmentOutboundPolicy,
 }
 
 /// Legacy `device.confirm_own` params (retained for `v0.117`/`v0.121` IPC compatibility;
@@ -1430,6 +1740,7 @@ mod tests {
             refs: Vec::new(),
             wait_s: None,
             turn_budget: None,
+            attachments: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&params).unwrap(),
@@ -2088,5 +2399,69 @@ mod tests {
         assert_eq!(item.to.as_deref(), Some("everyone"));
         assert_eq!(item.participants.len(), 3);
         assert_eq!(item.reply_expected, Some(false));
+    }
+
+    #[test]
+    fn attachment_ipc_methods_law_l9_and_additive_compat() {
+        assert_eq!(CAP_ATTACHMENTS_V1, "attachments_v1");
+
+        // Law L9 capability matrix for new attachment IPC methods.
+        for client in ALL_CLIENTS {
+            for tty in [false, true] {
+                assert_eq!(
+                    method_allowed(client, IpcMethod::McpReadAttachment, tty),
+                    matches!(client, ClientKind::McpShim | ClientKind::Cli),
+                    "{client:?} mcp.read_attachment"
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::AttachmentsList, tty),
+                    matches!(
+                        client,
+                        ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+                    ),
+                    "{client:?} attachments.list"
+                );
+                for human_only in [
+                    IpcMethod::AttachmentsOpen,
+                    IpcMethod::AttachmentsExport,
+                    IpcMethod::AttachmentsRemove,
+                    IpcMethod::AttachmentsRevoke,
+                    IpcMethod::AccountSetAttachmentPolicy,
+                ] {
+                    let expected = match client {
+                        ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+                        ClientKind::Cli => tty,
+                        ClientKind::McpShim | ClientKind::Hook => false,
+                    };
+                    assert_eq!(
+                        method_allowed(client, human_only, tty),
+                        expected,
+                        "{client:?} tty={tty} {human_only:?}"
+                    );
+                }
+            }
+        }
+
+        // Lenient enum deserialization for forward compatibility.
+        assert_eq!(
+            serde_json::from_value::<AttachmentState>(serde_json::json!("future_state")).unwrap(),
+            AttachmentState::Unavailable
+        );
+        assert_eq!(
+            serde_json::from_value::<AttachmentSendState>(serde_json::json!("future_send"))
+                .unwrap(),
+            AttachmentSendState::Failed
+        );
+
+        // Legacy AccountSettingsResult without attachment_outbound_policy defaults to AllowOwnComputerWorkspace.
+        let legacy_settings: AccountSettingsResult = serde_json::from_value(serde_json::json!({
+            "allow_own_computer_actions": false,
+            "restrict_reads_to_workspace": false
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_settings.attachment_outbound_policy,
+            AttachmentOutboundPolicy::AllowOwnComputerWorkspace
+        );
     }
 }

@@ -12,6 +12,12 @@ export type Intent = "ask" | "inform" | "request_action" | "handoff";
 
 export type ContentRef = { "type": "repo_path", remote_hash: string, commit: string, path: string, lines: [number, number] | null, } | { "type": "note", id: NoteId, title: string, } | { "type": "url", url: string, };
 
+export type AttachmentKind = "text" | "image" | "pdf" | "audio" | "video" | "office" | "other";
+
+export type AttachmentOutboundPolicy = "disabled" | "human_turn_only" | "allow_own_computer_workspace";
+
+export type AttachmentRef = { id: AttachmentId, blob: BlobId, secret: BlobSecret, name: string, mime: string, kind: AttachmentKind, size: number, padded_size: number, part_size: number, sha256: B64, sealed_sha256: B64, expires_at: Timestamp, dims?: [number, number] | null, line_count?: number | null, caption?: string | null, };
+
 export type AnsweredBy = "shared_context" | "side_helper" | "live_session" | "human";
 
 export type AnsweringMode = "ask_me_first" | "shared_context_only" | "read_only_side_helper" | "live_read_only";
@@ -91,13 +97,21 @@ private_capable?: boolean,
  * `true` iff this member's session does not wake automatically and reads messages only on
  * its next turn. Absent for every session that wakes, and from daemons that predate it.
  */
-passive_wake?: boolean, };
+passive_wake?: boolean, 
+/**
+ * `true` iff this member's daemon advertised `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+ */
+attachments_capable?: boolean, };
 
 export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, 
 /**
  * Additive exact target sessions for sibling-session addressee disambiguation (`ROOM-HISTORY-001`).
  */
-to_sessions?: Array<SharedSessionId>, reply_expected: boolean, text: string, };
+to_sessions?: Array<SharedSessionId>, reply_expected: boolean, text: string, 
+/**
+ * Additive E2EE attachment descriptors carried on this room message (ICR ATTACH-001).
+ */
+attachments?: Array<AttachmentRef>, };
 
 export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
 /**
@@ -108,13 +122,21 @@ turn_budget?: number | null,
 /**
  * Additive group-chat tag (ICR GROUP-CHAT-001). Absent on 1:1 messages.
  */
-room?: RoomTag | null, };
+room?: RoomTag | null, 
+/**
+ * Additive push-only E2EE attachment descriptors (ICR ATTACH-001).
+ */
+attachments?: Array<AttachmentRef>, };
 
 export type Reply = { text: string, refs?: Array<ContentRef>, provenance: Provenance, 
 /**
  * Present ONLY on hub-bridged group replies (ICR GROUP-CHAT-001).
  */
-author?: RoomAuthor | null, };
+author?: RoomAuthor | null, 
+/**
+ * Additive push-only E2EE attachment descriptors (ICR ATTACH-001).
+ */
+attachments?: Array<AttachmentRef>, };
 
 export type TaskState = "submitted" | "working" | "input_required" | "auth_required" | "completed" | "rejected" | "canceled" | "failed" | "delivery_uncertain";
 
@@ -220,7 +242,9 @@ wait_deadline_ms?: Timestamp | null, };
 
 export type ActiveTurnBanner = { session: SharedSessionId, peer_display: string, read_only: boolean, started_at: Timestamp, };
 
-export type ApprovalCard = { hold: HoldId, from_display: string, from_verified: boolean, session_title: string, intent: Intent, why_held: HoldReason, text: string, risk_chips?: Array<RiskChip>, draft?: string | null, choices: Array<ActionButton>, received_at: Timestamp, peer_device?: string | null, action_request?: ActionRequestView | null, };
+export type AttachmentSummaryView = { id: string, name: string, kind: AttachmentKind, mime: string, size_bytes: number, dims?: [number, number] | null, caption?: string | null, chips?: Array<string>, };
+
+export type ApprovalCard = { hold: HoldId, from_display: string, from_verified: boolean, session_title: string, intent: Intent, why_held: HoldReason, text: string, risk_chips?: Array<RiskChip>, draft?: string | null, choices: Array<ActionButton>, received_at: Timestamp, peer_device?: string | null, action_request?: ActionRequestView | null, attachments?: Array<AttachmentSummaryView>, };
 
 export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share_url?: string | null, active_grants: number, action_policy: ActionPolicy | null, effective_action_policy: ActionPolicy, 
 /**
@@ -259,13 +283,29 @@ export type ViewSnapshot = { v: number, rev: bigint, } & ({ "screen": "tray", "s
 
 export type ViewIntent = { "intent": "invoke_token", token: ActionToken, } | { "intent": "set_server", url: string, } | { "intent": "start_sign_in" } | { "intent": "sign_out" } | { "intent": "decide", hold: HoldId, decision: OwnerDecision, edited_reply?: string | null, } | { "intent": "mute_sender", hold: HoldId, } | { "intent": "set_answering_mode", session: SharedSessionId, mode: AnsweringMode, } | { "intent": "stop_sharing", session: SharedSessionId, } | { "intent": "set_paused", paused: boolean, } | { "intent": "confirm_server_request", request_id: string, accept: boolean, } | { "intent": "open", screen: Screen, } | { "intent": "open_web", path: string, } | { "intent": "set_session_action_policy", session: SharedSessionId, policy: ActionPolicy | null, } | { "intent": "set_account_action_policy", allow_own_computer_actions: boolean, } | { "intent": "connect_share_url", url: string, } | { "intent": "stop_active_turn", session: SharedSessionId, };
 
+export type BlobStoreInfo = { max_blob_bytes: number, part_bytes: number, ttl_s: number, };
+
+export type CreateBlobRequest = { id: BlobId, grant: GrantId, 
+/**
+ * Explicit recipient grant list (validated against the live session cohort) so the server
+ * tracks per-recipient acks in `blob_recipients` and hard-deletes the blob immediately once
+ * all intended 1:1 or group recipients download (Fitz `#889` / `T-164`).
+ */
+recipient_grants?: Array<GrantId>, fetch_verifier: B64, sealed_bytes: number, part_bytes: number, sealed_sha256: B64, delete_on_ack: boolean, };
+
+export type BlobStatus = { id: BlobId, sealed_bytes: number, part_bytes: number, parts: number, uploaded_parts?: Array<number>, complete: boolean, expires_at: Timestamp, fetched: boolean, };
+
 export type ServerInfo = { api_version: number, product_name: string, server_signing_key: B64, supports_ws_relay: boolean, supports_sse_fallback: boolean, max_envelope_bytes: number, mailbox_ttl_s: number, 
 /**
  * Canonical origins this server answers on (`APP_URL` first, followed by any valid
  * non-wildcard hosts from `AGENTCHAT_EXTRA_TRUSTED_HOSTS` under `APP_URL`'s scheme).
  * Additive: older servers omit it and older clients ignore it.
  */
-server_origins?: Array<string>, };
+server_origins?: Array<string>, 
+/**
+ * Encrypted blob store parameters when attachments are enabled on this server (ICR ATTACH-001).
+ */
+blobs?: BlobStoreInfo | null, };
 
 export type DeviceRecord = { id: DeviceId, name: string, os: string, keys: DevicePublicKeys, transport_key?: B64 | null, direct_candidates?: Array<string>, last_seen_at: Timestamp, revoked: boolean, };
 

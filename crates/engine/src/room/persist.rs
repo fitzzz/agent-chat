@@ -2490,6 +2490,7 @@ mod tests {
                 to_sessions: Vec::new(),
                 reply_expected: false,
                 text: "other account secret".into(),
+                attachments: Vec::new(),
             }]),
         );
         eng.put_encrypted_secret(ROOM_HISTORY_SECRET_KEY, ROOM_HISTORY_AAD, &fake_hist)
@@ -3048,6 +3049,7 @@ mod tests {
                         disconnected: false,
                         private_capable: false,
                         passive_wake: false,
+                        attachments_capable: false,
                     }],
                     self_session: None,
                     self_session_title: None,
@@ -3081,6 +3083,7 @@ mod tests {
             to_sessions: Vec::new(),
             reply_expected: false,
             text: "Important holiday summary".into(),
+            attachments: Vec::new(),
         };
         let replay_body = EnvelopeBody {
             thread: ThreadId::from_timestamp_and_random(300_002, [7; 10]),
@@ -3258,6 +3261,7 @@ mod tests {
                             max_envelope_bytes: 262_144,
                             mailbox_ttl_s: 604_800,
                             server_origins: vec!["https://stale-alias.example".into()],
+                            blobs: None,
                         });
                     }
                     let ttl = *self.ttl_s.lock().unwrap();
@@ -3270,6 +3274,7 @@ mod tests {
                         max_envelope_bytes: 262_144,
                         mailbox_ttl_s: ttl,
                         server_origins: Vec::new(),
+                        blobs: None,
                     })
                 })
             }

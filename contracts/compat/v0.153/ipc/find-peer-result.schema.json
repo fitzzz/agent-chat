@@ -1,0 +1,203 @@
+{
+  "$defs": {
+    "GroupChatSummary": {
+      "description": "Active group chat visible to the calling session (ICR GROUP-CHAT-001).",
+      "properties": {
+        "host_display": {
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/GroupMemberSummary"
+          },
+          "type": "array"
+        },
+        "private_messages": {
+          "description": "`true` iff this group chat can deliver private 1-member messages (ICR ROOM-PRIVATE-001).",
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "title",
+        "host_display"
+      ],
+      "type": "object"
+    },
+    "GroupMemberSummary": {
+      "description": "One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "disconnected": {
+          "description": "Still in the group, but their agent session stopped unexpectedly (crash or restart);\n`online` is `false` while set, and they catch up when the session returns\n(ICR ROOM-PRESENCE-001).",
+          "type": "boolean"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "host": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_self": {
+          "default": false,
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "online": {
+          "default": false,
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "passive_wake": {
+          "description": "`true` iff this member's session does not wake automatically and reads messages only on\nits next turn.",
+          "type": "boolean"
+        },
+        "private_capable": {
+          "description": "`true` iff this member's daemon marks private group messages as private\n(ICR ROOM-PRIVATE-001). Members without it still receive private messages privately.",
+          "type": "boolean"
+        },
+        "session_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "participant",
+        "display_name"
+      ],
+      "type": "object"
+    },
+    "ParticipantId": {
+      "description": "Participant identifier (`pt_<ULID>`).",
+      "type": "string"
+    },
+    "PeerDeviceSummary": {
+      "description": "Active (non-revoked) computer/device linked to a participant.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "os",
+        "online"
+      ],
+      "type": "object"
+    },
+    "PeerSharedSessionSummary": {
+      "description": "Accepted shared session belonging to a participant that this device can `ask`.",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "passive_wake": {
+          "description": "`true` iff this session does not wake automatically and reads messages only on its next\nturn. `PeerSummary.online` covers the computer, not the session.",
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "session"
+      ],
+      "type": "object"
+    },
+    "PeerSummary": {
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/PeerDeviceSummary"
+          },
+          "type": "array"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "shared_sessions": {
+          "items": {
+            "$ref": "#/$defs/PeerSharedSessionSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "participant",
+        "handle",
+        "display_name",
+        "online"
+      ],
+      "type": "object"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "group_chats": {
+      "items": {
+        "$ref": "#/$defs/GroupChatSummary"
+      },
+      "type": "array"
+    },
+    "peers": {
+      "items": {
+        "$ref": "#/$defs/PeerSummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "peers"
+  ],
+  "title": "FindPeerResult",
+  "type": "object"
+}

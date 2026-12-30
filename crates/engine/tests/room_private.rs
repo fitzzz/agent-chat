@@ -176,6 +176,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -552,6 +553,7 @@ async fn answer(node: &Node, ticket: &TaskId, text: &str) -> ReplyResult {
                 ticket: ticket.clone(),
                 text: text.into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -622,6 +624,7 @@ fn request(text: &str, room: RoomTag) -> BodyKind {
         refs: vec![],
         turn_budget: None,
         room: Some(room),
+        attachments: Vec::new(),
     })
 }
 
@@ -849,6 +852,7 @@ async fn reply_as(node: &Node, caller: &Caller, ticket: &TaskId, text: &str) -> 
                 ticket: ticket.clone(),
                 text: text.into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1565,6 +1569,7 @@ async fn running_epoch_4_shim_sends_and_receives_private_messages_safely() {
                     ticket: item.ticket,
                     text: "old shim answer".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -1802,6 +1807,7 @@ async fn returning_member_catches_up_on_private_messages_and_replay_never_shows_
                     ticket: item.ticket,
                     text: reply,
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
             )
             .await

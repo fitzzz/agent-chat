@@ -1182,6 +1182,15 @@ impl IpcServer {
                 };
                 to_value(&engine.request_daemon_shutdown(p))
             }
+            IpcMethod::McpReadAttachment
+            | IpcMethod::AttachmentsList
+            | IpcMethod::AttachmentsOpen
+            | IpcMethod::AttachmentsExport
+            | IpcMethod::AttachmentsRemove
+            | IpcMethod::AttachmentsRevoke
+            | IpcMethod::AccountSetAttachmentPolicy => Err(EngineError::Unavailable(
+                "attachment IPC handlers are not yet enabled".to_string(),
+            )),
         }
     }
 }

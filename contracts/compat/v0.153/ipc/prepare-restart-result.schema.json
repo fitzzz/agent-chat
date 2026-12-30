@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `daemon.prepare_restart` (ICR SELF-UPDATE-001).",
+  "properties": {
+    "active_confined_turns": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "active_waits": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pending_holds": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ready": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ready",
+    "active_confined_turns",
+    "pending_holds",
+    "active_waits"
+  ],
+  "title": "PrepareRestartResult",
+  "type": "object"
+}

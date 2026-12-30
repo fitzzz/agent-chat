@@ -1,0 +1,64 @@
+{
+  "$defs": {
+    "BlobId": {
+      "description": "Opaque server ciphertext blob identifier (`bl_<ULID>`).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Content-free status of an encrypted attachment blob (`POST /api/v1/blobs`,\n`POST /api/v1/blobs/{id}/complete`, `GET /api/v1/blobs/{id}`).",
+  "properties": {
+    "complete": {
+      "default": false,
+      "type": "boolean"
+    },
+    "expires_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "fetched": {
+      "default": false,
+      "type": "boolean"
+    },
+    "id": {
+      "$ref": "#/$defs/BlobId"
+    },
+    "part_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "parts": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sealed_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "uploaded_parts": {
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "sealed_bytes",
+    "part_bytes",
+    "parts",
+    "expires_at"
+  ],
+  "title": "BlobStatus",
+  "type": "object"
+}

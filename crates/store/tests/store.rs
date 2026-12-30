@@ -84,6 +84,7 @@ fn body(text: &str) -> EnvelopeBody {
             refs: Vec::new(),
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     }
 }

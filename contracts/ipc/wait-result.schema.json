@@ -27,6 +27,120 @@
         }
       ]
     },
+    "AttachmentId": {
+      "description": "Per-message E2EE attachment identifier (`at_<ULID>`).",
+      "type": "string"
+    },
+    "AttachmentKind": {
+      "description": "Coarse media category for an E2EE attachment (advisory on wire; receiver re-derives from\ndecrypted bytes). Hand-written lenient `Deserialize` maps unknown future tokens to `Other`.",
+      "enum": [
+        "text",
+        "image",
+        "pdf",
+        "audio",
+        "video",
+        "office",
+        "other"
+      ],
+      "type": "string"
+    },
+    "AttachmentSendState": {
+      "description": "Lifecycle state of an outbound attachment send. Hand-written lenient `Deserialize` maps\nunknown future states to [`Self::Failed`] (Invariant U3).",
+      "enum": [
+        "uploading",
+        "sent",
+        "blocked",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "AttachmentState": {
+      "description": "Lifecycle state of a received attachment. Hand-written lenient `Deserialize` maps unknown\nfuture states to [`Self::Unavailable`] (Invariant U3).",
+      "enum": [
+        "ready",
+        "downloading",
+        "deferred",
+        "failed",
+        "expired",
+        "rejected",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "AttachmentSummary": {
+      "description": "Compact receiver-attested summary of one received attachment surfaced over local IPC.",
+      "properties": {
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chips": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dims": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "line_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/AttachmentState",
+          "default": "unavailable"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "mime",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
     "ContentRef": {
       "oneOf": [
         {
@@ -140,6 +254,13 @@
     },
     "InboxItem": {
       "properties": {
+        "attachments": {
+          "description": "Receiver-attested attachment summaries carried on this inbox item (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/AttachmentSummary"
+          },
+          "type": "array"
+        },
         "framed_text": {
           "description": "Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).",
           "type": "string"
@@ -339,6 +460,46 @@
       ],
       "type": "string"
     },
+    "SentAttachmentSummary": {
+      "description": "Compact status of one outbound attachment surfaced on `AskResult`, `ReplyResult`, and\n`TicketStatusResult`.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttachmentKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/AttachmentSendState",
+          "default": "failed"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
     "TaskId": {
       "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
       "type": "string"
@@ -363,6 +524,13 @@
     },
     "TicketStatusResult": {
       "properties": {
+        "attachments_omitted_for": {
+          "description": "Legacy group members for whom attachments were omitted (ICR ATTACH-001).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "guidance": {
           "type": [
             "string",
@@ -416,6 +584,13 @@
           "description": "`true` iff the one addressed session does not wake automatically and reads this message\nonly on its next turn. Never set on group broadcasts.",
           "type": "boolean"
         },
+        "reply_attachments": {
+          "description": "Attachments included on the peer's reply to this ticket (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/AttachmentSummary"
+          },
+          "type": "array"
+        },
         "reply_from": {
           "description": "Daemon-authored sender label for `reply_text`.",
           "type": [
@@ -440,6 +615,13 @@
             "string",
             "null"
           ]
+        },
+        "sent_attachments": {
+          "description": "Status of outbound attachments sent on this ticket (ICR ATTACH-001).",
+          "items": {
+            "$ref": "#/$defs/SentAttachmentSummary"
+          },
+          "type": "array"
         },
         "state": {
           "$ref": "#/$defs/TaskState"

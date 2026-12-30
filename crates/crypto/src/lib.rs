@@ -42,6 +42,14 @@ use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub mod blob;
+
+pub use blob::{
+    BLOB_PART_PLAIN_BYTES_DEFAULT, BLOB_PART_SEALED_MAX_BYTES, BLOB_TAG_LEN, BlobKeys, BlobLayout,
+    blob_part_count, derive_blob_keys, expected_part_plain_len, expected_sealed_len,
+    open_blob_part, padded_len, seal_blob_part, verify_blob_fetch_token,
+};
+
 /// Re-exported so dependents (and their tests) can supply RNGs without a direct dependency.
 pub use rand_core;
 

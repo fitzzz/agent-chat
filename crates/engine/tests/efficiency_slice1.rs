@@ -89,6 +89,7 @@ impl Directory for SpyDirectory {
                 max_envelope_bytes: 262_144,
                 mailbox_ttl_s: 604_800,
                 server_origins: Vec::new(),
+                blobs: None,
             })
         })
     }

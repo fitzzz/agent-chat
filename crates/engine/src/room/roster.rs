@@ -176,6 +176,7 @@ impl Engine {
             disconnected: room.host_disconnected_since.is_some(),
             private_capable: true,
             passive_wake: host_passive,
+            attachments_capable: false,
         });
         let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
         ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
@@ -283,6 +284,7 @@ impl Engine {
                     legacy: m.legacy,
                     private_capable: m.private_capable,
                     passive_wake: m.passive_wake,
+                    attachments_capable: m.attachments_capable,
                 }
             })
             .collect()
@@ -330,6 +332,7 @@ impl Engine {
                     legacy: m.legacy,
                     private_capable: m.private_capable,
                     passive_wake: m.passive_wake,
+                    attachments_capable: m.attachments_capable,
                 }
             })
             .collect()
@@ -468,6 +471,7 @@ impl Engine {
                 participants,
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             is_note: false,
             human_only: false,
@@ -1429,6 +1433,7 @@ impl Engine {
                 disconnected: m.disconnected,
                 private_capable: m.private_capable,
                 passive_wake: m.passive_wake,
+                attachments_capable: m.attachments_capable,
             })
             .collect();
 
@@ -2234,6 +2239,7 @@ mod tests {
             disconnected: false,
             private_capable: true,
             passive_wake: false,
+            attachments_capable: false,
         };
         // Host (1) + legacy recipient (2) + 8 bots on shared device (3) + 2 standalone guests (4, 5).
         let mut roster = vec![

@@ -1772,6 +1772,7 @@ impl Engine {
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             is_note: false,
             human_only: false,

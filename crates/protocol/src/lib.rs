@@ -40,6 +40,10 @@ pub const CAP_ROOM_PRIVATE_V1: &str = "room_private_v1";
 /// cap (up to `Limits.room_max_members` = 32). Hosts cap `Control::RoomState.members` to 8 for
 /// older peers lacking this capability so they never fail G4 validation.
 pub const CAP_ROOM_LARGE_V1: &str = "room_large_v1";
+/// Negotiated peer-daemon (and MCP shim) capability: understands push-only E2EE attachments
+/// carried in `Request.attachments`, `Reply.attachments`, and `RoomHistoryEntry.attachments`
+/// (ICR ATTACH-001).
+pub const CAP_ATTACHMENTS_V1: &str = "attachments_v1";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdError {
@@ -207,6 +211,193 @@ define_prefixed_id!(
     "kem",
     "Rotatable HPKE KEM key identifier (`kem_<ULID>`)."
 );
+define_prefixed_id!(
+    AttachmentId,
+    "at",
+    "Per-message E2EE attachment identifier (`at_<ULID>`)."
+);
+define_prefixed_id!(
+    BlobId,
+    "bl",
+    "Opaque server ciphertext blob identifier (`bl_<ULID>`)."
+);
+
+/// 32-byte per-file random secret carried ONLY inside E2EE envelopes (unpadded base64url in JSON).
+/// `Debug` always prints `[REDACTED]`; zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, Zeroize, ZeroizeOnDrop)]
+#[serde(try_from = "String", into = "String")]
+#[ts(type = "string")]
+pub struct BlobSecret([u8; 32]);
+
+impl BlobSecret {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, B64Error> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw)
+            .map_err(|err| B64Error(err.to_string()))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| B64Error("blob secret must be exactly 32 bytes".to_string()))?;
+        Ok(Self(arr))
+    }
+}
+
+impl fmt::Debug for BlobSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlobSecret([REDACTED])")
+    }
+}
+
+impl TryFrom<String> for BlobSecret {
+    type Error = B64Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::decode(&value)
+    }
+}
+
+impl From<BlobSecret> for String {
+    fn from(value: BlobSecret) -> Self {
+        value.encode()
+    }
+}
+
+/// Coarse media category for an E2EE attachment (advisory on wire; receiver re-derives from
+/// decrypted bytes). Hand-written lenient `Deserialize` maps unknown future tokens to `Other`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Text,
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Office,
+    #[default]
+    Other,
+}
+
+impl AttachmentKind {
+    #[must_use]
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Pdf => "pdf",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Office => "office",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AttachmentKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "text" => Self::Text,
+            "image" => Self::Image,
+            "pdf" => Self::Pdf,
+            "audio" => Self::Audio,
+            "video" => Self::Video,
+            "office" => Self::Office,
+            _ => Self::Other,
+        })
+    }
+}
+
+/// Outbound attachment policy (`Ord` == privilege order, Law L8; tighten-only remotely).
+///
+/// Default is [`Self::AllowOwnComputerWorkspace`] (Fitz `#890` / `#914`): clean human turns may
+/// send files, and verified own-computer 1:1 peer turns may send git-tracked workspace files when
+/// `ActionPolicy >= AllowOwnComputers`, while external teammates and group chats stay blocked
+/// during peer turns. Flipping `#[default]` cleanly switches the default if policy changes.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentOutboundPolicy {
+    Disabled,
+    HumanTurnOnly,
+    #[default]
+    AllowOwnComputerWorkspace,
+}
+
+/// E2EE attachment capability descriptor carried ONLY inside encrypted `Request`, `Reply`, or
+/// `RoomHistoryEntry` bodies (ICR ATTACH-001). `Debug` redacts `secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AttachmentRef {
+    pub id: AttachmentId,
+    pub blob: BlobId,
+    pub secret: BlobSecret,
+    pub name: String,
+    pub mime: String,
+    #[serde(default)]
+    pub kind: AttachmentKind,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub padded_size: u64,
+    pub part_size: u32,
+    pub sha256: B64,
+    pub sealed_sha256: B64,
+    pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+impl fmt::Debug for AttachmentRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentRef")
+            .field("id", &self.id)
+            .field("blob", &self.blob)
+            .field("secret", &"[REDACTED]")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .field("padded_size", &self.padded_size)
+            .field("part_size", &self.part_size)
+            .field("sha256", &self.sha256)
+            .field("sealed_sha256", &self.sealed_sha256)
+            .field("expires_at", &self.expires_at)
+            .field("dims", &self.dims)
+            .field("line_count", &self.line_count)
+            .field("caption", &self.caption)
+            .finish()
+    }
+}
 
 /// UTC milliseconds since Unix epoch.
 #[derive(
@@ -514,6 +705,9 @@ pub struct RoomMember {
     /// its next turn. Absent for every session that wakes, and from daemons that predate it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub passive_wake: bool,
+    /// `true` iff this member's daemon advertised `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attachments_capable: bool,
 }
 
 /// One chronological room message recorded by the host hub for encrypted catch-up replay
@@ -533,6 +727,9 @@ pub struct RoomHistoryEntry {
     #[serde(default)]
     pub reply_expected: bool,
     pub text: String,
+    /// Additive E2EE attachment descriptors carried on this room message (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -548,6 +745,9 @@ pub struct Request {
     /// Additive group-chat tag (ICR GROUP-CHAT-001). Absent on 1:1 messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<RoomTag>,
+    /// Additive push-only E2EE attachment descriptors (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -559,6 +759,9 @@ pub struct Reply {
     /// Present ONLY on hub-bridged group replies (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<RoomAuthor>,
+    /// Additive push-only E2EE attachment descriptors (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -855,6 +1058,16 @@ pub struct RepoPolicy {
     /// Tighten-only cap on the effective [`ActionPolicy`] for sessions in this repository.
     #[serde(default)]
     pub max_action_policy: Option<ActionPolicy>,
+    /// Tighten-only kill switch disabling all outbound attachments in this repository (ICR ATTACH-001).
+    #[serde(default)]
+    pub disable_attachments: bool,
+    /// Tighten-only per-file byte ceiling for outbound attachments in this repository (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub max_attachment_bytes: Option<u64>,
+    /// Tighten-only cap on the effective [`AttachmentOutboundPolicy`] in this repository (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attachment_outbound_policy: Option<AttachmentOutboundPolicy>,
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -1194,6 +1407,7 @@ mod tests {
                 disconnected: false,
                 private_capable: false,
                 passive_wake: false,
+                attachments_capable: false,
             }],
             epoch: 42,
             latest_history_seq: 7,
@@ -1376,6 +1590,7 @@ mod tests {
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         };
         // Exact v0.142 bytes for a member without the capability.
         assert_eq!(
@@ -1468,5 +1683,93 @@ mod tests {
     fn repo_policy_max_action_policy_defaults_to_none() {
         let p: RepoPolicy = serde_json::from_value(serde_json::json!({"max_mode": null})).unwrap();
         assert_eq!(p.max_action_policy, None);
+        assert!(!p.disable_attachments);
+        assert_eq!(p.max_attachment_bytes, None);
+        assert_eq!(p.max_attachment_outbound_policy, None);
+    }
+
+    #[test]
+    fn attachments_protocol_types_roundtrip_and_preserve_v0153_bytes() {
+        let at_id = AttachmentId::from_timestamp_and_random(1_700_000_000_000, [11; 10]);
+        let bl_id = BlobId::from_timestamp_and_random(1_700_000_000_000, [12; 10]);
+        assert!(at_id.as_str().starts_with("at_"));
+        assert!(bl_id.as_str().starts_with("bl_"));
+        assert_eq!(AttachmentId::parse(at_id.as_str()).unwrap(), at_id);
+        assert_eq!(BlobId::parse(bl_id.as_str()).unwrap(), bl_id);
+        assert!(AttachmentId::parse(bl_id.as_str()).is_err());
+
+        let secret = BlobSecret::from_bytes([0x5A; 32]);
+        let secret_dbg = format!("{secret:?}");
+        assert!(secret_dbg.contains("[REDACTED]"));
+        assert!(!secret_dbg.contains("90"));
+        let secret_json = serde_json::to_string(&secret).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BlobSecret>(&secret_json).unwrap(),
+            secret
+        );
+        assert!(BlobSecret::decode(&URL_SAFE_NO_PAD.encode([0u8; 31])).is_err());
+
+        // Lenient AttachmentKind deserialization: Office + unknown future variants -> Other.
+        assert_eq!(
+            serde_json::from_value::<AttachmentKind>(serde_json::json!("office")).unwrap(),
+            AttachmentKind::Office
+        );
+        assert_eq!(
+            serde_json::from_value::<AttachmentKind>(serde_json::json!("future_3d_scene")).unwrap(),
+            AttachmentKind::Other
+        );
+
+        // AttachmentOutboundPolicy default & Law L8 privilege order.
+        assert_eq!(
+            AttachmentOutboundPolicy::default(),
+            AttachmentOutboundPolicy::AllowOwnComputerWorkspace
+        );
+        assert!(AttachmentOutboundPolicy::Disabled < AttachmentOutboundPolicy::HumanTurnOnly);
+        assert!(
+            AttachmentOutboundPolicy::HumanTurnOnly
+                < AttachmentOutboundPolicy::AllowOwnComputerWorkspace
+        );
+
+        // Empty attachments omit the field -> byte-identical to v0.153.
+        let req = Request {
+            intent: Intent::Ask,
+            text: "hi".into(),
+            refs: Vec::new(),
+            turn_budget: None,
+            room: None,
+            attachments: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"intent":"ask","text":"hi"}"#
+        );
+
+        let att = AttachmentRef {
+            id: at_id,
+            blob: bl_id,
+            secret,
+            name: "report.docx".into(),
+            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+            kind: AttachmentKind::Office,
+            size: 12_345,
+            padded_size: 12_800,
+            part_size: 26_214_384,
+            sha256: B64(vec![1; 32]),
+            sealed_sha256: B64(vec![2; 32]),
+            expires_at: Timestamp(1_700_604_800_000),
+            dims: None,
+            line_count: None,
+            caption: Some("Q4 deck".into()),
+        };
+        assert!(format!("{att:?}").contains("[REDACTED]"));
+        let with_att = Request {
+            attachments: vec![att],
+            ..req
+        };
+        let encoded = serde_json::to_value(&with_att).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Request>(encoded).unwrap(),
+            with_att
+        );
     }
 }

@@ -81,6 +81,7 @@ fn cleared(id: &EnvelopeId) -> Cleared<OutboundMessage> {
             refs: Vec::new(),
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     match evaluate_outbound(body, &ctx, &scanner) {

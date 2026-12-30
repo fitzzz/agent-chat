@@ -1,0 +1,94 @@
+{
+  "$defs": {
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "BlobStoreInfo": {
+      "description": "Server-advertised encrypted blob store capabilities on `GET /.well-known/agent-chat`\n(ICR ATTACH-001). Absent when blobs are disabled (`AGENTCHAT_BLOBS=off`) or on pre-v0.154\nservers.",
+      "properties": {
+        "max_blob_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "part_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ttl_s": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_blob_bytes",
+        "part_bytes",
+        "ttl_s"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "api_version": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "blobs": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BlobStoreInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Encrypted blob store parameters when attachments are enabled on this server (ICR ATTACH-001)."
+    },
+    "mailbox_ttl_s": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_envelope_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "product_name": {
+      "type": "string"
+    },
+    "server_origins": {
+      "description": "Canonical origins this server answers on (`APP_URL` first, followed by any valid\nnon-wildcard hosts from `AGENTCHAT_EXTRA_TRUSTED_HOSTS` under `APP_URL`'s scheme).\nAdditive: older servers omit it and older clients ignore it.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "server_signing_key": {
+      "$ref": "#/$defs/B64"
+    },
+    "supports_sse_fallback": {
+      "type": "boolean"
+    },
+    "supports_ws_relay": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "api_version",
+    "product_name",
+    "server_signing_key",
+    "supports_ws_relay",
+    "supports_sse_fallback",
+    "max_envelope_bytes",
+    "mailbox_ttl_s"
+  ],
+  "title": "ServerInfo",
+  "type": "object"
+}

@@ -42,6 +42,7 @@ fn guest_private(room: SharedSessionId) -> EnvelopeBody {
                 peer: other_session(),
             }),
         }),
+        attachments: Vec::new(),
     }));
     b.target = Some(RoomTag::unroutable_private_session());
     b

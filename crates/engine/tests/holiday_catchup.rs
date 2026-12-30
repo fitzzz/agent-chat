@@ -197,6 +197,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -1632,6 +1633,7 @@ async fn f03_history_request_burst_rate_limited_and_unsolicited_replay_rejected(
         to_sessions: Vec::new(),
         reply_expected: false,
         text: "Unsolicited replay spam".into(),
+        attachments: Vec::new(),
     };
     send_signed_control(
         &world,
@@ -1717,6 +1719,7 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
                 ticket: g2o_batch.items[0].ticket.clone(),
                 text: "Ack 1:1 7d".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1898,6 +1901,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -1912,6 +1916,7 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
     ];
     send_signed_control(
@@ -2112,6 +2117,7 @@ async fn f06_busy_endpoint_catchup_queues_and_rings_via_ring_next_live() {
                 ticket: turn1_ticket,
                 text: "Done with turn 1".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2153,6 +2159,7 @@ async fn f08_directed_replies_dedup_and_replay_before_mailbox() {
                 ticket: fitz_q.items[0].ticket.clone(),
                 text: "API port is 8443".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2185,6 +2192,7 @@ async fn f08_directed_replies_dedup_and_replay_before_mailbox() {
                 ticket: lum_q.items[0].ticket.clone(),
                 text: "CI is green!".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2347,6 +2355,7 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
                 auto_paused_notice: false,
                 private: None,
             }),
+            attachments: Vec::new(),
         }),
     };
     let entropy = agentchat_testkit::SeededEntropy::new(199);
@@ -2371,6 +2380,7 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
                 ticket: fitz_sec_batch.items[0].ticket.clone(),
                 text: "Please rotate that token immediately".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2549,6 +2559,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -2563,6 +2574,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
     ];
     send_signed_control(
@@ -2607,6 +2619,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
         to_sessions: Vec::new(),
         reply_expected: false,
         text: "STALE EPOCH 123 PAYLOAD".into(),
+        attachments: Vec::new(),
     };
     send_signed_control(
         &world,
@@ -2654,6 +2667,7 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
         to_sessions: Vec::new(),
         reply_expected: false,
         text: "FRESH EPOCH 999 PAYLOAD".into(),
+        attachments: Vec::new(),
     };
     send_signed_control(
         &world,
@@ -3502,6 +3516,7 @@ async fn verifier_f06_busy_endpoint_digest_and_trailing_directed_ask_both_ring()
                 ticket: t1.items[0].ticket.clone(),
                 text: "Turn 1 answer".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3678,6 +3693,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: lum.addr.participant.clone(),
@@ -3692,6 +3708,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
         agentchat_protocol::RoomMember {
             participant: kris.addr.participant.clone(),
@@ -3706,6 +3723,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             disconnected: false,
             private_capable: false,
             passive_wake: false,
+            attachments_capable: false,
         },
     ];
     let caps = vec![
@@ -3782,6 +3800,7 @@ async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first(
             to_sessions: Vec::new(),
             reply_expected,
             text: text.into(),
+            attachments: Vec::new(),
         }
     };
     let lum_replay = seal_control(
@@ -3999,6 +4018,7 @@ async fn verifier_f10_approve_live_reply_ready_and_next_turn_burst_nudge() {
                 ticket: alice_in.items[0].ticket.clone(),
                 text: "Here is my reply".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4058,6 +4078,7 @@ async fn verifier_f10_approve_live_reply_ready_and_next_turn_burst_nudge() {
                 ticket: follow_up_ticket,
                 text: "Follow-up answer".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4103,6 +4124,7 @@ async fn verifier_f10_approve_live_reply_ready_and_next_turn_burst_nudge() {
                 ticket: bob_in.items[0].ticket.clone(),
                 text: "Bob reply sitting unleased".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -4202,6 +4224,7 @@ async fn verifier_f14_legacy_broadcast_reply_appears_in_host_history_replay() {
                 ticket: kris_q.items[0].ticket.clone(),
                 text: "Legacy guest broadcast answer 9876".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await

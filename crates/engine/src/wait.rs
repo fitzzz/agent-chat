@@ -323,6 +323,9 @@ impl Engine {
                         participants,
                         private,
                         recipient_passive_wake,
+                        sent_attachments: Vec::new(),
+                        reply_attachments: Vec::new(),
+                        attachments_omitted_for: Vec::new(),
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((
@@ -891,6 +894,7 @@ mod tests {
                         participants: Vec::new(),
                         reply_expected: None,
                         private: false,
+                        attachments: Vec::new(),
                     },
                     is_note: true,
                     lease: None,
@@ -1011,6 +1015,7 @@ mod tests {
                     participants: Vec::new(),
                     reply_expected: None,
                     private: false,
+                    attachments: Vec::new(),
                 },
                 is_note,
                 lease: None,

@@ -193,6 +193,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -402,6 +403,7 @@ async fn zero_click_live_question_lease_at_release_cooling_and_release() {
                 ticket: res.ticket.clone(),
                 text: "Use `event_id`.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1032,6 +1034,7 @@ async fn concurrent_live_asks_queue_fifo_and_ring_after_release() {
                 ticket: first.ticket.clone(),
                 text: "done".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1853,6 +1856,7 @@ async fn active_confined_turn_survives_daemon_restart_and_cleans_up_marker_on_st
                 ticket: res.ticket.clone(),
                 text: "Use `event_id`.".into(),
                 refs: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2743,6 +2747,7 @@ async fn cooling_follow_up_queued_by_the_host_is_not_rung_twice_at_stop() {
                 ticket: first.ticket.clone(),
                 text: "done".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

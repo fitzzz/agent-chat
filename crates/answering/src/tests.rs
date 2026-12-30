@@ -100,6 +100,7 @@ fn delivery(text: &str, intent: Intent, mode: AnsweringMode) -> InboundDelivery 
                 refs: Vec::new(),
                 turn_budget: None,
                 room: None,
+                attachments: Vec::new(),
             }),
         },
         route: Route::AutoAnswer(mode),
@@ -477,6 +478,7 @@ fn reply_body(text: &str, mode: AnsweringMode) -> EnvelopeBody {
                 sources: Vec::new(),
             },
             author: None,
+            attachments: Vec::new(),
         }),
     }
 }

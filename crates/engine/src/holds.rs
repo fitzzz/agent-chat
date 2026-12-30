@@ -286,6 +286,7 @@ impl Engine {
             received_at: h.received_at,
             peer_device,
             action_request: None,
+            attachments: Vec::new(),
         };
         HoldEntry {
             held,
@@ -1248,6 +1249,7 @@ impl Engine {
                     participants,
                     reply_expected: reply_expected_opt,
                     private: private_room.is_some(),
+                    attachments: Vec::new(),
                 },
                 is_note: false,
                 human_only: false,
@@ -1427,6 +1429,7 @@ impl Engine {
                     sources: Vec::new(),
                 },
                 author: None,
+                attachments: Vec::new(),
             }),
         };
         match self.send_body(&from, &grant, reply, false).await {

@@ -56,6 +56,7 @@ mod tests {
             received_at: Timestamp(1),
             action_request: None,
             peer_device: None,
+            attachments: Vec::new(),
         }
     }
 

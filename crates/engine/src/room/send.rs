@@ -331,6 +331,7 @@ impl Engine {
                             auto_paused_notice: false,
                             private: None,
                         }),
+                        attachments: Vec::new(),
                     }),
                 };
                 if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false).await {
@@ -619,6 +620,7 @@ impl Engine {
                         refs: params.refs.clone(),
                         turn_budget,
                         room: None,
+                        attachments: Vec::new(),
                     }),
                 };
                 if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
@@ -715,6 +717,7 @@ impl Engine {
                         refs: params.refs.clone(),
                         turn_budget,
                         room: req_room,
+                        attachments: Vec::new(),
                     }),
                 };
                 let target_device = if is_local {
@@ -975,6 +978,9 @@ impl Engine {
                         participants,
                         private: false,
                         recipient_passive_wake,
+                        sent_attachments: Vec::new(),
+                        reply_attachments: Vec::new(),
+                        attachments_omitted_for: Vec::new(),
                     },
                     reply_delivery,
                 ))
@@ -1172,6 +1178,7 @@ impl Engine {
                     auto_paused_notice: false,
                     private: None,
                 }),
+                attachments: Vec::new(),
             }),
         };
 
@@ -1449,6 +1456,9 @@ impl Engine {
                 participants,
                 private: false,
                 recipient_passive_wake,
+                sent_attachments: Vec::new(),
+                reply_attachments: Vec::new(),
+                attachments_omitted_for: Vec::new(),
             },
             reply_delivery,
         ))
@@ -1586,6 +1596,7 @@ impl Engine {
                         auto_paused_notice: false,
                         private: None,
                     }),
+                    attachments: Vec::new(),
                 }),
             };
             if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false).await {
@@ -1800,6 +1811,7 @@ impl Engine {
                         auto_paused_notice: false,
                         private: None,
                     }),
+                    attachments: Vec::new(),
                 }),
             };
             let send_res = self
@@ -1865,6 +1877,7 @@ impl Engine {
             guidance: (caller.kind == ClientKind::McpShim)
                 .then(|| guidance::REPLY_GUIDANCE.to_string()),
             private: false,
+            sent_attachments: Vec::new(),
         })
     }
 

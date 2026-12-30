@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "AttachmentId": {
+      "description": "Per-message E2EE attachment identifier (`at_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`read_attachment` MCP tool / `mcp.read_attachment` IPC params — ZERO caller-session args (Law L9).",
+  "properties": {
+    "as_file": {
+      "default": false,
+      "type": "boolean"
+    },
+    "id": {
+      "$ref": "#/$defs/AttachmentId"
+    },
+    "max_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offset": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "title": "ReadAttachmentParams",
+  "type": "object"
+}

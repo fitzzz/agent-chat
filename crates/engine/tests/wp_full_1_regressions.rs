@@ -316,6 +316,7 @@ fn ask_p(peer: &str, text: &str, wait_s: u32) -> AskParams {
         wait_s: Some(wait_s),
         turn_budget: None,
         refs: vec![],
+        attachments: Vec::new(),
     }
 }
 
@@ -353,6 +354,7 @@ async fn t02_revoked_grant_drops_queued_reply_and_fails_request() {
                 ticket: ask_res.ticket.clone(),
                 text: "Sensitive reply that must not leak after revocation".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -498,6 +500,7 @@ async fn t03_group_approve_live_no_deadlock_restored_hub_hold_and_ask_me_first()
                 ticket: lum_items[0].ticket.clone(),
                 text: "Looks good from Lum!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -663,6 +666,7 @@ async fn t04_owner_approved_group_hold_drains_without_rehold_or_lease_deadlock()
                 ticket: items[0].ticket.clone(),
                 text: "Port 8080".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -777,6 +781,7 @@ async fn t06_startup_prune_preserves_unread_inbox_and_outbox_meta() {
                 ticket: kris_reqs[0].ticket.clone(),
                 text: "All green from Kris".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1235,6 +1240,7 @@ async fn t24_group_reply_from_dual_role_and_v128_ambiguous_selector() {
                 ticket: kris_reqs[0].ticket.clone(),
                 text: "Pong from Kris".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

@@ -1353,6 +1353,7 @@ mod tests {
                     sources: Vec::new(),
                 },
                 author: None,
+                attachments: Vec::new(),
             }),
         };
         let mut rng_seal = SeedRng::new([99; 32]);

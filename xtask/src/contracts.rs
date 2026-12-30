@@ -63,6 +63,9 @@ fn generate_ts_contracts() -> String {
         agentchat_protocol::SealedEnvelope::decl(&cfg),
         agentchat_protocol::Intent::decl(&cfg),
         agentchat_protocol::ContentRef::decl(&cfg),
+        agentchat_protocol::AttachmentKind::decl(&cfg),
+        agentchat_protocol::AttachmentOutboundPolicy::decl(&cfg),
+        agentchat_protocol::AttachmentRef::decl(&cfg),
         agentchat_protocol::AnsweredBy::decl(&cfg),
         agentchat_protocol::AnsweringMode::decl(&cfg),
         agentchat_protocol::ActionPolicy::decl(&cfg),
@@ -102,6 +105,7 @@ fn generate_ts_contracts() -> String {
         agentchat_viewmodel::RiskChip::decl(&cfg),
         agentchat_viewmodel::ActionRequestView::decl(&cfg),
         agentchat_viewmodel::ActiveTurnBanner::decl(&cfg),
+        agentchat_viewmodel::AttachmentSummaryView::decl(&cfg),
         agentchat_viewmodel::ApprovalCard::decl(&cfg),
         agentchat_viewmodel::SharedState::decl(&cfg),
         agentchat_viewmodel::SessionRow::decl(&cfg),
@@ -116,6 +120,9 @@ fn generate_ts_contracts() -> String {
         agentchat_viewmodel::ViewSnapshot::decl(&cfg),
         agentchat_viewmodel::ViewIntent::decl(&cfg),
         // Server contract
+        agentchat_server_contract::BlobStoreInfo::decl(&cfg),
+        agentchat_server_contract::CreateBlobRequest::decl(&cfg),
+        agentchat_server_contract::BlobStatus::decl(&cfg),
         agentchat_server_contract::ServerInfo::decl(&cfg),
         agentchat_server_contract::DeviceRecord::decl(&cfg),
         agentchat_server_contract::DirectoryParticipant::decl(&cfg),
@@ -268,6 +275,20 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(agentchat_ipc_contract::ReadSharedParams))?,
         ),
         (
+            "contracts/ipc/read-attachment.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ReadAttachmentParams))?,
+        ),
+        (
+            "contracts/ipc/read-attachment-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ReadAttachmentResult))?,
+        ),
+        (
+            "contracts/ipc/account-set-attachment-policy.schema.json",
+            serde_json::to_value(schema_for!(
+                agentchat_ipc_contract::AccountSetAttachmentPolicyParams
+            ))?,
+        ),
+        (
             "contracts/ipc/search-shared.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::SearchSharedParams))?,
         ),
@@ -304,6 +325,18 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         (
             "contracts/ipc/device-list-result.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::DeviceListResult))?,
+        ),
+        (
+            "contracts/server/server-info.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::ServerInfo))?,
+        ),
+        (
+            "contracts/server/create-blob.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::CreateBlobRequest))?,
+        ),
+        (
+            "contracts/server/blob-status.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::BlobStatus))?,
         ),
         (
             "contracts/server/connect-grant.schema.json",

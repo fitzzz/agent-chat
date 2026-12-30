@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, CloseParams, CloseSessionParams, CloseSessionResult, ConnectParams,
-    ConnectResult, FindPeerParams, GuidanceBundle, InboxItem, InboxParams, InboxResult,
-    ListenParams, ListenerKind, ReadSharedParams, ReplyParams, ReplyResult, SearchSharedParams,
-    ShareSessionParams, ShareSessionResult, TicketStatusParams, TicketStatusResult, WaitParams,
-    WaitResult, WakeNotice, WakePath,
+    AskParams, AskResult, AttachmentInput, CloseParams, CloseSessionParams, CloseSessionResult,
+    ConnectParams, ConnectResult, FindPeerParams, GuidanceBundle, InboxItem, InboxParams,
+    InboxResult, ListenParams, ListenerKind, ReadSharedParams, ReplyParams, ReplyResult,
+    SearchSharedParams, ShareSessionParams, ShareSessionResult, TicketStatusParams,
+    TicketStatusResult, WaitParams, WaitResult, WakeNotice, WakePath,
 };
 use agentchat_policy::{
     DoorbellKind, FRAME_CLOSE_SENTINEL, FRAME_OPEN_SENTINEL, InboxItemKind, Limits, PeerFrame,
@@ -114,6 +114,9 @@ struct AskToolParams {
     pub thread: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<ContentRef>,
+    /// Optional end-to-end encrypted file attachments sent alongside this message (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_s: Option<u32>,
     /// Optional shared turn budget for this conversation ("up to 15 turns between the two of
@@ -309,6 +312,7 @@ const PRIVATE_ASK_MISSING_MEMBER_HINT: &str = "A private group message must name
 /// Every `ask` argument this shim reads, including retired `intent`. Their values are never
 /// inspected for privacy words, so message text can say anything.
 const KNOWN_ASK_ARGS: &[&str] = &[
+    "attachments",
     "intent",
     "peer",
     "refs",
@@ -3681,6 +3685,7 @@ mod tests {
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             InboxItem {
                 ticket: tk2.clone(),
@@ -3698,6 +3703,7 @@ mod tests {
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             InboxItem {
                 ticket: tk3.clone(),
@@ -3715,6 +3721,7 @@ mod tests {
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
         ];
         let rendered = render_framed_items(&[], &items, "No messages.");
@@ -3848,6 +3855,9 @@ mod tests {
                     room_title: None,
                     to: None,
                     participants: Vec::new(),
+                    sent_attachments: Vec::new(),
+                    reply_attachments: Vec::new(),
+                    attachments_omitted_for: Vec::new(),
 private: false, recipient_passive_wake: false, })
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -3867,6 +3877,7 @@ private: false, recipient_passive_wake: false, })
                         participants: Vec::new(),
                         reply_expected: None,
 private: false,
+attachments: Vec::new(),
 }],
                     wake: WakePath::NextTurn,
                     has_active_interest: true,
@@ -4196,6 +4207,9 @@ private: false,
                                         participants: Vec::new(),
                                         private: false,
                                         recipient_passive_wake: false,
+                                        sent_attachments: Vec::new(),
+                                        reply_attachments: Vec::new(),
+                                        attachments_omitted_for: Vec::new(),
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -4219,6 +4233,9 @@ private: false,
                                         participants: Vec::new(),
                                         private: false,
                                         recipient_passive_wake: false,
+                                        sent_attachments: Vec::new(),
+                                        reply_attachments: Vec::new(),
+                                        attachments_omitted_for: Vec::new(),
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -4242,6 +4259,9 @@ private: false,
                                         participants: Vec::new(),
                                         private: false,
                                         recipient_passive_wake: false,
+                                        sent_attachments: Vec::new(),
+                                        reply_attachments: Vec::new(),
+                                        attachments_omitted_for: Vec::new(),
                                     })
                                     .unwrap(),
                                 }
@@ -4270,6 +4290,9 @@ private: false,
                                             room: None,
                                             to: None,
                                             participants: Vec::new(),
+                                            sent_attachments: Vec::new(),
+                                            reply_attachments: Vec::new(),
+                                            attachments_omitted_for: Vec::new(),
 private: false, recipient_passive_wake: false, })),
                                         has_active_interest: false,
                                         guidance: None,
@@ -4539,6 +4562,7 @@ private: false, recipient_passive_wake: false, })),
                                     participants: Vec::new(),
                                     reply_expected: None,
                                     private: false,
+                                    attachments: Vec::new(),
                                 }],
                                 ticket: None,
                                 has_active_interest: true,
@@ -4729,6 +4753,7 @@ private: false, recipient_passive_wake: false, })),
                     participants: Vec::new(),
                     reply_expected: None,
                     private: false,
+                    attachments: Vec::new(),
                 }],
                 ticket: None,
                 has_active_interest: true,
@@ -4990,6 +5015,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             }],
             &[],
             None,
@@ -5028,6 +5054,7 @@ private: false, recipient_passive_wake: false, })),
                     has_active_interest: true,
                     guidance: None,
                     private: false,
+                    sent_attachments: Vec::new(),
                 })
                 .unwrap(),
             )],
@@ -5046,6 +5073,7 @@ private: false, recipient_passive_wake: false, })),
                     ticket: tk,
                     text: "Checked the code; both bugs are real.".into(),
                     refs: Vec::new(),
+                    attachments: Vec::new(),
                 },
                 ParkMode::Background,
                 None,
@@ -5135,6 +5163,7 @@ private: false, recipient_passive_wake: false, })),
             has_active_interest: true,
             guidance: Some(guidance::REPLY_GUIDANCE.to_string()),
             private: false,
+            sent_attachments: Vec::new(),
         })
         .unwrap();
         // Verify raw JSON reaches v0.116/v0.117 shims directly via `value.to_string()`.
@@ -5158,6 +5187,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             }],
             wake: WakePath::Listening,
             has_active_interest: true,
@@ -5189,6 +5219,7 @@ private: false, recipient_passive_wake: false, })),
                     ticket: tk,
                     text: "Done".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
                 ParkMode::Background,
                 None,
@@ -5445,6 +5476,7 @@ private: false, recipient_passive_wake: false, })),
                     ticket: tk,
                     text: "ok".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
                 ParkMode::Background,
                 None,
@@ -5494,6 +5526,7 @@ private: false, recipient_passive_wake: false, })),
                     refs: vec![],
                     wait_s: Some(0),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
                 ParkMode::Inline,
                 None,
@@ -5515,6 +5548,7 @@ private: false, recipient_passive_wake: false, })),
                     ticket: TaskId::from_timestamp_and_random(1, [9; 10]),
                     text: "hi".into(),
                     refs: vec![],
+                    attachments: Vec::new(),
                 },
                 ParkMode::Inline,
                 None,
@@ -6044,6 +6078,7 @@ private: false, recipient_passive_wake: false, })),
                                 has_active_interest: false,
                                 guidance: None,
                                 private: false,
+                                sent_attachments: Vec::new(),
                             })
                             .unwrap(),
                             "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -6063,6 +6098,7 @@ private: false, recipient_passive_wake: false, })),
                                     participants: Vec::new(),
                                     reply_expected: None,
                                     private: false,
+                                    attachments: Vec::new(),
                                 }],
                                 wake: WakePath::Listening,
                                 has_active_interest: false,
@@ -6582,10 +6618,10 @@ private: false, recipient_passive_wake: false, })),
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         let digest = guidance::digest_slices(b"agentchat/v1/shim-surface-abi", &refs);
-        assert_eq!(agentchat_brand::SHIM_EPOCH, 7);
+        assert_eq!(agentchat_brand::SHIM_EPOCH, 8);
         assert_eq!(digest.len(), 64);
         assert_eq!(
-            digest, "c2a9ca066ed6823e3d923ee73f88c4594b95afab7066a4d4bf26de3ae0531954",
+            digest, "636b2c026bab561dd6135e7421c86a9c5580688ac5cb4f61c1a14a0dc9daab32",
             "MCP shim surface ABI changed; bump agentchat_brand::SHIM_EPOCH and update this pinned hash"
         );
     }
@@ -6661,6 +6697,7 @@ private: false, recipient_passive_wake: false, })),
             participants: Vec::new(),
             reply_expected: None,
             private: false,
+            attachments: Vec::new(),
         };
         assert_eq!(item_intent_token(&req_item), "message");
         let rendered = render_framed_items(&[], &[req_item], "No messages.");
@@ -6682,6 +6719,7 @@ private: false, recipient_passive_wake: false, })),
             participants: Vec::new(),
             reply_expected: None,
             private: false,
+            attachments: Vec::new(),
         };
         assert_eq!(item_intent_token(&reply_item), "reply");
         let rendered_reply = render_framed_items(&[], &[reply_item], "No messages.");
@@ -6720,6 +6758,9 @@ private: false, recipient_passive_wake: false, })),
                     participants: Vec::new(),
                     private: false,
                     recipient_passive_wake: false,
+                    sent_attachments: Vec::new(),
+                    reply_attachments: Vec::new(),
+                    attachments_omitted_for: Vec::new(),
                 })
                 .unwrap(),
             )],
@@ -6742,6 +6783,7 @@ private: false, recipient_passive_wake: false, })),
                     refs: vec![],
                     wait_s: Some(0),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
                 ParkMode::Background,
                 None,
@@ -6839,6 +6881,7 @@ private: false, recipient_passive_wake: false, })),
                     refs: vec![],
                     wait_s: Some(0),
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
                 ParkMode::Inline,
                 None,
@@ -7128,6 +7171,7 @@ private: false, recipient_passive_wake: false, })),
             ],
             reply_expected: Some(false),
             private: false,
+            attachments: Vec::new(),
         };
         let meta = RoomInboxMeta::from_item(&item);
 
@@ -7516,6 +7560,7 @@ private: false, recipient_passive_wake: false, })),
                     refs: Vec::new(),
                     wait_s: None,
                     turn_budget: None,
+                    attachments: Vec::new(),
                 },
                 ParkMode::Inline,
                 None,
@@ -7631,6 +7676,7 @@ private: false, recipient_passive_wake: false, })),
                     ],
                     reply_expected: Some(false),
                     private: false,
+                    attachments: Vec::new(),
                 }],
                 ticket: None,
                 has_active_interest: true,
@@ -8148,6 +8194,7 @@ private: false, recipient_passive_wake: false, })),
                         refs: Vec::new(),
                         wait_s: None,
                         turn_budget: None,
+                        attachments: Vec::new(),
                     },
                     ParkMode::Inline,
                     None,
@@ -8195,6 +8242,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             InboxItem {
                 ticket: tk2,
@@ -8213,6 +8261,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
         ];
 
@@ -8266,6 +8315,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             InboxItem {
                 ticket: tk_opt.clone(),
@@ -8283,6 +8333,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: participants.clone(),
                 reply_expected: Some(false),
                 private: false,
+                attachments: Vec::new(),
             },
             InboxItem {
                 ticket: tk_reply.clone(),
@@ -8300,6 +8351,7 @@ private: false, recipient_passive_wake: false, })),
                 participants,
                 reply_expected: Some(false),
                 private: false,
+                attachments: Vec::new(),
             },
         ];
         let metas = RoomInboxMeta::from_items(&items);
@@ -8403,6 +8455,9 @@ private: false, recipient_passive_wake: false, })),
             ],
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         };
         let offline_res = format_ask_complete(
             &offline,
@@ -8518,6 +8573,9 @@ private: false, recipient_passive_wake: false, })),
             ],
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         };
         let ask_val = serde_json::to_value(&ask_result).unwrap();
         let ask_out =
@@ -8558,6 +8616,9 @@ private: false, recipient_passive_wake: false, })),
             ],
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         };
         let status_out = format_ticket_status(&status, None, Some(&bundle));
         let status_text = status_out.content[0].as_text().unwrap().text.as_str();
@@ -8641,6 +8702,9 @@ private: false, recipient_passive_wake: false, })),
             participants: Vec::new(),
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         };
         let fallback_value = serde_json::to_value(&fallback).unwrap();
         let bundle = fallback_copy::fallback_guidance_bundle();
@@ -8704,6 +8768,7 @@ private: false, recipient_passive_wake: false, })),
             participants: evil_participants.clone(),
             reply_expected: Some(true),
             private: false,
+            attachments: Vec::new(),
         };
         let mut items_val = json!({});
         frame_structured_items(
@@ -8725,6 +8790,7 @@ private: false, recipient_passive_wake: false, })),
                 participants: evil_participants.clone(),
                 reply_expected: Some(true),
                 private: false,
+                attachments: Vec::new(),
             }]),
         );
         let item_obj = &items_val["items"][0];

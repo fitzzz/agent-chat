@@ -43,6 +43,21 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `catchup_coalesce_ms` | `1,500` | Reconnect/catch-up burst wake coalescing window per endpoint (`ICR ROOM-HISTORY-001`, bounded `0..=10,000` ms) so multi-message mailbox drains and history replays collapse into one combined doorbell ping instead of N back-to-back wakes. |
 | `delegated_turn_grace_s` | `900` | 15-minute working window for a live turn on a `GuardStatus::HostDelegated` endpoint (matches `BUSY_TOOL_GRACE_S`). Those hosts expose no `PreToolUse` heartbeat, so only Agent Chat tool calls renew it; bounded `wake_grace_s..=3,600`. |
 | `delegated_cooling_s` | `15` | 15-second anti-chain `Cooling` window after a host-delegated turn replies, so one turn cannot answer peer A and immediately ask peer C, while peer B's queued message is released promptly; bounded `1..=wake_grace_s`. |
+| `attach_max_per_message` | `32` | Matches `max_refs` (`32`, `ICR ATTACH-001`). Fits a digest plus 31 keyframes while leaving ~42 KiB inside `max_body_bytes` (`65,536`). |
+| `attach_max_file_bytes` | `67,108,864` | 64 MiB single-file ceiling (`ICR ATTACH-001`): covers 4K screenshots, PDFs, Office docs, audio memos, and short UI clips while refusing multi-GB raw recordings. |
+| `attach_max_message_bytes` | `268,435,456` | 256 MiB aggregate per-message attachment ceiling (`ICR ATTACH-001`): fits 32 high-DPI screenshots or 4 max-size files. |
+| `attach_part_plain_bytes` | `26,214,384` | 25 MiB minus 16-byte Poly1305 tag (`T-163`, `ICR ATTACH-001`) so each sealed `XChaCha20-Poly1305` blob part is at most `26,214,400` bytes (exact 25 MiB). |
+| `blob_ttl_s` | `604,800` | 7-day maximum server blob TTL (`T-164` / `#889`, `ICR ATTACH-001`), matching `max_ttl_s` / `MAILBOX_TTL_S`; blobs are hard-deleted earlier as soon as all intended recipients download and ack. |
+| `attach_inline_upload_budget_ms` | `8,000` | 8-second inline upload budget inside `mcp.ask`/`reply` before returning the ticket in `Uploading` state (`ICR ATTACH-001`), well below the 35 s MCP call timeout. |
+| `attach_fetch_grace_ms` | `8,000` | 8-second maximum doorbell wait for eager attachment prefetch before waking with `Downloading` state (`ICR ATTACH-001`). |
+| `attach_auto_fetch_bytes` | `33,554,432` | 32 MiB per-message eager ciphertext prefetch budget (`ICR ATTACH-001`); larger items stay `Deferred` until inspected. |
+| `attach_read_page_bytes` | `32,768` | 32 KiB default text page returned by `read_attachment` (`ICR ATTACH-001`, bounded by `max_body_bytes`). |
+| `attach_inline_image_max_bytes` | `524,288` | 512 KiB maximum raw image size read locally by `agentchat-mcp` for inline `ContentBlock::image` (`ICR ATTACH-001`); larger images use read-only view paths. |
+| `attach_image_max_dim` | `16,384` | Maximum image width or height parsed from container headers (`ICR ATTACH-001`, blocks decompression bombs without mutating image bytes). |
+| `attach_image_max_pixels` | `67,108,864` | 64-megapixel ceiling on `width * height` (`ICR ATTACH-001`, 4x dual-4K headroom). |
+| `attach_unhooked_quiet_s` | `900` | 15-minute quiet window required before a hookless harness may attach workspace files after seeing peer content (`ICR ATTACH-001`, matches `delegated_turn_grace_s`). |
+| `attach_quarantine_max_bytes` | `2,147,483,648` | 2 GiB local encrypted attachment vault cap per device (`ICR ATTACH-001`). |
+| `attach_retention_s` | `2,592,000` | 30-day local encrypted attachment vault retention (`ICR ATTACH-001`; ephemeral `view/` copies are wiped after 24 h, session close, sign-out, or daemon boot). |
 
 ## Engine constants (`agentchat_engine`)
 
@@ -83,3 +98,4 @@ Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % dete
 6. All rate, loop-breaker, inbox-wait, concurrency, and live MCP listener timing values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`; `ipc_max_connections >= 16`.
 7. `2 <= room_max_members <= 32`, `room_auto_streak_max >= 1`, `1 <= room_history_max_entries <= 200`, and `catchup_coalesce_ms <= 10_000`.
 8. `wake_grace_s <= delegated_turn_grace_s <= 3_600` and `1 <= delegated_cooling_s <= wake_grace_s`.
+9. `1 <= attach_max_per_message <= max_refs`, `1 <= attach_max_file_bytes <= attach_max_message_bytes`, `attach_part_plain_bytes + 16 <= 26_214_400` (25 MiB), `1 <= blob_ttl_s <= max_ttl_s` (7 days), `1 <= attach_read_page_bytes <= max_body_bytes`, `1 <= attach_inline_upload_budget_ms < inbox_wait_max_s * 1_000`, `attach_image_max_pixels >= attach_image_max_dim > 0`, and `attach_quarantine_max_bytes >= attach_max_message_bytes`.

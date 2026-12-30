@@ -999,6 +999,7 @@ mod tests {
                 command_preview: None,
                 wait_deadline_ms: Some(Timestamp(50_000)),
             }),
+            attachments: Vec::new(),
         }
     }
 
@@ -1021,6 +1022,7 @@ mod tests {
             received_at: Timestamp(2),
             peer_device: None,
             action_request: None,
+            attachments: Vec::new(),
         }
     }
 

@@ -1195,6 +1195,9 @@ impl Engine {
                     participants: Vec::new(),
                     private: false,
                     recipient_passive_wake: false,
+                    sent_attachments: Vec::new(),
+                    reply_attachments: Vec::new(),
+                    attachments_omitted_for: Vec::new(),
                 },
                 None,
             ));
@@ -1234,6 +1237,7 @@ impl Engine {
                 refs: params.refs.clone(),
                 turn_budget,
                 room: None,
+                attachments: Vec::new(),
             }),
         };
         let wait_s = params
@@ -1374,6 +1378,9 @@ impl Engine {
                         participants: Vec::new(),
                         private: false,
                         recipient_passive_wake: false,
+                        sent_attachments: Vec::new(),
+                        reply_attachments: Vec::new(),
+                        attachments_omitted_for: Vec::new(),
                     },
                     None,
                 ));
@@ -1418,6 +1425,9 @@ impl Engine {
                         participants: Vec::new(),
                         private: false,
                         recipient_passive_wake: false,
+                        sent_attachments: Vec::new(),
+                        reply_attachments: Vec::new(),
+                        attachments_omitted_for: Vec::new(),
                     },
                     None,
                 ));
@@ -1523,6 +1533,9 @@ impl Engine {
                 participants: Vec::new(),
                 private: false,
                 recipient_passive_wake,
+                sent_attachments: Vec::new(),
+                reply_attachments: Vec::new(),
+                attachments_omitted_for: Vec::new(),
             },
             reply_delivery,
         ))
@@ -1759,6 +1772,7 @@ impl Engine {
                     sources: Vec::new(),
                 },
                 author: None,
+                attachments: Vec::new(),
             }),
         };
         match self
@@ -1881,6 +1895,7 @@ impl Engine {
                         }
                         .to_string()
                     }),
+                    sent_attachments: Vec::new(),
                 })
             }
             SendOutcome::Held { worst } => Err(EngineError::HeldForOwner(format!(
@@ -3504,6 +3519,9 @@ impl Engine {
             participants,
             private,
             recipient_passive_wake,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         })
     }
 

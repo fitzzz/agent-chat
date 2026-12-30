@@ -349,6 +349,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             refs: Vec::new(),
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let cleared_ask = match evaluate_outbound(
@@ -499,6 +500,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
                 sources: Vec::new(),
             },
             author: None,
+            attachments: Vec::new(),
         }),
     };
     let cleared_reply = match evaluate_outbound(
@@ -578,6 +580,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             refs: Vec::new(),
             turn_budget: None,
             room: None,
+            attachments: Vec::new(),
         }),
     };
     let offline_hdr = EnvelopeHeader {

@@ -260,6 +260,19 @@ pub const TOOL_DESC_SHARE_SESSION: &str = "Share THIS session so one or more oth
 
 pub const TOOL_DESC_STATUS: &str = "Check a ticket's state and read its answer when it is ready.";
 
+/// Static guidance attached to `InboxResult.guidance` when an attachment arrives on a connected
+/// MCP shim predating `CAP_ATTACHMENTS_V1` (`SHIM_EPOCH < 8`, Invariant U4, zero forced restart).
+pub const LEGACY_SHIM_ATTACHMENTS_GUIDANCE: &str = "This message includes file attachment(s), but this session's Agent Chat connector predates attachment support. Reload MCP or have your user run `agentchat attachments` to view them.";
+
+/// Static guidance when outbound attachments are disabled on this computer.
+pub const ATTACHMENTS_DISABLED_GUIDANCE: &str = "File attachments are disabled on this computer. Ask your user to enable them with `agentchat settings attachments on`.";
+
+/// Static guidance when an agent attempts to attach files during a peer-triggered turn.
+pub const ATTACHMENTS_PEER_TURN_BLOCKED_GUIDANCE: &str = "Files can't be sent while handling a teammate's message. Tell your user what was asked for; they can ask you to send it in their next message.";
+
+/// Static tool description for the on-demand read-only `read_attachment` MCP tool (ICR ATTACH-001).
+pub const TOOL_DESC_READ_ATTACHMENT: &str = "Inspect a received file attachment from a peer message by its `at_` ID. Returns a bounded framed text page for text files, or a read-only local view path (and inline image for small images) for images, PDFs, Office documents, SQLite databases, and other supported files.";
+
 /// Canonical sorted `(tool_name, description)` table for all 11 compiled MCP tools.
 ///
 /// Invariant U5: `mcp.guidance` may override ONLY `Tool.description` strings for already-compiled
@@ -429,6 +442,10 @@ pub fn guidance_rev() -> String {
         INBOX_NOW_CONFINED_GUIDANCE,
         STOP_CONTINUE_REPLY_SUFFIX,
         TOOL_DESC_INBOX_LEGACY,
+        LEGACY_SHIM_ATTACHMENTS_GUIDANCE,
+        ATTACHMENTS_DISABLED_GUIDANCE,
+        ATTACHMENTS_PEER_TURN_BLOCKED_GUIDANCE,
+        TOOL_DESC_READ_ATTACHMENT,
     ] {
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
@@ -586,6 +603,19 @@ mod tests {
             ("INBOX_NOW_CONFINED_GUIDANCE", INBOX_NOW_CONFINED_GUIDANCE),
             ("STOP_CONTINUE_REPLY_SUFFIX", STOP_CONTINUE_REPLY_SUFFIX),
             ("TOOL_DESC_INBOX_LEGACY", TOOL_DESC_INBOX_LEGACY),
+            (
+                "LEGACY_SHIM_ATTACHMENTS_GUIDANCE",
+                LEGACY_SHIM_ATTACHMENTS_GUIDANCE,
+            ),
+            (
+                "ATTACHMENTS_DISABLED_GUIDANCE",
+                ATTACHMENTS_DISABLED_GUIDANCE,
+            ),
+            (
+                "ATTACHMENTS_PEER_TURN_BLOCKED_GUIDANCE",
+                ATTACHMENTS_PEER_TURN_BLOCKED_GUIDANCE,
+            ),
+            ("TOOL_DESC_READ_ATTACHMENT", TOOL_DESC_READ_ATTACHMENT),
         ];
         for (name, desc) in TOOL_DESCRIPTIONS {
             out.push((name, desc));

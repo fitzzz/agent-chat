@@ -85,6 +85,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         refs: Vec::new(),
         wait_s: Some(wait_s),
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -346,6 +347,7 @@ async fn answer(node: &Node, ticket: &TaskId, text: &str) {
                 ticket: ticket.clone(),
                 text: text.into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

@@ -54,6 +54,7 @@ pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
         max_envelope_bytes: u32::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u32::MAX),
         mailbox_ttl_s: MAILBOX_TTL_S,
         server_origins: server_origins(),
+        blobs: None,
     })
 }
 

@@ -664,6 +664,7 @@ impl Engine {
                 refs: params.refs.clone(),
                 turn_budget,
                 room: tag,
+                attachments: Vec::new(),
             }),
         };
         // Only a message that can really leave counts towards the pair's automatic streak. A
@@ -870,6 +871,9 @@ impl Engine {
                 participants,
                 private: true,
                 recipient_passive_wake,
+                sent_attachments: Vec::new(),
+                reply_attachments: Vec::new(),
+                attachments_omitted_for: Vec::new(),
             },
             reply_delivery,
         ))
@@ -960,6 +964,9 @@ impl Engine {
             participants: vec![labels.own.clone(), labels.target.clone()],
             private: true,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         }
     }
 
@@ -1232,6 +1239,7 @@ impl Engine {
                 refs: req.refs.clone(),
                 turn_budget: req.turn_budget,
                 room: room_tag,
+                attachments: Vec::new(),
             }),
         };
         if let Err(code) = self.preflight_outbound_dlp(&body, false).await {
@@ -1839,6 +1847,7 @@ mod tests {
                             peer: self.b.member.session.clone(),
                         }),
                     }),
+                    attachments: Vec::new(),
                 }),
             }
         }
@@ -1865,6 +1874,7 @@ mod tests {
                         sources: vec![],
                     },
                     author: None,
+                    attachments: Vec::new(),
                 }),
             }
         }
@@ -2007,6 +2017,7 @@ mod tests {
                 refs: vec![],
                 wait_s: None,
                 turn_budget: Some(3),
+                attachments: Vec::new(),
             };
             let eng = hub.eng.clone();
             let (res, _) = hub

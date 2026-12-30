@@ -392,6 +392,7 @@ async fn mcp_shim_is_blocked_from_decide_trust_and_side_helper_escalation() {
                 refs: vec![],
                 wait_s: Some(5),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -531,6 +532,7 @@ async fn hook_events_block_tool_use_only_during_a_tainted_turn() {
                 refs: vec![],
                 wait_s: None,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -1391,6 +1393,7 @@ async fn t18_confine_rollback_on_ipc_write_io_failure_for_inbox_and_wait() {
                 wait_s: Some(0),
                 turn_budget: None,
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

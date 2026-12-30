@@ -102,6 +102,11 @@ impl Engine {
                     max_mode: Some(AnsweringMode::AskMeFirst),
                     extra_denied_globs: Vec::new(),
                     max_action_policy: Some(agentchat_protocol::ActionPolicy::AskBeforeActions),
+                    disable_attachments: true,
+                    max_attachment_bytes: Some(0),
+                    max_attachment_outbound_policy: Some(
+                        agentchat_protocol::AttachmentOutboundPolicy::Disabled,
+                    ),
                 });
                 RepoAccess {
                     reader: Arc::new(NoRepo),
@@ -586,6 +591,7 @@ impl Engine {
                     sources: sources.clone(),
                 },
                 author: None,
+                attachments: Vec::new(),
             }),
         };
         match self.send_body(&d.from, &d.grant, body, false).await {
@@ -707,6 +713,7 @@ impl Engine {
                             participants: Vec::new(),
                             reply_expected: None,
                             private: false,
+                            attachments: Vec::new(),
                         },
                         is_note: true,
                         human_only: false,

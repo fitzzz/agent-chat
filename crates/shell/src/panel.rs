@@ -96,6 +96,7 @@ mod tests {
             received_at: Timestamp(u64::from(n)),
             peer_device: None,
             action_request: None,
+            attachments: Vec::new(),
         }
     }
 

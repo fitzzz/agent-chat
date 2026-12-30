@@ -626,6 +626,7 @@ async fn ask_with_client(
                 refs: Vec::new(),
                 wait_s,
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -3692,6 +3693,7 @@ mod tests {
                 received_at: Timestamp(100),
                 action_request: None,
                 peer_device: None,
+                attachments: Vec::new(),
             };
             let snap = ViewSnapshot {
                 v: VIEW_CONTRACT_VERSION,
@@ -4269,6 +4271,7 @@ mod tests {
                 received_at: Timestamp(100),
                 action_request: None,
                 peer_device: None,
+                attachments: Vec::new(),
             };
             let snap = ViewSnapshot {
                 v: VIEW_CONTRACT_VERSION,

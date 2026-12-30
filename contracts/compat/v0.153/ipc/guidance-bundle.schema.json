@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Static Ring-0 daemon-authoritative guidance catalog returned by `mcp.guidance`\n(ICR SELF-UPDATE-001; description-only tool overrides, zero schema/annotation mutation).",
+  "properties": {
+    "daemon_version": {
+      "type": "string"
+    },
+    "guidance_rev": {
+      "type": "string"
+    },
+    "listen_hint": {
+      "type": "string"
+    },
+    "preamble_own_closed": {
+      "type": "string"
+    },
+    "preamble_own_open": {
+      "type": "string"
+    },
+    "preamble_peer_closed": {
+      "type": "string"
+    },
+    "preamble_peer_open": {
+      "type": "string"
+    },
+    "reply_guidance": {
+      "type": "string"
+    },
+    "tool_descriptions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "type": "object"
+    }
+  },
+  "required": [
+    "daemon_version",
+    "guidance_rev",
+    "reply_guidance",
+    "listen_hint",
+    "preamble_own_open",
+    "preamble_own_closed",
+    "preamble_peer_open",
+    "preamble_peer_closed"
+  ],
+  "title": "GuidanceBundle",
+  "type": "object"
+}

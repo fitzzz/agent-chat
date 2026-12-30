@@ -138,6 +138,7 @@ pub mod reasons {
     pub const NEW_TRUST_BLOCKED: &str =
         "Sharing or connecting sessions is blocked during a peer turn.";
     pub const UNKNOWN_AGENTCHAT_TOOL: &str = "Unknown Agent Chat tool during a peer turn.";
+    pub const ATTACHMENTS_BLOCKED_IN_PEER_TURN: &str = "Files can't be sent while handling a teammate's message. Tell your user what was asked for; they can send it in their next message.";
 
     /// Every denial reason above, in declaration order.
     pub const ALL: &[&str] = &[
@@ -148,6 +149,7 @@ pub mod reasons {
         ASK_THIRD_PEER,
         NEW_TRUST_BLOCKED,
         UNKNOWN_AGENTCHAT_TOOL,
+        ATTACHMENTS_BLOCKED_IN_PEER_TURN,
     ];
 
     macro_rules! human_turn {
@@ -175,6 +177,9 @@ pub mod reasons {
         human_turn!("Sharing or connecting sessions is blocked during a peer turn.");
     const HUMAN_UNKNOWN_AGENTCHAT_TOOL: &str =
         human_turn!("Unknown Agent Chat tool during a peer turn.");
+    const HUMAN_ATTACHMENTS_BLOCKED_IN_PEER_TURN: &str = human_turn!(
+        "Files can't be sent while handling a teammate's message. Tell your user what was asked for; they can send it in their next message."
+    );
 
     /// Denial reason for a confined turn that the user opened inside their own turn (ICR
     /// HUMAN-TURN-DEFER-001): the same specific reason, plus why the fence is up and when it
@@ -189,6 +194,7 @@ pub mod reasons {
             ASK_THIRD_PEER => HUMAN_ASK_THIRD_PEER,
             NEW_TRUST_BLOCKED => HUMAN_NEW_TRUST_BLOCKED,
             UNKNOWN_AGENTCHAT_TOOL => HUMAN_UNKNOWN_AGENTCHAT_TOOL,
+            ATTACHMENTS_BLOCKED_IN_PEER_TURN => HUMAN_ATTACHMENTS_BLOCKED_IN_PEER_TURN,
             other => other,
         }
     }
@@ -296,6 +302,10 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &[".local", "state", "agent-chat"],
     &[".local", "share", "agentchat"],
     &[".local", "share", "agent-chat"],
+    &[".cache", "agentchat"],
+    &[".cache", "agent-chat"],
+    &["agentchat", "attachments"],
+    &["agent-chat", "attachments"],
     &["agentchat", "agent-chat"],
     &["dev.agentchat.agent-chat"],
     &["agentchat", "confine"],
@@ -363,6 +373,27 @@ const EXTRA_READ_PROTECTED_SEQUENCES: &[&[&str]] = &[
     &[".config", "gcloud"],
     &[".config", "portal", "secrets"],
     &[".docker", "config.json"],
+    // Browser credential & cookie stores (Linux, macOS, Windows) remain fenced even though
+    // ordinary project SQLite files are allowed as attachments (ICR ATTACH-001).
+    &[".config", "google-chrome"],
+    &[".config", "chromium"],
+    &[".config", "bravesoftware"],
+    &[".config", "microsoft-edge"],
+    &[".mozilla", "firefox"],
+    &["library", "application support", "google", "chrome"],
+    &["library", "application support", "bravesoftware"],
+    &["library", "application support", "microsoft edge"],
+    &["library", "application support", "firefox"],
+    &["library", "cookies"],
+    &["library", "safari"],
+    &["google", "chrome", "user data"],
+    &["microsoft", "edge", "user data"],
+    &["bravesoftware", "brave-browser", "user data"],
+    &["mozilla", "firefox", "profiles"],
+    &["cookies.sqlite"],
+    &["key4.db"],
+    &["logins.json"],
+    &["login data"],
 ];
 
 /// Workspace instruction files that may be READ during a peer turn (so an agent can follow the
@@ -660,6 +691,7 @@ const PROTECTED_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
     "grokbot",
     "session",
     "settings",
+    "attachments",
     "devices",
     "computers",
     "open",
@@ -2340,6 +2372,19 @@ fn read_path_requirement(tool_name: &str) -> ReadPathRequirement {
     }
 }
 
+/// Returns `true` when an MCP `ask`/`message`/`reply` `tool_input` carries a non-empty
+/// `attachments` array. Used by the daemon's `PreToolUse` hook to enforce `AttachScope::None`
+/// (blocking outbound attachments during peer turns with zero popups, ICR ATTACH-001).
+#[must_use]
+pub fn tool_has_attachments(tool_input: &Value) -> bool {
+    let Some(map) = tool_input.as_object() else {
+        return false;
+    };
+    map.get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
 /// Classifies one tool call of a confined live turn with an explicit [`ConfineScope`].
 #[must_use]
 pub fn evaluate_tool_with_scope(
@@ -2366,7 +2411,7 @@ pub fn evaluate_tool_with_scope(
                 ConfineVerdict::HardDeny(reasons::NEW_TRUST_BLOCKED)
             }
             "reply" | "status" | "inbox" | "find_peer" | "read_shared" | "search_shared"
-            | "listen" => ConfineVerdict::Allow,
+            | "read_attachment" | "listen" => ConfineVerdict::Allow,
             _ => ConfineVerdict::HardDeny(reasons::UNKNOWN_AGENTCHAT_TOOL),
         };
     }
@@ -2405,7 +2450,10 @@ pub fn evaluate_tool_with_scope(
         if capability == ConfineCapability::WorkspaceActions
             && read_scope == ReadScope::HarnessWithFences
         {
-            if paths.iter().any(|p| is_external_read_protected_path(p)) {
+            if paths.iter().any(|p| {
+                is_external_read_protected_path(p)
+                    && !(path_allowed && crate::attach::is_attachment_view_path(p))
+            }) {
                 return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH);
             }
             return if path_allowed {
@@ -3896,6 +3944,127 @@ mod tests {
                 act(HarnessKind::Claude, "Bash", &json!({"command": cmd}), true),
                 ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND),
                 "Bash `{cmd}` must be hard-denied"
+            );
+        }
+    }
+
+    #[test]
+    fn attachments_confinement_read_view_allowed_write_and_cross_session_denied() {
+        let at_id =
+            agentchat_protocol::AttachmentId::from_timestamp_and_random(1_700_000_000_000, [5; 10]);
+        let view_path = format!(
+            "/home/fitz/.local/share/agent-chat/attachments/view/0123456789abcdef/{at_id}/01.png"
+        );
+        let blob_path =
+            format!("/home/fitz/.local/share/agent-chat/attachments/blobs/{at_id}.sealed");
+
+        // `read_attachment` MCP tool is always allowed during confined turns.
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Answering,
+                ConfineCapability::ReadOnly,
+                "mcp__agent-chat__read_attachment",
+                &json!({"id": at_id.as_str()}),
+                false,
+                true,
+            ),
+            ConfineVerdict::Allow
+        );
+
+        // Reading own released attachment view path (`path_allowed = true`) is Allowed under
+        // WorkspaceActions + HarnessWithFences and under ReadOnly.
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Answering,
+                ConfineCapability::WorkspaceActions,
+                "Read",
+                &json!({"file_path": view_path}),
+                false,
+                true,
+            ),
+            ConfineVerdict::Allow
+        );
+
+        // Cross-session read (`path_allowed = false`) is HardDeny(SELF_PROTECTED_PATH)!
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Answering,
+                ConfineCapability::WorkspaceActions,
+                "Read",
+                &json!({"file_path": view_path}),
+                false,
+                false,
+            ),
+            ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+        );
+
+        // Reading sealed vault blobs is ALWAYS HardDeny even if path_allowed were true.
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Answering,
+                ConfineCapability::WorkspaceActions,
+                "Read",
+                &json!({"file_path": blob_path}),
+                false,
+                true,
+            ),
+            ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+        );
+
+        // Writing to an attachment view path is ALWAYS HardDeny.
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Answering,
+                ConfineCapability::WorkspaceActions,
+                "Write",
+                &json!({"file_path": view_path}),
+                false,
+                true,
+            ),
+            ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+        );
+
+        // `agentchat attachments ...` CLI is hard-denied during confined turns.
+        assert!(is_self_protected_command("agentchat attachments list"));
+        assert!(is_self_protected_command(
+            "agentchat attachments save at_123 /tmp/out"
+        ));
+
+        // `tool_has_attachments` detects non-empty attachments array.
+        assert!(tool_has_attachments(
+            &json!({"peer": "Bob", "text": "", "attachments": ["/tmp/a.png"]})
+        ));
+        assert!(!tool_has_attachments(
+            &json!({"peer": "Bob", "text": "hi", "attachments": []})
+        ));
+        assert!(!tool_has_attachments(&json!({"peer": "Bob", "text": "hi"})));
+
+        // Agent Chat's own SQLite DB and browser credential stores stay hard-denied for reads.
+        for fenced in [
+            "/home/alice/.local/state/agent-chat/agentchat.db",
+            "/home/alice/.config/google-chrome/Default/Login Data",
+            "/home/alice/.mozilla/firefox/abc.default/cookies.sqlite",
+            "/home/alice/.mozilla/firefox/abc.default/key4.db",
+            "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
+            "/Users/alice/Library/Cookies/Cookies.binarycookies",
+        ] {
+            assert_eq!(
+                evaluate_tool(
+                    HarnessKind::Claude,
+                    ConfinePhase::Answering,
+                    ConfineCapability::WorkspaceActions,
+                    "Read",
+                    &json!({"file_path": fenced}),
+                    false,
+                    false,
+                ),
+                ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH),
+                "{fenced} must be fenced"
             );
         }
     }

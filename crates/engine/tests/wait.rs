@@ -66,6 +66,7 @@ async fn law_l6_channel_and_hook_rewake_return_zero_items_even_with_hostile_peer
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -135,6 +136,7 @@ async fn law_l6_channel_and_hook_rewake_return_zero_items_even_with_hostile_peer
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -208,6 +210,7 @@ async fn leased_inbox_survives_disconnect_before_ack_and_commits_on_ack() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -328,6 +331,7 @@ async fn lease_scoped_drain_and_busy_wait_during_tainted_turn() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -366,6 +370,7 @@ async fn lease_scoped_drain_and_busy_wait_during_tainted_turn() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -420,6 +425,7 @@ async fn lease_scoped_drain_and_busy_wait_during_tainted_turn() {
                 ticket: bob_asked.ticket,
                 text: "Retry limit is 3.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await
@@ -448,6 +454,7 @@ async fn encrypted_inbox_persists_across_engine_restart() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -549,6 +556,7 @@ async fn stop_nudge_fires_once_for_pull_floor_and_never_during_active_lease() {
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -641,6 +649,7 @@ async fn end_to_end_two_daemon_live_mcp_round_trip_and_ipc_disconnect_release() 
                 refs: vec![],
                 wait_s: Some(0),
                 turn_budget: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -724,6 +733,7 @@ async fn end_to_end_two_daemon_live_mcp_round_trip_and_ipc_disconnect_release() 
                 ticket: asked.ticket.clone(),
                 text: "Port 8443.".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

@@ -1,9 +1,25 @@
 {
+  "$defs": {
+    "AttachmentOutboundPolicy": {
+      "description": "Outbound attachment policy (`Ord` == privilege order, Law L8; tighten-only remotely).\n\nDefault is [`Self::AllowOwnComputerWorkspace`] (Fitz `#890` / `#914`): clean human turns may\nsend files, and verified own-computer 1:1 peer turns may send git-tracked workspace files when\n`ActionPolicy >= AllowOwnComputers`, while external teammates and group chats stay blocked\nduring peer turns. Flipping `#[default]` cleanly switches the default if policy changes.",
+      "enum": [
+        "disabled",
+        "human_turn_only",
+        "allow_own_computer_workspace"
+      ],
+      "type": "string"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "`account.settings` response (read-only account safety toggles on this computer).",
   "properties": {
     "allow_own_computer_actions": {
       "type": "boolean"
+    },
+    "attachment_outbound_policy": {
+      "$ref": "#/$defs/AttachmentOutboundPolicy",
+      "default": "allow_own_computer_workspace",
+      "description": "Local outbound attachment policy (`AllowOwnComputerWorkspace` default, ICR ATTACH-001)."
     },
     "restrict_reads_to_workspace": {
       "type": "boolean"

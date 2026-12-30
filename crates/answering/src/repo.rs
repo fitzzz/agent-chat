@@ -105,6 +105,11 @@ fn fail_closed_policy() -> RepoPolicy {
         disable_auto_answer: true,
         extra_denied_globs: vec!["**".to_string()],
         max_action_policy: Some(ActionPolicy::AskBeforeActions),
+        disable_attachments: true,
+        max_attachment_bytes: Some(0),
+        max_attachment_outbound_policy: Some(
+            agentchat_protocol::AttachmentOutboundPolicy::Disabled,
+        ),
     }
 }
 

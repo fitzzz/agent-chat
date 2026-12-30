@@ -1626,6 +1626,7 @@ impl Engine {
         Ok(agentchat_ipc_contract::AccountSettingsResult {
             allow_own_computer_actions: st.allow_own_computer_actions,
             restrict_reads_to_workspace: st.restrict_reads_to_workspace,
+            attachment_outbound_policy: agentchat_protocol::AttachmentOutboundPolicy::default(),
         })
     }
 
@@ -4328,6 +4329,7 @@ impl Engine {
                 command_preview: preview.command_preview.clone(),
                 wait_deadline_ms: Some(now.saturating_add_secs(wait_s)),
             }),
+            attachments: Vec::new(),
         };
         let (tx, rx) = oneshot::channel();
         self.state().action_holds.insert(
@@ -4744,6 +4746,7 @@ mod tests {
                 participants: Vec::new(),
                 reply_expected: None,
                 private: false,
+                attachments: Vec::new(),
             },
             is_note: false,
             human_only: false,
@@ -5666,6 +5669,7 @@ mod tests {
                     refs: vec![],
                     turn_budget: None,
                     room: None,
+                    attachments: Vec::new(),
                 }),
             };
             let hdr = agentchat_protocol::EnvelopeHeader {

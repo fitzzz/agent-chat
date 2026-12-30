@@ -81,6 +81,7 @@ fn ask(peer: &str, text: &str) -> AskParams {
         wait_s: Some(0),
         refs: vec![],
         turn_budget: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -630,6 +631,7 @@ async fn agy_host_exits_and_resumes_same_conversation_preserving_share_and_catch
                 ticket: caught_up.ticket,
                 text: "Back online after agy resume!".into(),
                 refs: vec![],
+                attachments: Vec::new(),
             },
         )
         .await

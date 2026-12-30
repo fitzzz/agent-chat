@@ -127,6 +127,7 @@ impl Directory for NodeDirectory {
                 max_envelope_bytes: 262_144,
                 mailbox_ttl_s,
                 server_origins,
+                blobs: None,
             })
         })
     }

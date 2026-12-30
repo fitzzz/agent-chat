@@ -1,5 +1,23 @@
 {
   "$defs": {
+    "AttachmentInput": {
+      "description": "One local file attachment input passed to `mcp.ask` or `mcp.reply` (ICR ATTACH-001).",
+      "properties": {
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
     "ContentRef": {
       "oneOf": [
         {
@@ -104,6 +122,13 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "attachments": {
+      "description": "Optional push-only local file attachments (ICR ATTACH-001).",
+      "items": {
+        "$ref": "#/$defs/AttachmentInput"
+      },
+      "type": "array"
+    },
     "intent": {
       "$ref": "#/$defs/Intent",
       "default": "ask"

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`close_session` MCP tool params — ZERO caller-session args (Law L9).\n\nNOTE (U3 + TC-39): This struct stays free of serde unknown-field rejection attributes so\nschemas remain additive, while [`parse_close_session_params`] rejects unknown keys, explicit\n`null`, and blank selectors at the destructive tool/IPC dispatch boundary.",
+  "properties": {
+    "peer": {
+      "description": "Optional peer name, computer name, or shared session title to close/disconnect.\nOmit to close all active shares and connections for this session.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CloseSessionParams",
+  "type": "object"
+}

@@ -241,6 +241,7 @@ impl HostRoomMember {
             disconnected: self.disconnected_since.is_some(),
             private_capable: false,
             passive_wake: self.passive_wake,
+            attachments_capable: false,
         }
     }
 }
@@ -842,6 +843,9 @@ impl AskResultExt for AskResult {
             participants: Vec::new(),
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         }
     }
 
@@ -867,6 +871,9 @@ impl AskResultExt for AskResult {
             participants: outcome.participants,
             private: false,
             recipient_passive_wake: false,
+            sent_attachments: Vec::new(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: Vec::new(),
         }
     }
 }

@@ -179,6 +179,7 @@ fn action_card(deadline_ms: u64) -> ApprovalCard {
             command_preview: None,
             wait_deadline_ms: Some(Timestamp(deadline_ms)),
         }),
+        attachments: Vec::new(),
     }
 }
 
@@ -200,6 +201,7 @@ fn ask_card() -> ApprovalCard {
         received_at: Timestamp(2),
         peer_device: None,
         action_request: None,
+        attachments: Vec::new(),
     }
 }
 

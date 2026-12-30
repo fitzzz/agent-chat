@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId,
+    ActionPolicy, AnsweringMode, B64, BlobId, DeviceId, DevicePublicKeys, EnvelopeId, GrantId,
     ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, Timestamp,
 };
 use schemars::JsonSchema;
@@ -16,6 +16,56 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const SERVER_API_VERSION: u16 = 1;
+
+/// Server-advertised encrypted blob store capabilities on `GET /.well-known/agent-chat`
+/// (ICR ATTACH-001). Absent when blobs are disabled (`AGENTCHAT_BLOBS=off`) or on pre-v0.154
+/// servers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct BlobStoreInfo {
+    #[ts(type = "number")]
+    pub max_blob_bytes: u64,
+    pub part_bytes: u32,
+    pub ttl_s: u32,
+}
+
+/// `POST /api/v1/blobs`: register a new encrypted attachment blob upload session (ICR ATTACH-001).
+/// Law L7: carries ONLY opaque IDs, ciphertext sizes, digests, and cohort grants — zero filenames,
+/// MIME types, captions, or plaintext keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct CreateBlobRequest {
+    pub id: BlobId,
+    pub grant: GrantId,
+    /// Explicit recipient grant list (validated against the live session cohort) so the server
+    /// tracks per-recipient acks in `blob_recipients` and hard-deletes the blob immediately once
+    /// all intended 1:1 or group recipients download (Fitz `#889` / `T-164`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipient_grants: Vec<GrantId>,
+    pub fetch_verifier: B64,
+    #[ts(type = "number")]
+    pub sealed_bytes: u64,
+    pub part_bytes: u32,
+    pub sealed_sha256: B64,
+    #[serde(default)]
+    pub delete_on_ack: bool,
+}
+
+/// Content-free status of an encrypted attachment blob (`POST /api/v1/blobs`,
+/// `POST /api/v1/blobs/{id}/complete`, `GET /api/v1/blobs/{id}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct BlobStatus {
+    pub id: BlobId,
+    #[ts(type = "number")]
+    pub sealed_bytes: u64,
+    pub part_bytes: u32,
+    pub parts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_parts: Vec<u32>,
+    #[serde(default)]
+    pub complete: bool,
+    pub expires_at: Timestamp,
+    #[serde(default)]
+    pub fetched: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ServerInfo {
@@ -31,6 +81,9 @@ pub struct ServerInfo {
     /// Additive: older servers omit it and older clients ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_origins: Vec<String>,
+    /// Encrypted blob store parameters when attachments are enabled on this server (ICR ATTACH-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<BlobStoreInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -1110,5 +1163,55 @@ mod tests {
         );
         let roundtrip: ServerInfo = serde_json::from_value(alias_json).unwrap();
         assert_eq!(roundtrip, with_aliases);
+    }
+
+    #[test]
+    fn blob_server_contracts_are_additive_and_roundtrip() {
+        let legacy: ServerInfo = serde_json::from_value(serde_json::json!({
+            "api_version": 1,
+            "product_name": "agent-chat",
+            "server_signing_key": B64(vec![0u8; 32]),
+            "supports_ws_relay": true,
+            "supports_sse_fallback": true,
+            "max_envelope_bytes": 262_144,
+            "mailbox_ttl_s": 604_800
+        }))
+        .unwrap();
+        assert_eq!(legacy.blobs, None);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("blobs")
+                .is_none()
+        );
+
+        let req = CreateBlobRequest {
+            id: BlobId::from_timestamp_and_random(1_700_000_000_000, [1; 10]),
+            grant: GrantId::from_timestamp_and_random(1_700_000_000_000, [2; 10]),
+            recipient_grants: vec![
+                GrantId::from_timestamp_and_random(1_700_000_000_000, [3; 10]),
+                GrantId::from_timestamp_and_random(1_700_000_000_000, [4; 10]),
+            ],
+            fetch_verifier: B64(vec![7; 32]),
+            sealed_bytes: 26_214_400,
+            part_bytes: 26_214_384,
+            sealed_sha256: B64(vec![8; 32]),
+            delete_on_ack: true,
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(serde_json::from_value::<CreateBlobRequest>(v).unwrap(), req);
+
+        let status = BlobStatus {
+            id: req.id,
+            sealed_bytes: 26_214_400,
+            part_bytes: 26_214_384,
+            parts: 1,
+            uploaded_parts: vec![0],
+            complete: true,
+            expires_at: Timestamp(1_700_604_800_000),
+            fetched: false,
+        };
+        let sv = serde_json::to_value(&status).unwrap();
+        assert_eq!(serde_json::from_value::<BlobStatus>(sv).unwrap(), status);
     }
 }
