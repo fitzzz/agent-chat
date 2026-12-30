@@ -356,9 +356,9 @@ func (b *cliBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error) 
 // sending policy.
 func attachmentPolicyArgs(enabled bool) []string {
 	if enabled {
-		return []string{"settings", "attachments", "on"}
+		return []string{"settings", "attachments", "on", "--json"}
 	}
-	return []string{"settings", "attachments", "off"}
+	return []string{"settings", "attachments", "off", "--json"}
 }
 
 // isUnsupportedSubcommand reports whether stderr indicates an older agentchat
@@ -382,7 +382,8 @@ func isUnsupportedSubcommand(stderr string) bool {
 	return false
 }
 
-// SetAttachmentPolicy runs `agentchat settings attachments on|off`.
+// SetAttachmentPolicy runs `agentchat settings attachments on|off --json` with
+// the person's terminal on stdin so Law L9 TTY enforcement succeeds.
 // Rolling compatibility: if an older CLI binary does not recognize this
 // subcommand, treat it gracefully without failing setup.
 func (b *cliBackend) SetAttachmentPolicy(ctx context.Context, enabled bool) error {
@@ -390,6 +391,7 @@ func (b *cliBackend) SetAttachmentPolicy(ctx context.Context, enabled bool) erro
 	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
 	defer cancel()
 	cmd := b.command(ctx, args...)
+	cmd.Stdin = b.tty
 	out := &capped{max: maxErrorBytes}
 	errOut := &capped{max: maxErrorBytes}
 	cmd.Stdout, cmd.Stderr = out, errOut

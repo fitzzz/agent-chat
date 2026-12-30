@@ -513,6 +513,15 @@ pub fn card_model(card: &ApprovalCard, layout: CardLayout) -> CardModel {
         }
     };
     let mut visible_chips: Vec<String> = Vec::new();
+    if !card.attachments.is_empty() {
+        let n = card.attachments.len();
+        let label = if n == 1 {
+            format!("1 file ({})", clean_text(&card.attachments[0].name, 40))
+        } else {
+            format!("{n} files")
+        };
+        visible_chips.push(label);
+    }
     for chip in &card.risk_chips {
         if let Some(label) = humanize_panel_chip(&chip.label, card.intent)
             && !visible_chips.contains(&label)

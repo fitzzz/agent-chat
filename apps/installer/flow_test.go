@@ -194,7 +194,7 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	}
 	wantCall(t, f, "clients plan --enable agy,codex,opencode,cursor --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
-	wantCall(t, f, "settings attachments on\tstdin=null")
+	wantCall(t, f, "settings attachments on --json\tstdin=handle")
 	wantCall(t, f, "doctor --json\tstdin=null")
 	st := f.state()
 	for _, c := range st.Clients {
@@ -273,7 +273,7 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 	if f.called("clients plan") || f.called("clients apply") {
 		t.Fatal("with no harness switched there is nothing to plan or apply")
 	}
-	wantCall(t, f, "settings attachments on\tstdin=null")
+	wantCall(t, f, "settings attachments on --json\tstdin=handle")
 	if s := screen(m); !strings.Contains(s, "✓ Coding harnesses already up to date") || !strings.Contains(s, "Setup complete") {
 		t.Fatalf("expected the up-to-date line:\n%s", s)
 	}

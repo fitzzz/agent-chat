@@ -158,8 +158,8 @@ func fakeCLI(dir string, args []string) int {
 		}
 		return out
 	}
-	isSettingsAttachments := len(args) == 3 && args[0] == "settings" && args[1] == "attachments" && (args[2] == "on" || args[2] == "off")
-	if !has("--json") && !(len(args) > 0 && args[0] == "doctor") && !isSettingsAttachments {
+	isSettingsAttachments := len(args) >= 3 && args[0] == "settings" && args[1] == "attachments" && (args[2] == "on" || args[2] == "off")
+	if !has("--json") && !(len(args) > 0 && args[0] == "doctor") {
 		return fail(2, "the fake only speaks --json")
 	}
 	cmd := strings.Join(args, " ")
