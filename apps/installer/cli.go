@@ -352,6 +352,61 @@ func (b *cliBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error) 
 	return r, decode(brandCLI+" clients apply", out, &r, &r.ContractVersion)
 }
 
+// attachmentPolicyArgs returns the CLI arguments for setting the attachment
+// sending policy.
+func attachmentPolicyArgs(enabled bool) []string {
+	if enabled {
+		return []string{"settings", "attachments", "on"}
+	}
+	return []string{"settings", "attachments", "off"}
+}
+
+// isUnsupportedSubcommand reports whether stderr indicates an older agentchat
+// CLI binary that does not recognize the `settings attachments` subcommand.
+func isUnsupportedSubcommand(stderr string) bool {
+	low := strings.ToLower(stderr)
+	for _, needle := range []string{
+		"unrecognized subcommand",
+		"unknown subcommand",
+		"unknown command",
+		"invalid subcommand",
+		"unexpected argument 'settings'",
+		"unexpected argument 'attachments'",
+		"not supported",
+		"unsupported",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// SetAttachmentPolicy runs `agentchat settings attachments on|off`.
+// Rolling compatibility: if an older CLI binary does not recognize this
+// subcommand, treat it gracefully without failing setup.
+func (b *cliBackend) SetAttachmentPolicy(ctx context.Context, enabled bool) error {
+	args := attachmentPolicyArgs(enabled)
+	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
+	defer cancel()
+	cmd := b.command(ctx, args...)
+	out := &capped{max: maxErrorBytes}
+	errOut := &capped{max: maxErrorBytes}
+	cmd.Stdout, cmd.Stderr = out, errOut
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctxError(ctx, args)
+	}
+	stderr := errOut.buf.String()
+	if isUnsupportedSubcommand(stderr) {
+		return nil
+	}
+	return cliError(args, stderr, err)
+}
+
 // Doctor exits non-zero when a check fails but still prints its report, so
 // the report wins over the exit code.
 func (b *cliBackend) Doctor(ctx context.Context) (DoctorReport, error) {

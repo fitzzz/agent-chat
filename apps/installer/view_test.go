@@ -98,6 +98,18 @@ func walk(t *testing.T, w, h int, o options, visit func(m *model, where string))
 		at("tools switching")
 	}
 	press(m, "enter")
+	at("attachments")
+	press(m, "space")
+	for i := 0; i < 20; i++ {
+		frames(m, 1)
+		at("attachments off")
+	}
+	press(m, "right")
+	for i := 0; i < 20; i++ {
+		frames(m, 1)
+		at("attachments on")
+	}
+	press(m, "enter")
 	for i := 0; i < 4000 && m.apply.phase == applyRunning; i++ {
 		frames(m, 1)
 		at("apply running")
@@ -364,7 +376,7 @@ func TestApplyMovesOnOnlyWhenClean(t *testing.T) {
 	// preview line any more.
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 80, 24, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	for i := 0; i < 4000 && m.apply.phase == applyRunning; i++ {
 		frames(m, 1)
 		if s := screen(m); strings.Contains(s, "$ agentchat") {
@@ -391,7 +403,7 @@ func TestApplyMovesOnOnlyWhenClean(t *testing.T) {
 		s.DoctorFail = true
 	})
 	w := newTestModel(t, g.be, 80, 24, options{})
-	press(w, "enter", "enter", "enter")
+	press(w, "enter", "enter", "enter", "enter")
 	finishApply(t, w)
 	frames(w, 900)
 	if w.step != stepApply || !strings.Contains(screen(w), "Press enter to continue") {
@@ -431,7 +443,7 @@ func TestApplyWarningAndRestartNoteFitAllWindowSizes(t *testing.T) {
 			}}
 		})
 		m := newTestModel(t, f.be, sz[0], sz[1], options{noMotion: true})
-		press(m, "enter", "enter", "enter")
+		press(m, "enter", "enter", "enter", "enter")
 		finishApply(t, m)
 		checkFrame(t, m, fmt.Sprintf("%dx%d apply with warning", sz[0], sz[1]))
 	}

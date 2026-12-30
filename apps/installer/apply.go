@@ -13,7 +13,11 @@ import (
 //
 //  1. Commit staged binaries & background service (on fresh consent-first installs)
 //  2. agentchat clients plan + clients apply, when a harness was switched
-//  3. agentchat doctor
+//  3. agentchat settings attachments on|off
+//  4. agentchat doctor
+//
+// In --update-review mode, Apply runs only the selected update feature steps
+// (for v1, step 3) and records the reviewed feature IDs in seen-features.json.
 //
 // and then stops at 100% until the person presses enter (or moves on to Go Live
 // cleanly when there are no notes).
@@ -50,6 +54,7 @@ const (
 	kindInstall applyKind = iota
 	kindPlan
 	kindApply
+	kindAttachments
 	kindDoctor
 )
 
@@ -209,7 +214,7 @@ func (a *applyState) writing() bool {
 		return false
 	}
 	switch a.steps[a.idx].kind {
-	case kindInstall, kindApply:
+	case kindInstall, kindApply, kindAttachments:
 		return true
 	}
 	return false
@@ -221,10 +226,26 @@ func (m *model) startApply() {
 	a := &m.apply
 	run := a.run + 1
 	*a = applyState{phase: applyRunning, run: run}
-	a.enable, a.disable = m.harnessDelta()
 	m.quitting = false
 	m.progress.set(0)
 
+	if m.updateReview {
+		for _, f := range m.updateFeatures {
+			if f.Step == stepAttachments {
+				a.steps = append(a.steps, applyStep{kindAttachments, cmdline(attachmentPolicyArgs(m.attachmentsEnabled)...)})
+				a.rows = append(a.rows, applyRow{key: "attachments", label: "Attachments"})
+			}
+		}
+		if len(a.steps) == 0 {
+			a.phase = applyDone
+			m.recordSeenFeatures()
+			m.completed = true
+			m.progress.target = 1
+		}
+		return
+	}
+
+	a.enable, a.disable = m.harnessDelta()
 	if m.be.NeedsInstall() {
 		a.steps = append(a.steps, applyStep{kindInstall, "install"})
 		a.rows = append(a.rows, applyRow{key: "install", label: "Installing " + brandName})
@@ -242,6 +263,8 @@ func (m *model) startApply() {
 			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id), detail: "disconnect"})
 		}
 	}
+	a.steps = append(a.steps, applyStep{kindAttachments, cmdline(attachmentPolicyArgs(m.attachmentsEnabled)...)})
+	a.rows = append(a.rows, applyRow{key: "attachments", label: "Attachments"})
 	a.steps = append(a.steps, applyStep{kindDoctor, cmdline("doctor")})
 	a.rows = append(a.rows,
 		applyRow{key: "service", label: "Background service"},
@@ -276,6 +299,14 @@ func (m *model) runStep() tea.Cmd {
 		return m.call(func(ctx context.Context) tea.Msg {
 			_, err := be.Apply(ctx, plan)
 			return applyMsg{run: run, kind: kindApply, err: err}
+		})
+	case kindAttachments:
+		m.mutated = true
+		a.row("attachments").state = rowRunning
+		enabled := m.attachmentsEnabled
+		return m.call(func(ctx context.Context) tea.Msg {
+			err := be.SetAttachmentPolicy(ctx, enabled)
+			return applyMsg{run: run, kind: kindAttachments, err: err}
 		})
 	default:
 		a.row("service").state = rowRunning
@@ -356,6 +387,10 @@ func (m *model) next() {
 	}
 	if a.idx >= len(a.steps) {
 		a.phase = applyDone
+		m.recordSeenFeatures()
+		if m.updateReview {
+			m.completed = true
+		}
 		a.notes = 0
 		for _, r := range a.rows {
 			if r.state == rowWarn || r.state == rowFail {
@@ -557,10 +592,52 @@ func (m *model) finishStep(res applyMsg) {
 		}
 		m.next()
 
+	case kindAttachments:
+		if res.err != nil {
+			m.failApply(res.err.Error())
+			return
+		}
+		r := a.row("attachments")
+		r.state = rowOK
+		if m.attachmentsEnabled {
+			r.label = "Attachments enabled"
+		} else {
+			r.label = "Attachments disabled"
+		}
+		m.pops["task:attachments"] = 1
+		m.next()
+
 	case kindDoctor:
 		m.showDoctor(res)
 		m.next()
 	}
+}
+
+// recordSeenFeatures persists the reviewed feature IDs (in --update-review
+// mode) or all currently registered feature IDs (on a completed fresh install)
+// to seen-features.json. Demo runs never write to disk.
+func (m *model) recordSeenFeatures() {
+	if m.demo {
+		return
+	}
+	var ids []string
+	if m.updateReview {
+		ids = make([]string, len(m.updateFeatures))
+		for i, f := range m.updateFeatures {
+			ids[i] = f.ID
+		}
+	} else {
+		ids = registeredUpdateFeatureIDs()
+	}
+	path := m.seenFeaturesPath
+	if path == "" {
+		p, err := defaultSeenFeaturesPath()
+		if err != nil {
+			return
+		}
+		path = p
+	}
+	_ = markFeaturesSeen(path, ids)
 }
 
 // commitHarnesses records that the harness switches are now what is on disk,

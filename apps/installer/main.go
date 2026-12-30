@@ -49,6 +49,9 @@ func main() {
 		showVer       = flag.Bool("version", false, "print the version")
 		backdrop      = flag.String("backdrop", "auto", "the picture behind the pages: auto, wave, singularity, loom or matrix")
 		introF        = flag.String("intro", "spring", "the Welcome intro: spring (the sweep, then the wordmark on springs) or pulse")
+		updateReview  = flag.Bool("update-review", false, "review new opt-in features after updating")
+		featuresFlag  = flag.String("features", "", "comma-separated feature IDs to review with --update-review")
+		hasPending    = flag.Bool("has-pending-update-review", false, "exit 0 and print pending update-review feature IDs if any remain unseen")
 	)
 	flag.Usage = usage
 	flag.Parse()
@@ -56,6 +59,28 @@ func main() {
 	if *showVer {
 		fmt.Println(brandSelf + " " + version)
 		return
+	}
+	if *hasPending {
+		seenPath, _ := defaultSeenFeaturesPath()
+		pending := resolveUpdateFeatures(*featuresFlag, seenPath)
+		if len(pending) == 0 {
+			os.Exit(1)
+		}
+		ids := make([]string, len(pending))
+		for i, f := range pending {
+			ids[i] = f.ID
+		}
+		fmt.Println(strings.Join(ids, ","))
+		return
+	}
+	var reviewFeatures []UpdateFeature
+	var seenPath string
+	if *updateReview {
+		seenPath, _ = defaultSeenFeaturesPath()
+		reviewFeatures = resolveUpdateFeatures(*featuresFlag, seenPath)
+		if len(reviewFeatures) == 0 {
+			return
+		}
 	}
 	style, ok := parseBackdropStyle(*backdrop)
 	if !ok {
@@ -104,6 +129,14 @@ func main() {
 
 	interactive := term.IsTerminal(os.Stdout.Fd()) && term.IsTerminal(os.Stdin.Fd())
 	if *plain || !interactive {
+		if *updateReview {
+			printPlainUpdateReview(th, reviewFeatures, plainOptions{
+				demo:    *demo,
+				nudge:   !*plain,
+				cliPath: strings.TrimSpace(*cliPath),
+			})
+			return
+		}
 		printPlain(th, be, plainOptions{
 			demo:    *demo,
 			nudge:   !*plain,
@@ -116,11 +149,14 @@ func main() {
 	o := options{
 		noMotion: *reduced || *noMotion || os.Getenv(brandEnv+"REDUCED_MOTION") != "" ||
 			os.Getenv(brandEnv+"NO_MOTION") != "",
-		nativeClip: os.Getenv(brandEnv+"OSC52_ONLY") == "",
-		demo:       *demo,
-		server:     *server,
-		backdrop:   style,
-		intro:      introK,
+		nativeClip:       os.Getenv(brandEnv+"OSC52_ONLY") == "",
+		demo:             *demo,
+		server:           *server,
+		backdrop:         style,
+		intro:            introK,
+		updateReview:     *updateReview,
+		updateFeatures:   reviewFeatures,
+		seenFeaturesPath: seenPath,
 	}
 	if *light {
 		f := false
@@ -169,10 +205,13 @@ func usage() {
 		{"--backdrop <style>", "auto, wave, singularity, loom or matrix (v switches live)"},
 		{"--intro <style>", "spring (default) or pulse (i on Welcome switches)"},
 		{"--light, --dark", "Choose the palette"},
+		{"--update-review", "Review new opt-in features after updating"},
+		{"--features <ids>", "Comma-separated feature IDs for --update-review"},
+		{"--has-pending-update-review", "Exit 0 if unseen update-review features exist"},
 		{"--plain", "Print what was found on this PC and exit"},
 		{"--version", "Print the version"},
 	} {
-		p("  " + th.code.Render(fmt.Sprintf("%-26s", row[0])) + th.mute.Render(row[1]))
+		p("  " + th.code.Render(fmt.Sprintf("%-30s", row[0])) + th.mute.Render(row[1]))
 	}
 	p("")
 }
@@ -288,6 +327,26 @@ func printPlain(th theme, be Backend, o plainOptions) {
 	p("")
 }
 
+func printPlainUpdateReview(th theme, features []UpdateFeature, o plainOptions) {
+	p := func(s string) { lipgloss.Println(s) }
+	dot := th.dim.Render("·")
+	p("")
+	p(brandLine(th))
+	p("")
+	names := make([]string, len(features))
+	for i, f := range features {
+		names[i] = f.Title
+	}
+	p(shellRow(th, dot, "Updates", strings.Join(names, ", ")))
+	if o.nudge {
+		p("")
+		cmd := plainNextCommand(o) + " --update-review"
+		p(shellRow(th, th.gradientText("→", true), "Next step", "Run this in a terminal window to review updates:"))
+		p(shellRow(th, " ", "", th.code.Bold(true).Render(cmd)))
+	}
+	p("")
+}
+
 // printReceipt leaves a short, calm note in the scrollback after the
 // full-screen installer closes.
 func printReceipt(m *model) {
@@ -324,6 +383,12 @@ func receiptLines(m *model) []string {
 		p(shellRow(th, dot, "Closed", "Server changed; sign-in did not finish. Run again to sign in."))
 	case !m.completed:
 		p(shellRow(th, dot, "Closed", "Nothing was changed. Run it again any time."))
+	case m.updateReview:
+		status := "Attachments disabled"
+		if m.attachmentsEnabled {
+			status = "Attachments enabled"
+		}
+		p(shellRow(th, th.ok.Render("✓"), "All set", status))
 	default:
 		if m.readyDegraded() {
 			p(shellRow(th, th.warn.Render("!"), "Action", brandName+" setup finished, with items to fix"))

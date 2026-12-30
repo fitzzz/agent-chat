@@ -12,11 +12,13 @@ import (
 // process, opens a browser, touches the network or writes a file, so it is
 // safe to show anywhere. Its PC is a made-up one.
 type demoBackend struct {
-	mu      sync.Mutex
-	pace    time.Duration // one beat; tests set it to zero
-	signed  bool
-	server  string
-	clients []Client
+	mu                 sync.Mutex
+	pace               time.Duration // one beat; tests set it to zero
+	signed             bool
+	server             string
+	clients            []Client
+	attachmentsEnabled bool
+	attachmentsSet     bool
 }
 
 const demoServer = "https://chat.example.com"
@@ -138,6 +140,17 @@ func (d *demoBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error)
 	set(p.Enable, true)
 	set(p.Disable, false)
 	return ApplyResult{ContractVersion: contractVersion, TxID: "demo"}, nil
+}
+
+func (d *demoBackend) SetAttachmentPolicy(ctx context.Context, enabled bool) error {
+	if err := d.beat(ctx, 1); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.attachmentsEnabled = enabled
+	d.attachmentsSet = true
+	d.mu.Unlock()
+	return nil
 }
 
 func (d *demoBackend) Doctor(ctx context.Context) (DoctorReport, error) {

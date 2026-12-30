@@ -14,18 +14,23 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
+// defaultAttachmentsEnabled controls the initial state of the Attachments
+// opt-in toggle on both fresh installs and --update-review.
+const defaultAttachmentsEnabled = true
+
 type step int
 
 const (
 	stepWelcome step = iota
 	stepSignIn
 	stepTools
+	stepAttachments
 	stepApply
 	stepReady
 	stepCount
 )
 
-var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Apply", "Go Live"}
+var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Attachments", "Apply", "Go Live"}
 
 // Sign-in phases.
 const (
@@ -42,13 +47,16 @@ const (
 )
 
 type options struct {
-	noMotion   bool
-	forceDark  *bool
-	nativeClip bool   // also hand copied text to wl-copy / pbcopy / xclip
-	demo       bool   // the backend is a rehearsal
-	server     string // a server to offer on the Sign in step (--server)
-	backdrop   backdropStyle
-	intro      introKind
+	noMotion         bool
+	forceDark        *bool
+	nativeClip       bool   // also hand copied text to wl-copy / pbcopy / xclip
+	demo             bool   // the backend is a rehearsal
+	server           string // a server to offer on the Sign in step (--server)
+	backdrop         backdropStyle
+	intro            introKind
+	updateReview     bool            // existing-user feature review flow (--update-review)
+	updateFeatures   []UpdateFeature // ordered features to review in --update-review mode
+	seenFeaturesPath string          // optional override for seen-features.json (tests)
 }
 
 type model struct {
@@ -170,6 +178,14 @@ type model struct {
 	knobs     map[string]*spring
 	cur       int
 
+	// attachments & update-review
+	updateReview       bool
+	updateFeatures     []UpdateFeature
+	updateFeatureIdx   int
+	seenFeaturesPath   string
+	attachmentsEnabled bool
+	attachKnob         spring
+
 	// apply (per-run progress and cumulative committed receipt notes)
 	apply               applyState
 	appliedApprovals    []applyNote
@@ -201,7 +217,21 @@ type model struct {
 }
 
 func newModel(be Backend, o options) *model {
-	m := &model{be: be, noMotion: o.noMotion, nativeClip: o.nativeClip, demo: o.demo, wantServer: strings.TrimSpace(o.server), style: o.backdrop}
+	m := &model{
+		be:                 be,
+		noMotion:           o.noMotion,
+		nativeClip:         o.nativeClip,
+		demo:               o.demo,
+		wantServer:         strings.TrimSpace(o.server),
+		style:              o.backdrop,
+		updateReview:       o.updateReview,
+		updateFeatures:     append([]UpdateFeature(nil), o.updateFeatures...),
+		seenFeaturesPath:   o.seenFeaturesPath,
+		attachmentsEnabled: defaultAttachmentsEnabled,
+	}
+	if m.updateReview && len(m.updateFeatures) == 0 {
+		m.updateFeatures = append([]UpdateFeature(nil), registeredUpdateFeatures...)
+	}
 	m.intro.kind = o.intro
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.busy = &sync.WaitGroup{}
@@ -247,6 +277,8 @@ func newModel(be Backend, o options) *model {
 	m.installed = map[string]bool{}
 	m.disabled = map[string]bool{}
 	m.knobs = map[string]*spring{}
+	m.attachKnob = newSpring(13, 0.55)
+	m.attachKnob.set(b2f(m.attachmentsEnabled))
 	for i := range m.orbit {
 		m.orbit[i] = newSpring(4.2, 0.92) // a calm breath, the feel of a harness connecting
 	}
@@ -355,8 +387,11 @@ func (m *model) loadClients() tea.Cmd {
 }
 
 // preflight looks at this PC while the Welcome screen plays. Both calls are
-// read-only.
+// read-only. Update-review mode skips Sign in and Tools, so no preflight runs.
 func (m *model) preflight() tea.Cmd {
+	if m.updateReview {
+		return nil
+	}
 	return tea.Batch(m.loadStatus(), m.loadClients())
 }
 
@@ -473,17 +508,49 @@ func (m *model) isDefaultServer(u string) bool {
 	return u == "" || sameServerOrigin(u, m.status.DefaultServerURL)
 }
 
+type headerTab struct {
+	step  step
+	label string
+}
+
+func (m *model) headerTabs() []headerTab {
+	if m.updateReview {
+		tabs := make([]headerTab, 0, len(m.updateFeatures)+2)
+		tabs = append(tabs, headerTab{step: stepWelcome, label: "Welcome"})
+		for _, f := range m.updateFeatures {
+			tabs = append(tabs, headerTab{step: f.Step, label: f.Title})
+		}
+		tabs = append(tabs, headerTab{step: stepApply, label: "Done"})
+		return tabs
+	}
+	tabs := make([]headerTab, stepCount)
+	for i := step(0); i < stepCount; i++ {
+		tabs[i] = headerTab{step: i, label: stepNames[i]}
+	}
+	return tabs
+}
+
+func (m *model) activeTabIndex(tabs []headerTab) int {
+	for i, t := range tabs {
+		if t.step == m.step {
+			return i
+		}
+	}
+	return 0
+}
+
 // tabGeometry returns the x offset and width of each step label inside the
 // header column, or ok=false when the header is in compact mode.
-func (m *model) tabGeometry() (xs, ws [stepCount]int, ok bool) {
+func (m *model) tabGeometry() (tabs []headerTab, xs, ws []int, ok bool) {
+	tabs = m.headerTabs()
 	cw, _ := m.column()
 	gap := 3
 	total := func() int {
 		t := 0
-		for _, n := range stepNames {
-			t += lipgloss.Width(n)
+		for _, tab := range tabs {
+			t += lipgloss.Width(tab.label)
 		}
-		return t + gap*(int(stepCount)-1)
+		return t + gap*(len(tabs)-1)
 	}
 	brandW := lipgloss.Width(m.brandLabel()) + 2
 	if total()+brandW > cw {
@@ -493,25 +560,28 @@ func (m *model) tabGeometry() (xs, ws [stepCount]int, ok bool) {
 		gap = 1
 	}
 	if total()+brandW > cw {
-		return xs, ws, false
+		return tabs, nil, nil, false
 	}
+	xs = make([]int, len(tabs))
+	ws = make([]int, len(tabs))
 	x := cw - total()
-	for i, n := range stepNames {
-		xs[i], ws[i] = x, lipgloss.Width(n)
+	for i, tab := range tabs {
+		xs[i], ws[i] = x, lipgloss.Width(tab.label)
 		x += ws[i] + gap
 	}
-	return xs, ws, true
+	return tabs, xs, ws, true
 }
 
 func (m *model) syncTabs(snap bool) {
-	xs, ws, ok := m.tabGeometry()
+	tabs, xs, ws, ok := m.tabGeometry()
+	idx := m.activeTabIndex(tabs)
 	if !ok {
 		cw, _ := m.column()
 		m.tabX.target = 0
-		m.tabW.target = float64(cw) * float64(m.step+1) / float64(stepCount)
+		m.tabW.target = float64(cw) * float64(idx+1) / float64(max(1, len(tabs)))
 	} else {
-		m.tabX.target = float64(xs[m.step])
-		m.tabW.target = float64(ws[m.step])
+		m.tabX.target = float64(xs[idx])
+		m.tabW.target = float64(ws[idx])
 	}
 	if snap || m.noMotion {
 		m.tabX.snap()
@@ -661,7 +731,7 @@ func (m *model) needsFrames() bool {
 
 func (m *model) allSprings() []*spring {
 	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.wireOpen, &m.wire, &m.wireFill,
-		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock, &m.holeSpin, &m.nsSlide}
+		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock, &m.holeSpin, &m.nsSlide, &m.attachKnob}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
 	}
@@ -704,7 +774,7 @@ func (m *model) advance() {
 					}
 				}
 			}
-			if m.welcomeTyped() >= len([]rune(welcomeCTA)) {
+			if m.welcomeTyped() >= len([]rune(m.welcomeCTAText())) {
 				m.ctaArrow.target = 0
 			}
 		}
@@ -721,7 +791,11 @@ func (m *model) advance() {
 		// moment to register; any note keeps the page until enter.
 		if a := &m.apply; a.phase == applyDone && a.notes == 0 && m.progress.settled() {
 			if a.settled++; a.settled >= applyAutoFrames && !m.noMotion {
-				m.goTo(stepReady)
+				if m.updateReview {
+					m.pending = append(m.pending, m.quit())
+				} else {
+					m.goTo(stepReady)
+				}
 			}
 		}
 	case stepReady:
@@ -1187,7 +1261,20 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	case stepWelcome:
 		switch k {
 		case "enter", "space", "right", "l":
-			m.goTo(stepSignIn)
+			if m.updateReview {
+				m.updateFeatureIdx = 0
+				if len(m.updateFeatures) > 0 {
+					m.goTo(m.updateFeatures[0].Step)
+				} else {
+					return m.quit()
+				}
+			} else {
+				m.goTo(stepSignIn)
+			}
+		case "esc", "backspace":
+			if m.updateReview {
+				return m.requestQuit(false)
+			}
 		case "r":
 			m.startIntro()
 		}
@@ -1198,11 +1285,17 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	case stepTools:
 		return m.keyTools(k)
 
+	case stepAttachments:
+		return m.keyAttachments(k)
+
 	case stepApply:
 		switch k {
 		case "enter":
 			switch m.apply.phase {
 			case applyDone:
+				if m.updateReview {
+					return m.quit()
+				}
 				m.goTo(stepReady)
 			case applyFailed:
 				m.startApply()
@@ -1213,7 +1306,12 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		case "esc", "backspace":
 			if m.apply.phase != applyRunning {
-				m.goTo(stepTools)
+				if m.updateReview && len(m.updateFeatures) > 0 {
+					m.updateFeatureIdx = len(m.updateFeatures) - 1
+					m.goTo(m.updateFeatures[m.updateFeatureIdx].Step)
+				} else {
+					m.goTo(stepAttachments)
+				}
 			}
 		}
 
@@ -1360,9 +1458,48 @@ func (m *model) keyTools(k string) tea.Cmd {
 			toggle(c.ID, !all)
 		}
 	case "enter":
-		m.goTo(stepApply)
+		m.goTo(stepAttachments)
 	case "esc", "backspace":
 		m.goTo(stepSignIn)
+	}
+	return nil
+}
+
+func (m *model) setAttachments(on bool) {
+	m.attachmentsEnabled = on
+	m.attachKnob.target = b2f(on)
+	m.pops["attach"] = 1
+}
+
+func (m *model) keyAttachments(k string) tea.Cmd {
+	switch k {
+	case "space", "x":
+		m.setAttachments(!m.attachmentsEnabled)
+	case "left", "h":
+		m.setAttachments(false)
+	case "right", "l":
+		m.setAttachments(true)
+	case "enter":
+		if m.updateReview {
+			if m.updateFeatureIdx+1 < len(m.updateFeatures) {
+				m.updateFeatureIdx++
+				m.goTo(m.updateFeatures[m.updateFeatureIdx].Step)
+			} else {
+				m.goTo(stepApply)
+			}
+		} else {
+			m.goTo(stepApply)
+		}
+	case "esc", "backspace":
+		if m.updateReview {
+			if m.updateFeatureIdx > 0 {
+				m.updateFeatureIdx--
+				m.goTo(m.updateFeatures[m.updateFeatureIdx].Step)
+				return nil
+			}
+			return m.requestQuit(false)
+		}
+		m.goTo(stepTools)
 	}
 	return nil
 }
@@ -1386,10 +1523,14 @@ func (m *model) bindings() []key.Binding {
 	quit := kb("q", "quit")
 	switch m.step {
 	case stepWelcome:
-		if m.noMotion {
-			return []key.Binding{kb("enter", "set up"), kb("b", "backdrop"), quit}
+		enterDesc := "set up"
+		if m.updateReview {
+			enterDesc = "see updates"
 		}
-		return []key.Binding{kb("enter", "set up"), kb("r", "replay intro"), kb("b", "backdrop"), quit}
+		if m.noMotion {
+			return []key.Binding{kb("enter", enterDesc), kb("b", "backdrop"), quit}
+		}
+		return []key.Binding{kb("enter", enterDesc), kb("r", "replay intro"), kb("b", "backdrop"), quit}
 	case stepSignIn:
 		switch m.signPhase {
 		case signLoading:
@@ -1412,10 +1553,26 @@ func (m *model) bindings() []key.Binding {
 			}
 			return []key.Binding{kb("esc", "back"), quit}
 		}
-		return []key.Binding{kb("↑/↓", "move"), kb("space", "switch"), kb("a", "all"), kb("enter", "apply"), kb("esc", "back"), quit}
+		return []key.Binding{kb("↑/↓", "move"), kb("space", "switch"), kb("a", "all"), kb("enter", "continue"), kb("esc", "back"), quit}
+	case stepAttachments:
+		if m.updateReview {
+			enterDesc := "save"
+			if m.updateFeatureIdx+1 < len(m.updateFeatures) {
+				enterDesc = "continue"
+			}
+			escDesc := "cancel"
+			if m.updateFeatureIdx > 0 {
+				escDesc = "back"
+			}
+			return []key.Binding{kb("space", "switch"), kb("enter", enterDesc), kb("esc", escDesc), quit}
+		}
+		return []key.Binding{kb("space", "switch"), kb("enter", "apply"), kb("esc", "back"), quit}
 	case stepApply:
 		switch m.apply.phase {
 		case applyDone:
+			if m.updateReview {
+				return []key.Binding{kb("enter", "done")}
+			}
 			return []key.Binding{kb("enter", "continue"), kb("esc", "back"), quit}
 		case applyFailed:
 			return []key.Binding{kb("enter", "try again"), kb("esc", "back"), quit}
