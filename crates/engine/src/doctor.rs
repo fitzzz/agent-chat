@@ -312,6 +312,8 @@ mod tests {
                 directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
                 endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(vec![])),
                 answerers: vec![],
+                blobs: Arc::new(agentchat_ports::NoBlobStore),
+                vault: Arc::new(agentchat_testkit::MemVault::new()),
                 platform,
                 clock: clock as Arc<dyn agentchat_ports::Clock>,
                 entropy,

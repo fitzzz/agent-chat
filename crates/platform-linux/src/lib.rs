@@ -420,6 +420,8 @@ impl LinuxPlatform {
                 PathBuf::from("/usr/share/polkit-1/actions"),
                 Arc::clone(&self.runner),
             )),
+            fs: Arc::new(files::LinuxPrivateFs),
+            files: Arc::new(files::LinuxReceivedFiles::new(Arc::clone(&self.runner))),
         })
     }
 

@@ -14,10 +14,12 @@ workspace = true
 
 [dependencies]
 agentchat-connector-api.workspace = true
+agentchat-crypto.workspace = true
 agentchat-ipc-contract.workspace = true
 agentchat-platform-api.workspace = true
 agentchat-policy.workspace = true
 agentchat-protocol.workspace = true
+agentchat-scanner.workspace = true
 agentchat-server-contract.workspace = true
 async-trait.workspace = true
 futures-core.workspace = true

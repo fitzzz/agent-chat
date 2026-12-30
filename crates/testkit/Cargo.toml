@@ -20,12 +20,14 @@ agentchat-platform-api.workspace = true
 agentchat-policy.workspace = true
 agentchat-ports.workspace = true
 agentchat-protocol.workspace = true
+agentchat-scanner.workspace = true
 agentchat-server-contract.workspace = true
 async-trait.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 rand_core.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 zeroize.workspace = true
 

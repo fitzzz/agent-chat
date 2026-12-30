@@ -19,8 +19,9 @@ use agentchat_policy::{
     Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, InboxItemKind, Limits, PeerOrigin,
 };
 use agentchat_ports::{
-    Answerer, Clock, Directory, DirectoryError, EndpointId, Endpoints, Entropy, Link, LinkError,
-    RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError,
+    Answerer, AttachmentVault, BlobStore, Clock, Directory, DirectoryError, EndpointId, Endpoints,
+    Entropy, Link, LinkError, RingAttemptStatus, SharedNote, SharedSessionRecord, Store,
+    StoreError,
 };
 use agentchat_protocol::{
     AnsweringMode, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent,
@@ -990,6 +991,8 @@ pub struct Inner {
     pub directory: Arc<dyn Directory>,
     pub endpoints: Arc<dyn Endpoints>,
     pub answerers: Vec<Arc<dyn Answerer>>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub vault: Arc<dyn AttachmentVault>,
     pub identity: LocalIdentity,
     pub scanner: SharedScanner,
     pub dynamic_secrets: Mutex<Vec<NamedSecret>>,
@@ -1089,6 +1092,8 @@ impl Engine {
                 directory: parts.directory,
                 endpoints: parts.endpoints,
                 answerers: parts.answerers,
+                blobs: parts.blobs,
+                vault: parts.vault,
                 identity,
                 scanner,
                 dynamic_secrets,

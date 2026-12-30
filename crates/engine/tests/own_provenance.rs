@@ -465,6 +465,8 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
             directory: dir,
             endpoints: Arc::clone(&endpoints) as Arc<dyn agentchat_ports::Endpoints>,
             answerers: vec![],
+            blobs: Arc::new(agentchat_ports::NoBlobStore),
+            vault: Arc::new(agentchat_testkit::MemVault::new()),
         },
         cfg,
         identity,

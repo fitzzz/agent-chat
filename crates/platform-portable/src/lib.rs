@@ -12,6 +12,7 @@ pub mod caps;
 pub mod daemon_env;
 pub mod desktop;
 pub mod entropy;
+pub mod fs;
 pub mod inspector;
 pub mod ipc;
 pub mod paths;
@@ -24,7 +25,8 @@ use std::sync::Arc;
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::{
-    AppPaths as _, DaemonPlatform, LocalIpc, Os, PlatformCapabilities, PlatformError, ShellPlatform,
+    AppPaths as _, DaemonPlatform, LocalIpc, Os, PlatformCapabilities, PlatformError, PrivateFs,
+    ReceivedFiles, ShellPlatform,
 };
 
 pub use crate::caps::headless_capabilities;
@@ -34,6 +36,7 @@ pub use crate::desktop::{
     UnsupportedTray,
 };
 pub use crate::entropy::{fill_random, random_32, to_hex};
+pub use crate::fs::{PortablePrivateFs, PortableReceivedFiles, validate_safe_file_path};
 pub use crate::inspector::SysinfoInspector;
 pub use crate::ipc::{HardenedPortableIpc, PathHook, PortableIpc, current_user_id};
 pub use crate::paths::{ENDPOINT_FILE, PortablePaths, discover_endpoint, host_profile_pin_at};
@@ -49,6 +52,8 @@ pub struct HeadlessPlatform {
     secret_writer: Option<PrivateFileWriter>,
     ipc_prepare_dir: Option<PathHook>,
     ipc_harden_socket: Option<PathHook>,
+    private_fs: Option<Arc<dyn PrivateFs>>,
+    received_files: Option<Arc<dyn ReceivedFiles>>,
 }
 
 impl fmt::Debug for HeadlessPlatform {
@@ -58,6 +63,8 @@ impl fmt::Debug for HeadlessPlatform {
             .field("paths", &self.paths)
             .field("has_secret_writer", &self.secret_writer.is_some())
             .field("has_ipc_hooks", &self.ipc_prepare_dir.is_some())
+            .field("has_private_fs", &self.private_fs.is_some())
+            .field("has_received_files", &self.received_files.is_some())
             .finish()
     }
 }
@@ -88,6 +95,8 @@ impl HeadlessPlatform {
             secret_writer: None,
             ipc_prepare_dir: None,
             ipc_harden_socket: None,
+            private_fs: None,
+            received_files: None,
         }
     }
 
@@ -103,6 +112,20 @@ impl HeadlessPlatform {
     pub fn with_ipc_hooks(mut self, prepare_dir: PathHook, harden_socket: PathHook) -> Self {
         self.ipc_prepare_dir = Some(prepare_dir);
         self.ipc_harden_socket = Some(harden_socket);
+        self
+    }
+
+    /// Installs an OS-specific [`PrivateFs`] implementation.
+    #[must_use]
+    pub fn with_private_fs(mut self, fs: Arc<dyn PrivateFs>) -> Self {
+        self.private_fs = Some(fs);
+        self
+    }
+
+    /// Installs an OS-specific [`ReceivedFiles`] implementation.
+    #[must_use]
+    pub fn with_received_files(mut self, files: Arc<dyn ReceivedFiles>) -> Self {
+        self.received_files = Some(files);
         self
     }
 
@@ -149,6 +172,14 @@ impl HeadlessPlatform {
             sandbox: Arc::new(NoSandbox),
             lifecycle: Arc::new(HeadlessLifecycle),
             presence: Arc::new(NoPresence),
+            fs: self
+                .private_fs
+                .clone()
+                .unwrap_or_else(|| Arc::new(PortablePrivateFs)),
+            files: self
+                .received_files
+                .clone()
+                .unwrap_or_else(|| Arc::new(PortableReceivedFiles)),
         }
     }
 

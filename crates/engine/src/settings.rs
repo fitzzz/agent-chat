@@ -2002,6 +2002,8 @@ mod tests {
                 directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
                 endpoints: Arc::new(agentchat_testkit::FakeEndpoints::new(Vec::new())),
                 answerers: Vec::new(),
+                blobs: Arc::new(agentchat_ports::NoBlobStore),
+                vault: Arc::new(agentchat_testkit::MemVault::new()),
                 platform,
                 clock,
                 entropy,

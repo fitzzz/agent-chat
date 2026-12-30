@@ -647,6 +647,8 @@ async fn daemon_run_serves_ipc_with_cookie_file_and_shuts_down() {
                 partial: None,
             },
         })],
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     };
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(Daemon::run(
@@ -833,6 +835,8 @@ async fn daemon_run_rotates_cookie_and_second_instance_fails_before_clobbering_c
         directory: Arc::new(FakeDirectory::new()),
         endpoints: Arc::new(FakeEndpoints::new(Vec::new())),
         answerers: vec![],
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     };
     let err = Daemon::run(parts, DaemonConfig::default(), CancellationToken::new())
         .await
@@ -852,6 +856,8 @@ async fn daemon_run_rotates_cookie_and_second_instance_fails_before_clobbering_c
         directory: Arc::new(FakeDirectory::new()),
         endpoints: Arc::new(FakeEndpoints::new(Vec::new())),
         answerers: vec![],
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     };
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(Daemon::run(

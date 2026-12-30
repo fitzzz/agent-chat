@@ -1666,6 +1666,8 @@ mod tests {
                         repo_root: None,
                     }])),
                     answerers: vec![],
+                    blobs: Arc::new(agentchat_ports::NoBlobStore),
+                    vault: Arc::new(agentchat_testkit::MemVault::new()),
                     platform,
                     clock: clock.clone(),
                     entropy: entropy.clone(),

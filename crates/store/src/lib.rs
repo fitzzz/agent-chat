@@ -25,6 +25,7 @@
 //!   with `crypto::audit_head_mac` under `DeviceSecret::derive_audit_key`.
 
 mod schema;
+pub mod vault;
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -56,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use schema::SCHEMA_VERSION;
+pub use vault::FsAttachmentVault;
 
 /// Metadata filename written next to `agentchat.db` before a forward schema migration
 /// (`PRAGMA user_version < SCHEMA_VERSION`) so health-gate or `--rollback` recovery can

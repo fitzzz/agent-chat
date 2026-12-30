@@ -1518,6 +1518,8 @@ fn dummy_parts_with_root(
         directory: Arc::new(directory.clone()),
         endpoints: endpoints.clone(),
         answerers: vec![m1.clone(), m2.clone()],
+        blobs: Arc::new(agentchat_ports::NoBlobStore),
+        vault: Arc::new(agentchat_testkit::MemVault::new()),
     }
 }
 

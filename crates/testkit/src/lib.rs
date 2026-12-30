@@ -2,7 +2,12 @@
 
 //! Frozen Ring-2 hermetic test doubles (`FakeClock`, `SeededEntropy`, `InMemoryStore`,
 //! `SimNet`, `FakeDirectory`, `FakeEndpoints`, `FakeAnswerer`, `FakeRepoReader`,
-//! `FakeWorkerRuntime`, and `FakePlatform` for `DaemonPlatform` / `ShellPlatform`).
+//! `FakeWorkerRuntime`, `FakeBlobStore`, `MemVault`, and `FakePlatform` for
+//! `DaemonPlatform` / `ShellPlatform`).
+
+pub mod attachments;
+
+pub use attachments::{FakeBlobStore, FakePrivateFs, FakeReceivedFiles, MemVault};
 
 use core::convert::Infallible;
 use core::fmt;
@@ -1969,6 +1974,8 @@ pub fn fake_daemon_platform(root: PathBuf) -> DaemonPlatform {
         }),
         lifecycle: Arc::new(FakeLifecycle),
         presence: Arc::new(FakeUserPresence),
+        fs: Arc::new(FakePrivateFs::default()),
+        files: Arc::new(FakeReceivedFiles::default()),
     }
 }
 
