@@ -27,6 +27,7 @@ type Backend interface {
 	Setup(ctx context.Context, server string, emit func(SetupEvent)) error
 	Plan(ctx context.Context, enable, disable []string, claudeChannel bool) (Plan, error)
 	Apply(ctx context.Context, plan Plan) (ApplyResult, error)
+	SetAttachmentPolicy(ctx context.Context, enabled bool) error
 	Doctor(ctx context.Context) (DoctorReport, error)
 }
 

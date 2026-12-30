@@ -19,11 +19,28 @@ const (
 	welcomeTypeStep  = 2 // frames per typed character
 	welcomeCTA       = "enter to set up on this computer"
 	welcomeTagline   = "Let your AI agents talk to your teammates' agents."
+
+	updateReviewCTA     = "Press Enter to see updates"
+	updateReviewTagline = "What's new in " + brandName + "."
 )
+
+func (m *model) welcomeCTAText() string {
+	if m.updateReview {
+		return updateReviewCTA
+	}
+	return welcomeCTA
+}
+
+func (m *model) welcomeTaglineText() string {
+	if m.updateReview {
+		return updateReviewTagline
+	}
+	return welcomeTagline
+}
 
 // welcomeTyped is how many characters of the call to action are on screen.
 func (m *model) welcomeTyped() int {
-	n := len([]rune(welcomeCTA))
+	n := len([]rune(m.welcomeCTAText()))
 	if m.noMotion {
 		return n
 	}
@@ -99,7 +116,7 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 	tag := ""
 	if wf >= welcomeTaglineAt {
 		f := math.Min(1, float64(wf-welcomeTaglineAt)/22)
-		tag = lipgloss.NewStyle().Foreground(mix(th.line, th.text, f)).Render(welcomeTagline)
+		tag = lipgloss.NewStyle().Foreground(mix(th.line, th.text, f)).Render(m.welcomeTaglineText())
 	}
 	out = append(out, center(tag, cw), "", "")
 	out = append(out, center(m.viewWelcomeCTA(), cw))
@@ -111,12 +128,17 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 // width throughout, so nothing shifts while it types.
 func (m *model) viewWelcomeCTA() string {
 	th := m.th
-	cta := []rune(welcomeCTA)
+	ctaStr := m.welcomeCTAText()
+	cta := []rune(ctaStr)
 	n := m.welcomeTyped()
+	hiStart, hiEnd := 0, 5
+	if m.updateReview {
+		hiStart, hiEnd = 6, 11 // "Enter" in "Press Enter to see updates"
+	}
 	const room = ctaArrowPark + 2 // cells kept after the text for the chevron
 	var b strings.Builder
 	for i := 0; i < n; i++ {
-		if i < 5 {
+		if i >= hiStart && i < hiEnd {
 			b.WriteString(th.accent.Bold(true).Render(string(cta[i])))
 		} else {
 			b.WriteString(th.mute.Render(string(cta[i])))
@@ -432,7 +454,118 @@ func (m *model) viewTools(cw, bodyH int) block {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 4 · Apply
+// 4 · Attachments: single opt-in toggle
+// ─────────────────────────────────────────────────────────────────────────────
+
+const attachmentsToggleLabel = "Allow your agent to send file attachments when you ask"
+
+type richSpan struct {
+	text  string
+	style lipgloss.Style
+}
+
+// wrapRich wraps styled text spans into self-contained ANSI lines of at most w
+// visual cells so each line composites cleanly over the backdrop.
+func wrapRich(w int, spans ...richSpan) []string {
+	if w < 8 {
+		w = 8
+	}
+	type token struct {
+		word  string
+		style lipgloss.Style
+		w     int
+	}
+	var toks []token
+	for _, sp := range spans {
+		for _, word := range strings.Fields(sp.text) {
+			toks = append(toks, token{word: word, style: sp.style, w: lipgloss.Width(word)})
+		}
+	}
+	if len(toks) == 0 {
+		return nil
+	}
+	var lines []string
+	var cur strings.Builder
+	curW := 0
+	for _, tk := range toks {
+		if curW > 0 && curW+1+tk.w > w {
+			lines = append(lines, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+		if curW > 0 {
+			cur.WriteByte(' ')
+			curW++
+		}
+		cur.WriteString(tk.style.Render(tk.word))
+		curW += tk.w
+	}
+	if curW > 0 {
+		lines = append(lines, cur.String())
+	}
+	return lines
+}
+
+func (m *model) viewAttachments(cw, bodyH int) block {
+	th := m.th
+	bw := min(cw, 66)
+
+	var out []string
+	out = append(out, center(th.title.Render("Attachments"), bw), "")
+
+	pos := b2f(m.attachmentsEnabled)
+	if !m.noMotion {
+		pos = m.attachKnob.pos
+	}
+	sw := pill(th, pos, true)
+	stateText := th.dim.Render("Off")
+	if m.attachmentsEnabled {
+		stateText = lipgloss.NewStyle().Foreground(m.popColor("attach", th.green)).Bold(true).Render("On ")
+	}
+	rightPart := sw + " " + stateText
+	rightW := lipgloss.Width(rightPart)
+	labelMaxW := max(16, bw-2-2-rightW)
+	labelLines := wrap(attachmentsToggleLabel, labelMaxW)
+	for i, l := range labelLines {
+		if i == 0 {
+			left := m.arrow(true) + th.strong.Render(l)
+			gap := max(2, bw-lipgloss.Width(left)-rightW)
+			out = append(out, left+strings.Repeat(" ", gap)+rightPart)
+		} else {
+			out = append(out, "  "+th.strong.Render(l))
+		}
+	}
+
+	out = append(out, "")
+	proseW := max(20, bw-2)
+	para1 := wrapRich(proseW,
+		richSpan{"Files are end-to-end encrypted through the " + brandName + " relay and", th.mute},
+		richSpan{"automatically deleted from the server as soon as all recipients receive them", th.strong},
+		richSpan{"(or after 7 days if someone stays offline).", th.mute},
+	)
+	for _, l := range para1 {
+		out = append(out, "  "+l)
+	}
+	if bodyH >= 18 {
+		out = append(out, "")
+	}
+	para2 := wrapRich(proseW,
+		richSpan{"If turned off, your agent cannot send files and will offer to let you turn this setting on later.", th.mute},
+	)
+	for _, l := range para2 {
+		out = append(out, "  "+l)
+	}
+
+	ctaText := "Press enter to continue"
+	if m.updateReview && m.updateFeatureIdx+1 >= len(m.updateFeatures) {
+		ctaText = "Press enter to save"
+	}
+	out = append(out, "", center(m.cta(ctaText), bw))
+	return block{lines: out, w: bw}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5 · Apply
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (m *model) viewApply(cw, bodyH int) block {
@@ -440,7 +573,18 @@ func (m *model) viewApply(cw, bodyH int) block {
 	a := &m.apply
 	bw := min(cw, 74)
 	title := "Setting up " + brandName
+	if m.updateReview {
+		title = "Updating " + brandName
+	}
 	switch {
+	case m.updateReview && a.phase == applyDone:
+		if m.attachmentsEnabled {
+			title = "All set · Attachments enabled"
+		} else {
+			title = "All set · Attachments disabled"
+		}
+	case m.updateReview && a.phase == applyFailed:
+		title = "Could not save setting"
 	case a.phase == applyDone && a.notes == 0:
 		title = "Setup complete"
 	case a.phase == applyDone:
@@ -539,7 +683,11 @@ func (m *model) viewApply(cw, bodyH int) block {
 	last := ""
 	switch a.phase {
 	case applyDone:
-		last = center(m.cta("Press enter to continue"), bw)
+		if m.updateReview {
+			last = center(m.cta("Press enter to finish"), bw)
+		} else {
+			last = center(m.cta("Press enter to continue"), bw)
+		}
 	case applyFailed:
 		out = append(out, "")
 		for _, l := range wrap(a.failure, bw)[:min(2, len(wrap(a.failure, bw)))] {

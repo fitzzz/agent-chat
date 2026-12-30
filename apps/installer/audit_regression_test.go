@@ -46,7 +46,7 @@ func TestPlanNotesSurfaceOnApplyAndReceipt(t *testing.T) {
 		s.PlanNotes = map[string][]string{"cursor": {note}}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if s := screen(m); !strings.Contains(s, "cursor-agent mcp enable agent-chat") {
 		t.Fatalf("Apply screen missing approval note:\n%s", s)
@@ -71,7 +71,7 @@ func TestDegradedReadyAndReceiptPreserveFailures(t *testing.T) {
 		}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Tools -> Apply
+	press(m, "enter", "enter", "enter", "enter") // Tools -> Attachments -> Apply
 	finishApply(t, m)
 	press(m, "enter") // Ready
 
@@ -150,7 +150,7 @@ func TestApplyRetriesOnlyConfirmedStalePlanWhenNotQuitting(t *testing.T) {
 		s.ApplyBadJSON = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyFailed {
 		t.Fatalf("malformed apply reply must fail, got phase %d", m.apply.phase)
@@ -171,7 +171,7 @@ func TestApplyRetriesOnlyConfirmedStalePlanWhenNotQuitting(t *testing.T) {
 		s.ApplyError = "permission denied writing config"
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter")
+	press(m2, "enter", "enter", "enter", "enter")
 	finishApply(t, m2)
 	if m2.apply.phase != applyFailed || !strings.Contains(m2.apply.failure, "permission denied") {
 		t.Fatalf("permission error must fail with diagnostic, phase=%d err=%q", m2.apply.phase, m2.apply.failure)
@@ -208,7 +208,7 @@ func TestSmallWindowEscWaitsForWriteAndEarlyQuitSkipsPendingApply(t *testing.T) 
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Tools -> Apply (not started yet)
+	press(m, "enter", "enter", "enter", "enter") // Tools -> Attachments -> Apply (not started yet)
 	if m.apply.writing() {
 		t.Fatal("pending apply step must not report writing() before it is issued")
 	}
@@ -224,7 +224,7 @@ func TestSmallWindowEscWaitsForWriteAndEarlyQuitSkipsPendingApply(t *testing.T) 
 		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter")
+	press(m2, "enter", "enter", "enter", "enter")
 	asked, quit := false, false
 	for i := 0; i < 2000 && !quit; i++ {
 		cmd := m2.handle(frameMsg(time.Time{}))
@@ -254,7 +254,7 @@ func TestDemoModeSimulatesClipboardAndAppliesInventory(t *testing.T) {
 		t.Fatal("demo mode must not emit clipboard commands")
 	}
 	press(m, "enter", "enter") // Sign in
-	press(m, "enter", "enter")
+	press(m, "enter", "enter", "enter")
 	finishApply(t, m)
 	list, err := d.Clients(context.Background())
 	if err != nil {
@@ -314,7 +314,7 @@ func TestBlockedHarnessIncludesCompanionSkipNote(t *testing.T) {
 		s.BlockedPaired = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	press(m, "enter")
 	rec := strings.Join(receipt(m), "\n")
@@ -450,8 +450,8 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 		t.Fatalf("untouched disabled inventory must have empty delta, got enable=%v disable=%v", en, dis)
 	}
 
-	// Walk straight through Tools -> Apply without touching switches.
-	press(m, "enter", "enter", "enter")
+	// Walk straight through Tools -> Attachments -> Apply without touching switches.
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if f.called("clients plan") || f.called("clients apply") {
 		t.Fatalf("untouched disabled Cursor/Codex must trigger zero edits, calls: %v", f.calls())
@@ -462,7 +462,7 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 	}
 
 	// Go back to Tools, toggle Codex ON, and Apply: Codex should now be enabled/repaired.
-	press(m, "esc") // Apply -> Tools
+	press(m, "esc", "esc") // Apply -> Attachments -> Tools
 	if m.step != stepTools {
 		t.Fatalf("expected stepTools, got %d", m.step)
 	}
@@ -471,7 +471,7 @@ func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
 	if !m.selected["codex"] {
 		t.Fatal("expected codex to be selected after space")
 	}
-	press(m, "enter") // Tools -> Apply
+	press(m, "enter", "enter") // Tools -> Attachments -> Apply
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable codex --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
@@ -564,7 +564,7 @@ func TestClaudeChannelPreservedInPlanArgs(t *testing.T) {
 		s.Clients[1].ClaudeChannel = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable claude --claude-channel --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
@@ -753,12 +753,12 @@ func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *t
 		s.RestartNote = restartNote
 	})
 	m2 := newTestModel(t, f2.be, 120, 38, options{})
-	press(m2, "enter", "enter", "enter") // enable agy + cursor
+	press(m2, "enter", "enter", "enter", "enter") // enable agy + cursor
 	finishApply(t, m2)
 
 	m2.goTo(stepTools)
 	press(m2, "down", "space") // toggle cursor OFF, keep agy ON
-	press(m2, "enter")
+	press(m2, "enter", "enter")
 	finishApply(t, m2)
 	press(m2, "enter") // Ready
 	recAfterCursorOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")
@@ -771,7 +771,7 @@ func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *t
 
 	m2.goTo(stepTools)
 	press(m2, "up", "space") // toggle agy OFF too
-	press(m2, "enter")
+	press(m2, "enter", "enter")
 	finishApply(t, m2)
 	press(m2, "enter") // Ready
 	recAfterAllOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")

@@ -68,6 +68,11 @@ func TestZeroConfigLogicInGo(t *testing.T) {
 	}
 	for name, text := range sources(t, false) {
 		for _, f := range forbidden {
+			// seen_features.go is the sole file allowed to read/write the
+			// installer's own seen-features.json state file (not a harness config).
+			if name == "seen_features.go" && (f.what == "writing, moving or linking a file" || f.what == "reading a file") {
+				continue
+			}
 			re := regexp.MustCompile(f.pattern)
 			for i, l := range strings.Split(text, "\n") {
 				if re.MatchString(l) {
@@ -95,13 +100,14 @@ func TestZeroConfigLogicInGo(t *testing.T) {
 	}
 }
 
-// Every command the installer can send is one of the documented JSON
+// Every command the installer can send is one of the documented CLI
 // commands, and nothing else.
 func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.Clients[2].Configured = true })
 	m := newTestModel(t, f.be, 120, 38, options{})
 	press(m, "enter", "enter", "enter")
-	press(m, "down", "down", "space", "enter") // Codex off, straight to Apply
+	press(m, "down", "down", "space", "enter") // Codex off -> Attachments
+	press(m, "enter")                          // Attachments -> Apply
 	finishApply(t, m)
 	allowed := []*regexp.Regexp{
 		regexp.MustCompile(`^status --json$`),
@@ -109,6 +115,7 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 		regexp.MustCompile(`^clients list --json$`),
 		regexp.MustCompile(`^clients plan( --enable [a-z,]+)?( --disable [a-z,]+)?( --claude-channel)? --json$`),
 		regexp.MustCompile(`^clients apply --plan-stdin --yes --json$`),
+		regexp.MustCompile(`^settings attachments (on|off)$`),
 		regexp.MustCompile(`^doctor --json$`),
 	}
 	seen := map[string]bool{}
@@ -123,7 +130,7 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 		}
 		seen[strings.Join(strings.Fields(line)[:min(2, len(strings.Fields(line)))], " ")] = true
 	}
-	for _, want := range []string{"status --json", "setup --server", "clients list", "clients plan", "clients apply", "doctor --json"} {
+	for _, want := range []string{"status --json", "setup --server", "clients list", "clients plan", "clients apply", "settings attachments", "doctor --json"} {
 		if !seen[want] {
 			t.Errorf("the journey never sent %q (saw %v)", want, fmt.Sprint(seen))
 		}

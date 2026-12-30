@@ -47,9 +47,12 @@ type fakeState struct {
 	DoctorWarnings []Finding           `json:"doctor_warnings,omitempty"`
 	PlanNotes      map[string][]string `json:"plan_notes,omitempty"`
 	PlanWarnings   map[string][]string `json:"plan_warnings,omitempty"`
-	PlanFixes      map[string]string   `json:"plan_fixes,omitempty"`
-	RestartNote    string              `json:"restart_note,omitempty"`
-	LastPlan       string              `json:"last_plan"`
+	PlanFixes              map[string]string   `json:"plan_fixes,omitempty"`
+	RestartNote            string              `json:"restart_note,omitempty"`
+	LastPlan               string              `json:"last_plan"`
+	Attachments            *bool               `json:"attachments,omitempty"`
+	AttachmentsUnsupported bool                `json:"attachments_unsupported,omitempty"`
+	AttachmentsError       string              `json:"attachments_error,omitempty"`
 }
 
 type fakeClient struct {
@@ -155,12 +158,30 @@ func fakeCLI(dir string, args []string) int {
 		}
 		return out
 	}
-	if !has("--json") && !(len(args) > 0 && args[0] == "doctor") {
+	isSettingsAttachments := len(args) == 3 && args[0] == "settings" && args[1] == "attachments" && (args[2] == "on" || args[2] == "off")
+	if !has("--json") && !(len(args) > 0 && args[0] == "doctor") && !isSettingsAttachments {
 		return fail(2, "the fake only speaks --json")
 	}
 	cmd := strings.Join(args, " ")
 
 	switch {
+	case isSettingsAttachments:
+		if s.AttachmentsUnsupported {
+			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'settings'")
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, "Usage: agentchat <COMMAND>")
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, "For more information, try '--help'.")
+			return 2
+		}
+		if s.AttachmentsError != "" {
+			return fail(1, s.AttachmentsError)
+		}
+		on := args[2] == "on"
+		s.Attachments = &on
+		saveFake(dir, s)
+		return 0
+
 	case cmd == "status --json":
 		var server interface{}
 		if s.Server != "" {
@@ -471,7 +492,7 @@ func (f *fake) calls() []string {
 func (f *fake) mutating() []string {
 	var out []string
 	for _, c := range f.calls() {
-		if strings.HasPrefix(c, "setup") || strings.HasPrefix(c, "clients apply") {
+		if strings.HasPrefix(c, "setup") || strings.HasPrefix(c, "clients apply") || strings.HasPrefix(c, "settings attachments") {
 			out = append(out, c)
 		}
 	}

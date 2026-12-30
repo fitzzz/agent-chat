@@ -28,7 +28,11 @@ type block struct {
 func (m *model) View() tea.View {
 	var v tea.View
 	v.AltScreen = true
-	v.WindowTitle = brandName + " Setup"
+	if m.updateReview {
+		v.WindowTitle = brandName + " Update"
+	} else {
+		v.WindowTitle = brandName + " Setup"
+	}
 	if m.width == 0 || m.height == 0 {
 		return v
 	}
@@ -126,27 +130,28 @@ func (m *model) viewHeader(cw int) []string {
 	th := m.th
 	brand := m.brandLabel()
 
-	xs, _, ok := m.tabGeometry()
+	tabs, xs, _, ok := m.tabGeometry()
+	activeIdx := m.activeTabIndex(tabs)
 	var line1 string
 	if ok {
 		var b strings.Builder
 		b.WriteString(padTo(brand, xs[0]))
-		for i, name := range stepNames {
+		for i, tab := range tabs {
 			if i > 0 {
-				b.WriteString(strings.Repeat(" ", xs[i]-xs[i-1]-lipgloss.Width(stepNames[i-1])))
+				b.WriteString(strings.Repeat(" ", xs[i]-xs[i-1]-lipgloss.Width(tabs[i-1].label)))
 			}
 			switch {
-			case step(i) == m.step:
-				b.WriteString(th.gradientText(name, true))
-			case step(i) < m.step:
-				b.WriteString(th.mute.Render(name))
+			case i == activeIdx:
+				b.WriteString(th.gradientText(tab.label, true))
+			case i < activeIdx:
+				b.WriteString(th.mute.Render(tab.label))
 			default:
-				b.WriteString(th.dim.Render(name))
+				b.WriteString(th.dim.Render(tab.label))
 			}
 		}
 		line1 = b.String()
 	} else {
-		right := th.mute.Render(fmt.Sprintf("Step %d of %d · ", int(m.step)+1, int(stepCount))) + th.gradientText(stepNames[m.step], true)
+		right := th.mute.Render(fmt.Sprintf("Step %d of %d · ", activeIdx+1, len(tabs))) + th.gradientText(tabs[activeIdx].label, true)
 		gap := max(1, cw-lipgloss.Width(brand)-lipgloss.Width(right))
 		line1 = brand + strings.Repeat(" ", gap) + right
 	}
@@ -172,8 +177,12 @@ func (m *model) viewHeader(cw int) []string {
 // A rehearsal says so, so it can never be mistaken for the real thing.
 func (m *model) brandLabel() string {
 	th := m.th
+	mode := " Setup "
+	if m.updateReview {
+		mode = " Update "
+	}
 	s := "🤖 " +
-		th.strong.Render(brandName) + th.dim.Render(" Setup "+versionTag)
+		th.strong.Render(brandName) + th.dim.Render(mode+versionTag)
 	if m.demo {
 		s += " " + lipgloss.NewStyle().Foreground(th.onAccent).Background(th.amber).Bold(true).Render(" demo ")
 	}
@@ -213,6 +222,8 @@ func (m *model) viewPage(cw, bodyH int) block {
 		return m.viewSignIn(cw, bodyH)
 	case stepTools:
 		return m.viewTools(cw, bodyH)
+	case stepAttachments:
+		return m.viewAttachments(cw, bodyH)
 	case stepApply:
 		return m.viewApply(cw, bodyH)
 	default:

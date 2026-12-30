@@ -708,7 +708,7 @@ func TestLoomFreezesOnApplyToGoLiveTransition(t *testing.T) {
 		frames(m, 1)
 		if m.step == stepSignIn && m.signPhase == signDone {
 			press(m, "enter")
-		} else if m.step == stepTools {
+		} else if m.step == stepTools || m.step == stepAttachments {
 			press(m, "enter")
 		}
 	}
@@ -906,12 +906,12 @@ func TestSingularityFadesToBackgroundBeforeLoom(t *testing.T) {
 	}
 }
 
-// Changing page inside the Loom (Tools -> Apply) breathes the orbit
+// Changing page inside the Loom (Attachments -> Apply) breathes the orbit
 // to its new shape on springs, like a harness connecting, instead of snapping
 // it in one frame.
 func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
 	m := toSignedIn(t, 148, 46, options{})
-	press(m, "enter") // Tools
+	press(m, "enter", "enter") // Tools -> Attachments
 	frames(m, 2*xfadeFrames)
 	_ = m.View()
 	frames(m, 120)
@@ -947,10 +947,12 @@ func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
 		if moved < 6 {
 			t.Fatalf("step %d: the orbit should be easing every frame, moved on %d of 8", next, moved)
 		}
+		frames(m, 120)
+		_ = m.View()
 	}
 	// With motion off the orbit is simply at each page's shape.
 	still := toSignedIn(t, 148, 46, options{noMotion: true})
-	press(still, "enter", "enter")
+	press(still, "enter", "enter", "enter")
 	_ = still.View()
 	if got, want := still.lastOrbit, loomOrbitFor(still.width, still.height, still.knock); math.Abs(got.rx-want.rx) > 0.01 || math.Abs(got.ry-want.ry) > 0.01 {
 		t.Fatalf("--reduced-motion: the orbit should sit at once at %+v, got %+v", want, got)

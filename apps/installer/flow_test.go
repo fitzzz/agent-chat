@@ -51,6 +51,8 @@ func keyMsg(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyDown}
 	case "left":
 		return tea.KeyPressMsg{Code: tea.KeyLeft}
+	case "right":
+		return tea.KeyPressMsg{Code: tea.KeyRight}
 	case "backspace":
 		return tea.KeyPressMsg{Code: tea.KeyBackspace}
 	case "ctrl+c":
@@ -102,6 +104,9 @@ func newTestModel(t *testing.T, be Backend, w, h int, o options) *model {
 // newIntroModel is newTestModel with the opening pulse still to play.
 func newIntroModel(t *testing.T, be Backend, w, h int, o options) *model {
 	t.Helper()
+	if o.seenFeaturesPath == "" {
+		o.seenFeaturesPath = filepath.Join(t.TempDir(), seenFeaturesFile)
+	}
 	m := newModel(be, o)
 	t.Cleanup(m.cancel)
 	m.handle(tea.WindowSizeMsg{Width: w, Height: h})
@@ -178,6 +183,10 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 		t.Fatalf("only sign-in may have run before Apply, got %v", got)
 	}
 
+	press(m, "enter") // Attachments
+	if m.step != stepAttachments {
+		t.Fatalf("expected the Attachments step, got %d", m.step)
+	}
 	press(m, "enter") // Apply
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
@@ -185,6 +194,7 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	}
 	wantCall(t, f, "clients plan --enable agy,codex,opencode,cursor --json\tstdin=null")
 	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
+	wantCall(t, f, "settings attachments on\tstdin=null")
 	wantCall(t, f, "doctor --json\tstdin=null")
 	st := f.state()
 	for _, c := range st.Clients {
@@ -227,6 +237,8 @@ func TestQuitBeforeApplyChangesNothing(t *testing.T) {
 	press(m, "enter")                  // Tools
 	press(m, "down", "space", "space") // fiddle
 	press(m, "down", "space")
+	press(m, "enter") // Attachments
+	press(m, "space") // toggle attachments
 	press(m, "enter") // open Apply ...
 	press(m, "esc")   // ... and back out before its first frame runs
 	if !press(m, "q") {
@@ -256,19 +268,14 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 			t.Errorf("a later run should pre-select what is connected: %s=%v", c.ID, m.selected[c.ID])
 		}
 	}
-	press(m, "enter", "enter", "enter") // straight through to Apply
+	press(m, "enter", "enter", "enter", "enter") // straight through to Apply
 	finishApply(t, m)
-	if got := f.mutating(); len(got) != 0 {
-		t.Fatalf("with nothing changed, Apply must write nothing: %v", got)
+	if f.called("clients plan") || f.called("clients apply") {
+		t.Fatal("with no harness switched there is nothing to plan or apply")
 	}
-	if f.called("clients plan") {
-		t.Fatal("with no harness switched there is nothing to plan")
-	}
+	wantCall(t, f, "settings attachments on\tstdin=null")
 	if s := screen(m); !strings.Contains(s, "✓ Coding harnesses already up to date") || !strings.Contains(s, "Setup complete") {
 		t.Fatalf("expected the up-to-date line:\n%s", s)
-	}
-	if m.mutated {
-		t.Fatal("nothing was changed, so mutated must stay false")
 	}
 }
 
@@ -281,7 +288,7 @@ func TestDisconnectingAHarness(t *testing.T) {
 	press(m, "enter", "enter")                // Tools
 	press(m, "space")                         // Antigravity off
 	press(m, "down", "down", "down", "space") // OpenCode on
-	press(m, "enter")                         // Apply
+	press(m, "enter", "enter")                // Attachments -> Apply
 	finishApply(t, m)
 	wantCall(t, f, "clients plan --enable opencode --disable agy --json\tstdin=null")
 	st := f.state()
@@ -404,7 +411,7 @@ func TestBlockedHarnessIsSetAsideNotFatal(t *testing.T) {
 		s.Blocked = []string{"cursor"}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("a blocked harness must not fail setup: %s", m.apply.failure)
@@ -433,7 +440,7 @@ func TestStalePlanIsPlannedAgain(t *testing.T) {
 		s.StaleOnce = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("one stale plan should be retried, got: %s", m.apply.failure)
@@ -461,7 +468,7 @@ func TestDoctorFailureShowsFixAndStillWaits(t *testing.T) {
 		s.DoctorFail = true
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	s := screen(m)
 	for _, want := range []string{"Setup finished, with a note", "✗ Background service", "connected to peers", "$ agentchat setup", "Press enter to continue"} {
@@ -510,7 +517,7 @@ func TestDemoBackendJourneyTouchesNothing(t *testing.T) {
 	if m.signPhase != signDone {
 		t.Fatalf("demo sign-in should finish, phase %d", m.signPhase)
 	}
-	press(m, "enter", "enter")
+	press(m, "enter", "enter", "enter") // Tools, Attachments, Apply
 	finishApply(t, m)
 	press(m, "enter")
 	if m.step != stepReady {
@@ -561,7 +568,7 @@ func TestHarnessVersionWarningSurfacesOnApplyAndDedupesWithDoctor(t *testing.T) 
 		}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("version warning must not fail setup: %s", m.apply.failure)
@@ -595,7 +602,7 @@ func TestPlanOnlyWarningWithoutDoctorWarningStillSurfaces(t *testing.T) {
 		s.PlanWarnings = map[string][]string{"claude": {warnMsg}}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter")
+	press(m, "enter", "enter", "enter", "enter")
 	finishApply(t, m)
 	s := screen(m)
 	if !strings.Contains(s, "Setup finished, with a note") || !strings.Contains(s, "! Claude Code disableAllHooks") {
@@ -615,7 +622,7 @@ func TestMacOSSecretStoreWarningHiddenInInstaller(t *testing.T) {
 		}}
 	})
 	m := newTestModel(t, f.be, 120, 38, options{})
-	press(m, "enter", "enter", "enter") // Welcome -> Sign in -> Tools -> Apply
+	press(m, "enter", "enter", "enter", "enter") // Welcome -> Sign in -> Tools -> Attachments -> Apply
 	finishApply(t, m)
 	if m.apply.phase != applyDone {
 		t.Fatalf("apply failed: %s", m.apply.failure)
@@ -653,7 +660,7 @@ func TestCodexApprovalNoteUsesPlainEnglishCopy(t *testing.T) {
 			s.PlanNotes = map[string][]string{"codex": {rawNote}}
 		})
 		m := newTestModel(t, f.be, 120, 38, options{})
-		press(m, "enter", "enter", "enter")
+		press(m, "enter", "enter", "enter", "enter")
 		finishApply(t, m)
 		s := screen(m)
 		if !strings.Contains(s, wantNote) {
@@ -712,7 +719,7 @@ func TestStagedConsentFirstInstallCommitsOnlyOnApply(t *testing.T) {
 	if _, err := os.Stat(marker2); err == nil {
 		t.Fatal("commit script must NOT run before Apply")
 	}
-	press(m2, "enter", "enter") // Tools -> Apply
+	press(m2, "enter", "enter", "enter") // Tools -> Attachments -> Apply
 	finishApply(t, m2)
 	if m2.apply.phase != applyDone {
 		t.Fatalf("staged apply failed: %s", m2.apply.failure)
