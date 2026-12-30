@@ -909,6 +909,10 @@ pub struct State {
     /// Server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat` (`ROOM-HISTORY-001`).
     /// Defaults to `LEGACY_MAX_TTL_S` (72 h) until discovered for zero-breaking rolling compat.
     pub server_mailbox_ttl_s: Option<u32>,
+    /// Canonical alias origins advertised by the configured server via `/.well-known/agent-chat`
+    /// (`ServerInfo.server_origins`), filtered to match `server_url`'s scheme so HTTPS devices
+    /// never accept an HTTP downgrade. Cleared whenever `server_info_generation` bumps.
+    pub(crate) server_alias_origins: BTreeSet<String>,
     /// Monotonic generation incremented on server origin changes, sign-out, teardown, and
     /// reconnect resets so stale in-flight `server_info()` responses never overwrite newer state (`F-13`).
     pub server_info_generation: u64,
@@ -977,6 +981,17 @@ pub struct State {
     /// or proof verification failure).
     pub device_keys_cache:
         BTreeMap<ParticipantId, (Timestamp, Vec<agentchat_server_contract::DeviceRecord>)>,
+}
+
+impl State {
+    /// Clears cached `/.well-known/agent-chat` discovery state (`server_mailbox_ttl_s` and
+    /// `server_alias_origins`) and bumps `server_info_generation` so stale in-flight
+    /// `server_info()` completions never overwrite newer state (`F-13`).
+    pub(crate) fn reset_server_info(&mut self) {
+        self.server_mailbox_ttl_s = None;
+        self.server_alias_origins.clear();
+        self.server_info_generation = self.server_info_generation.wrapping_add(1);
+    }
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).

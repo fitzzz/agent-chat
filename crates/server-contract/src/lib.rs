@@ -26,6 +26,11 @@ pub struct ServerInfo {
     pub supports_sse_fallback: bool,
     pub max_envelope_bytes: u32,
     pub mailbox_ttl_s: u32,
+    /// Canonical origins this server answers on (`APP_URL` first, followed by any valid
+    /// non-wildcard hosts from `AGENTCHAT_EXTRA_TRUSTED_HOSTS` under `APP_URL`'s scheme).
+    /// Additive: older servers omit it and older clients ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_origins: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -1072,5 +1077,38 @@ mod tests {
             bytes_a,
             b"agentchat/v1/release-manifest\0{\"future_v2\":{\"a\":true,\"z\":1},\"manifest_version\":1,\"version\":\"0.121\"}"
         );
+    }
+
+    #[test]
+    fn server_info_origins_is_additive_and_omitted_when_empty() {
+        let legacy: ServerInfo = serde_json::from_value(serde_json::json!({
+            "api_version": 1,
+            "product_name": "agent-chat",
+            "server_signing_key": B64(vec![0u8; 32]),
+            "supports_ws_relay": true,
+            "supports_sse_fallback": true,
+            "max_envelope_bytes": 262_144,
+            "mailbox_ttl_s": 604_800
+        }))
+        .unwrap();
+        assert!(legacy.server_origins.is_empty());
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("server_origins").is_none());
+
+        let mut with_aliases = legacy;
+        with_aliases.server_origins = vec![
+            "https://agentchat.link".into(),
+            "https://agent-chat-production-aqqdz8.laravel.cloud".into(),
+        ];
+        let alias_json = serde_json::to_value(&with_aliases).unwrap();
+        assert_eq!(
+            alias_json["server_origins"],
+            serde_json::json!([
+                "https://agentchat.link",
+                "https://agent-chat-production-aqqdz8.laravel.cloud"
+            ])
+        );
+        let roundtrip: ServerInfo = serde_json::from_value(alias_json).unwrap();
+        assert_eq!(roundtrip, with_aliases);
     }
 }

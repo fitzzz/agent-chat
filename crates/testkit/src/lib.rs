@@ -778,6 +778,7 @@ struct DirectoryState {
     find_participants_calls: usize,
     devices_calls: usize,
     mailbox_ttl_s: Option<u32>,
+    server_origins: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -805,17 +806,23 @@ impl FakeDirectory {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.mailbox_ttl_s = Some(ttl_s);
     }
+
+    pub fn set_server_origins(&self, origins: Vec<String>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.server_origins = origins;
+    }
 }
 
 #[async_trait]
 impl Directory for FakeDirectory {
     async fn server_info(&self) -> Result<ServerInfo, DirectoryError> {
-        let mailbox_ttl_s = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mailbox_ttl_s
-            .unwrap_or(604_800);
+        let (mailbox_ttl_s, server_origins) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.mailbox_ttl_s.unwrap_or(604_800),
+                guard.server_origins.clone(),
+            )
+        };
         Ok(ServerInfo {
             api_version: 1,
             product_name: "agent-chat".to_string(),
@@ -824,6 +831,7 @@ impl Directory for FakeDirectory {
             supports_sse_fallback: true,
             max_envelope_bytes: 262_144,
             mailbox_ttl_s,
+            server_origins,
         })
     }
 

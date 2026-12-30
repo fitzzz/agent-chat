@@ -189,6 +189,39 @@ pub fn validate_server_origin(raw: &str) -> Result<String, &'static str> {
     Ok(format!("{scheme}://{host}"))
 }
 
+/// Computes the canonical origins advertised by `GET /.well-known/agent-chat`:
+/// canonical `APP_URL` first, followed by any valid non-wildcard host from
+/// `AGENTCHAT_EXTRA_TRUSTED_HOSTS` (trimmed, lowercased, using `APP_URL`'s scheme, deduplicated).
+#[must_use]
+pub fn advertised_server_origins(app_url: &str, extra_trusted_hosts: Option<&str>) -> Vec<String> {
+    let primary = validate_server_origin(app_url)
+        .ok()
+        .and_then(|validated| agentchat_protocol::canonical_server_url(&validated));
+    let Some(primary) = primary else {
+        return Vec::new();
+    };
+    let Some((scheme, _)) = primary.split_once("://") else {
+        return vec![primary];
+    };
+    let mut origins = vec![primary.clone()];
+    if let Some(raw_hosts) = extra_trusted_hosts {
+        for raw in raw_hosts.split(',') {
+            let host = raw.trim().to_ascii_lowercase();
+            if host.is_empty() || host.contains('*') {
+                continue;
+            }
+            let candidate = format!("{scheme}://{host}");
+            if let Ok(validated) = validate_server_origin(&candidate)
+                && let Some(canonical) = agentchat_protocol::canonical_server_url(&validated)
+                && !origins.contains(&canonical)
+            {
+                origins.push(canonical);
+            }
+        }
+    }
+    origins
+}
+
 /// Validates a normalized email address (`local@domain.tld`, no whitespace or control chars).
 #[must_use]
 pub fn is_valid_email(raw: &str) -> bool {
@@ -271,5 +304,33 @@ mod tests {
         assert!(validate_server_origin("https://chat.example.com?x=1").is_err());
         assert!(validate_server_origin("https://user@chat.example.com").is_err());
         assert!(validate_server_origin("ftp://chat.example.com").is_err());
+    }
+
+    #[test]
+    fn advertised_server_origins_normalizes_dedupes_and_filters_wildcards() {
+        assert_eq!(
+            advertised_server_origins(
+                "https://AgentChat.Link/",
+                Some(
+                    " agent-chat-production-aqqdz8.laravel.cloud, *, *.agentchat.link, , AGENTCHAT.LINK, agentchat.link:443, AGENT-CHAT-PRODUCTION-AQQDZ8.LARAVEL.CLOUD, bad/host, http://wrong.scheme, mirror.agentchat.link:8443 "
+                )
+            ),
+            vec![
+                "https://agentchat.link".to_owned(),
+                "https://agent-chat-production-aqqdz8.laravel.cloud".to_owned(),
+                "https://mirror.agentchat.link:8443".to_owned(),
+            ]
+        );
+        assert_eq!(
+            advertised_server_origins("http://127.0.0.1:8080/", Some("localhost:8080, *")),
+            vec![
+                "http://127.0.0.1:8080".to_owned(),
+                "http://localhost:8080".to_owned(),
+            ]
+        );
+        assert_eq!(
+            advertised_server_origins("https://agentchat.link", None),
+            vec!["https://agentchat.link".to_owned()]
+        );
     }
 }

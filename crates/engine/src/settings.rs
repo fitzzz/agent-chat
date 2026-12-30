@@ -1478,8 +1478,7 @@ impl Engine {
                 tok.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
-            st.server_mailbox_ttl_s = None;
-            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            st.reset_server_info();
         }
         self.clear_sync_caches();
 
@@ -1551,10 +1550,9 @@ impl Engine {
         {
             let mut st = self.state();
             st.server_url = Some(normalized.clone());
-            // `F-13`: Clear cached server TTL and bump generation so any stale in-flight discovery
-            // cannot overwrite the new server's TTL, then immediately refresh discovery.
-            st.server_mailbox_ttl_s = None;
-            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            // `F-13`: Clear cached server discovery state and bump generation so any stale
+            // in-flight discovery cannot overwrite the new server's TTL or aliases, then refresh.
+            st.reset_server_info();
         }
         self.clear_sync_caches();
         self.write_server_url_mirror(&normalized);
@@ -1584,8 +1582,7 @@ impl Engine {
                 prev.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
-            st.server_mailbox_ttl_s = None;
-            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            st.reset_server_info();
             st.login_poll_cancel = Some(poll_cancel.clone());
             (st.login_generation, st.server_url.clone())
         };
@@ -1848,8 +1845,7 @@ impl Engine {
                 tok.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
-            st.server_mailbox_ttl_s = None;
-            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            st.reset_server_info();
         }
         self.clear_sync_caches();
         let _auth = self.inner.auth_lock.lock().await;

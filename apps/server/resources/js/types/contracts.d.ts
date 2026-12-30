@@ -259,7 +259,13 @@ export type ViewSnapshot = { v: number, rev: bigint, } & ({ "screen": "tray", "s
 
 export type ViewIntent = { "intent": "invoke_token", token: ActionToken, } | { "intent": "set_server", url: string, } | { "intent": "start_sign_in" } | { "intent": "sign_out" } | { "intent": "decide", hold: HoldId, decision: OwnerDecision, edited_reply?: string | null, } | { "intent": "mute_sender", hold: HoldId, } | { "intent": "set_answering_mode", session: SharedSessionId, mode: AnsweringMode, } | { "intent": "stop_sharing", session: SharedSessionId, } | { "intent": "set_paused", paused: boolean, } | { "intent": "confirm_server_request", request_id: string, accept: boolean, } | { "intent": "open", screen: Screen, } | { "intent": "open_web", path: string, } | { "intent": "set_session_action_policy", session: SharedSessionId, policy: ActionPolicy | null, } | { "intent": "set_account_action_policy", allow_own_computer_actions: boolean, } | { "intent": "connect_share_url", url: string, } | { "intent": "stop_active_turn", session: SharedSessionId, };
 
-export type ServerInfo = { api_version: number, product_name: string, server_signing_key: B64, supports_ws_relay: boolean, supports_sse_fallback: boolean, max_envelope_bytes: number, mailbox_ttl_s: number, };
+export type ServerInfo = { api_version: number, product_name: string, server_signing_key: B64, supports_ws_relay: boolean, supports_sse_fallback: boolean, max_envelope_bytes: number, mailbox_ttl_s: number, 
+/**
+ * Canonical origins this server answers on (`APP_URL` first, followed by any valid
+ * non-wildcard hosts from `AGENTCHAT_EXTRA_TRUSTED_HOSTS` under `APP_URL`'s scheme).
+ * Additive: older servers omit it and older clients ignore it.
+ */
+server_origins?: Array<string>, };
 
 export type DeviceRecord = { id: DeviceId, name: string, os: string, keys: DevicePublicKeys, transport_key?: B64 | null, direct_candidates?: Array<string>, last_seen_at: Timestamp, revoked: boolean, };
 

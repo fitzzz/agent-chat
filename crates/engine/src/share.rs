@@ -1296,10 +1296,16 @@ impl Engine {
         let link_origin = canonical_origin(&link.server)
             .ok_or_else(|| EngineError::Invalid("share link server URL is invalid".to_string()))?;
         if configured_origin != link_origin {
-            return Err(EngineError::Forbidden(
-                "share link belongs to a different server than the one this device is signed into"
-                    .to_string(),
-            ));
+            let known_alias = self.state().server_alias_origins.contains(&link_origin);
+            if !known_alias {
+                self.refresh_server_info().await;
+                if !self.state().server_alias_origins.contains(&link_origin) {
+                    return Err(EngineError::Forbidden(
+                        "share link belongs to a different server than the one this device is signed into"
+                            .to_string(),
+                    ));
+                }
+            }
         }
 
         // Fetch and decrypt the public ciphertext-only descriptor BEFORE redeeming so a wrong

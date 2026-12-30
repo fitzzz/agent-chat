@@ -16,6 +16,18 @@ pub fn server_url() -> String {
         .unwrap_or_else(|_| raw.trim_end_matches('/').to_owned())
 }
 
+/// Canonical origins advertised by `GET /.well-known/agent-chat` (`APP_URL` first, followed by
+/// valid non-wildcard hosts from `AGENTCHAT_EXTRA_TRUSTED_HOSTS` under `APP_URL`'s scheme).
+#[must_use]
+pub fn server_origins() -> Vec<String> {
+    let config = laravel::config();
+    let settings = config.section::<crate::config::ServerSettings>();
+    crate::domain::advertised_server_origins(
+        &config.app.url,
+        settings.extra_trusted_hosts.as_deref(),
+    )
+}
+
 fn sh_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }

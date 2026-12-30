@@ -2028,8 +2028,7 @@ impl Engine {
             st.peer_grant_caps.clear();
             st.last_wake_ring_at.clear();
             st.endpoint_ring_locks.clear();
-            st.server_mailbox_ttl_s = None;
-            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            st.reset_server_info();
             for key in [
                 ROOM_HISTORY_SECRET_KEY,
                 ROOM_RELAYS_SECRET_KEY,
@@ -3253,6 +3252,7 @@ mod tests {
                             supports_sse_fallback: true,
                             max_envelope_bytes: 262_144,
                             mailbox_ttl_s: 604_800,
+                            server_origins: vec!["https://stale-alias.example".into()],
                         });
                     }
                     let ttl = *self.ttl_s.lock().unwrap();
@@ -3264,6 +3264,7 @@ mod tests {
                         supports_sse_fallback: true,
                         max_envelope_bytes: 262_144,
                         mailbox_ttl_s: ttl,
+                        server_origins: Vec::new(),
                     })
                 })
             }
@@ -3571,13 +3572,17 @@ mod tests {
             .unwrap();
         assert_eq!(eng.state().server_mailbox_ttl_s, Some(259_200));
 
-        // Now let the stale 7-day discovery finish -> MUST NOT overwrite 259_200!
+        // Now let the stale 7-day discovery finish -> MUST NOT overwrite 259_200 or stale aliases!
         dir.release.notify_one();
         stale_task.await.unwrap();
         assert_eq!(
             eng.state().server_mailbox_ttl_s,
             Some(259_200),
             "stale 7-day discovery completing after set_server must not overwrite server_mailbox_ttl_s"
+        );
+        assert!(
+            eng.state().server_alias_origins.is_empty(),
+            "stale discovery completing after set_server must not populate server_alias_origins"
         );
     }
 

@@ -547,3 +547,54 @@ async fn vanity_host_preserves_authenticated_dashboard_and_live_shares(app: Appl
         .assert_not_found()
         .assert_header("x-robots-tag", "noindex, nofollow, noarchive");
 }
+
+fn noisy_extra_hosts_app() -> Application {
+    app::testing::configure()
+        .with_env("APP_URL", "https://AgentChat.Link/")
+        .with_env(
+            "AGENTCHAT_EXTRA_TRUSTED_HOSTS",
+            " , *, *.agentchat.link, AGENTCHAT.LINK, agentchat.link:443, agent-chat-production-aqqdz8.laravel.cloud, AGENT-CHAT-PRODUCTION-AQQDZ8.LARAVEL.CLOUD, bad/host, http://wrong.example, mirror.agentchat.link:8443 ",
+        )
+        .create()
+}
+
+#[laravel::test(app = production_dual_host)]
+async fn well_known_advertises_primary_and_extra_trusted_origins(app: Application) {
+    let expected = serde_json::json!([
+        "https://agentchat.link",
+        "https://agent-chat-production-aqqdz8.laravel.cloud"
+    ]);
+    for host in [
+        "agentchat.link",
+        "agent-chat-production-aqqdz8.laravel.cloud",
+    ] {
+        let resp = app
+            .get("/.well-known/agent-chat")
+            .header("host", host)
+            .await;
+        resp.assert_ok();
+        let body: Value = serde_json::from_str(&resp.text()).expect("valid ServerInfo JSON");
+        assert_eq!(
+            body["server_origins"], expected,
+            "Host `{host}` should advertise canonical APP_URL first followed by extra trusted host"
+        );
+    }
+}
+
+#[laravel::test(app = noisy_extra_hosts_app)]
+async fn well_known_deduplicates_and_filters_wildcards_from_server_origins(app: Application) {
+    let resp = app
+        .get("/.well-known/agent-chat")
+        .header("host", "agentchat.link")
+        .await;
+    resp.assert_ok();
+    let body: Value = serde_json::from_str(&resp.text()).expect("valid ServerInfo JSON");
+    assert_eq!(
+        body["server_origins"],
+        serde_json::json!([
+            "https://agentchat.link",
+            "https://agent-chat-production-aqqdz8.laravel.cloud",
+            "https://mirror.agentchat.link:8443"
+        ])
+    );
+}

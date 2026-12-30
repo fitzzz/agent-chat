@@ -22,7 +22,7 @@ use crate::http::extract::{ApiJson, QueryParams};
 use crate::http::guards::{DeviceUser, transport_allowed};
 use crate::http::support::{
     clean_os, directory_entries, directory_entry, notify_presence_peers, notify_user,
-    notify_users_except_device, server_url,
+    notify_users_except_device, server_origins, server_url,
 };
 use crate::identity::ServerIdentity;
 use crate::relay::hub::Hub;
@@ -53,6 +53,7 @@ pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
         supports_sse_fallback: true,
         max_envelope_bytes: u32::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u32::MAX),
         mailbox_ttl_s: MAILBOX_TTL_S,
+        server_origins: server_origins(),
     })
 }
 

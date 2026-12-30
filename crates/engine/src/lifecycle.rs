@@ -277,18 +277,38 @@ impl Engine {
         );
     }
 
-    /// Refreshes the connected server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat`
-    /// (`ICR ROOM-HISTORY-001`). Keeps the conservative 72 h fallback until discovered and guards
-    /// against stale in-flight completions across server/origin changes via `server_info_generation` (`F-13`).
+    /// Refreshes the connected server's advertised `mailbox_ttl_s` (`ICR ROOM-HISTORY-001`) and
+    /// `server_origins` aliases from `/.well-known/agent-chat`. Keeps the conservative 72 h TTL
+    /// fallback until discovered, filters alias origins strictly to the configured server's scheme
+    /// (preventing HTTP downgrades for HTTPS devices), and guards against stale in-flight
+    /// completions across server/origin changes via `server_info_generation` (`F-13`).
     pub async fn refresh_server_info(&self) {
         let generation = self.state().server_info_generation;
-        if let Ok(info) = self.inner.directory.server_info().await
-            && info.mailbox_ttl_s > 0
-        {
+        if let Ok(info) = self.inner.directory.server_info().await {
             let now = self.now();
             let mut st = self.state();
             if st.server_info_generation == generation {
-                st.server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+                if info.mailbox_ttl_s > 0 {
+                    st.server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+                }
+                let configured_scheme = st
+                    .server_url
+                    .as_deref()
+                    .and_then(crate::share::canonical_origin)
+                    .and_then(|origin| origin.split_once("://").map(|(s, _)| s.to_owned()));
+                st.server_alias_origins = match configured_scheme.as_deref() {
+                    Some(expected_scheme) => info
+                        .server_origins
+                        .iter()
+                        .filter_map(|raw| crate::share::canonical_origin(raw))
+                        .filter(|origin| {
+                            origin
+                                .split_once("://")
+                                .is_some_and(|(scheme, _)| scheme == expected_scheme)
+                        })
+                        .collect(),
+                    None => BTreeSet::new(),
+                };
                 st.last_server_info_refresh_at = Some(now);
             }
         }
@@ -515,13 +535,9 @@ impl Engine {
         };
 
         if !skip_rest_burst {
-            // `F-13`: Reset cached server TTL and bump generation before discovery
-            // so an in-place relay downgrade safely falls back to 72 h on failure.
-            {
-                let mut st = self.state();
-                st.server_mailbox_ttl_s = None;
-                st.server_info_generation = st.server_info_generation.wrapping_add(1);
-            }
+            // `F-13`: Reset cached server discovery state and bump generation before discovery
+            // so an in-place relay downgrade safely falls back to 72 h and clears stale aliases.
+            self.state().reset_server_info();
             self.refresh_server_info().await;
             if need_identity_refresh {
                 self.refresh_own_identity_cache().await;

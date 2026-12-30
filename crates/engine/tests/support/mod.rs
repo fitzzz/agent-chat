@@ -80,6 +80,8 @@ pub struct DirState {
     pub credentials_cleared: usize,
     pub seq: u64,
     pub mailbox_ttl_s: Option<u32>,
+    pub server_origins: Vec<String>,
+    pub server_info_calls: usize,
     pub legacy_device_idempotent_redeem: bool,
     pub legacy_redeemed_grants: BTreeMap<(ShareId, DeviceAddr), GrantId>,
     pub fail_redeem_410: bool,
@@ -111,7 +113,11 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
-            let mailbox_ttl_s = self.team.lock().mailbox_ttl_s.unwrap_or(604_800);
+            let (mailbox_ttl_s, server_origins) = {
+                let mut g = self.team.lock();
+                g.server_info_calls += 1;
+                (g.mailbox_ttl_s.unwrap_or(604_800), g.server_origins.clone())
+            };
             Ok(ServerInfo {
                 api_version: 1,
                 product_name: "agent-chat".into(),
@@ -120,6 +126,7 @@ impl Directory for NodeDirectory {
                 supports_sse_fallback: true,
                 max_envelope_bytes: 262_144,
                 mailbox_ttl_s,
+                server_origins,
             })
         })
     }
@@ -1240,7 +1247,8 @@ impl World {
             asked: AtomicUsize::new(0),
         });
         cfg.display_name = name.to_string();
-        cfg.server_url = Some("https://chat.test".into());
+        cfg.server_url
+            .get_or_insert_with(|| "https://chat.test".into());
         let directory = NodeDirectory {
             team: self.team.clone(),
             me: addr.clone(),
