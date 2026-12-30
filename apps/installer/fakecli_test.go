@@ -29,24 +29,24 @@ func TestMain(m *testing.M) {
 
 // fakeState is everything the fake remembers between calls.
 type fakeState struct {
-	Contract       int                 `json:"contract"`
-	SignedIn       bool                `json:"signed_in"`
-	Running        bool                `json:"running"`
-	Server         string              `json:"server"`
-	Default        string              `json:"default"`
-	Clients        []fakeClient        `json:"clients"`
-	Setup          string              `json:"setup"`        // ok, error, hang, manual
-	Blocked        []string            `json:"blocked"`      // harnesses whose files are read-only
-	BlockedPaired  bool                `json:"blocked_pair"` // emit a companion hooks edit alongside blocked MCP
-	StaleOnce      bool                `json:"stale_once"`   // the first apply reports a stale plan
-	ApplyError     string              `json:"apply_error,omitempty"`
-	ApplyBadJSON   bool                `json:"apply_bad_json,omitempty"`
-	PlanPadBytes   int                 `json:"plan_pad_bytes,omitempty"`
-	DoctorFail     bool                `json:"doctor_fail"` // doctor reports a failed check
-	DoctorFailures []Finding           `json:"doctor_failures,omitempty"`
-	DoctorWarnings []Finding           `json:"doctor_warnings,omitempty"`
-	PlanNotes      map[string][]string `json:"plan_notes,omitempty"`
-	PlanWarnings   map[string][]string `json:"plan_warnings,omitempty"`
+	Contract               int                 `json:"contract"`
+	SignedIn               bool                `json:"signed_in"`
+	Running                bool                `json:"running"`
+	Server                 string              `json:"server"`
+	Default                string              `json:"default"`
+	Clients                []fakeClient        `json:"clients"`
+	Setup                  string              `json:"setup"`        // ok, error, hang, manual
+	Blocked                []string            `json:"blocked"`      // harnesses whose files are read-only
+	BlockedPaired          bool                `json:"blocked_pair"` // emit a companion hooks edit alongside blocked MCP
+	StaleOnce              bool                `json:"stale_once"`   // the first apply reports a stale plan
+	ApplyError             string              `json:"apply_error,omitempty"`
+	ApplyBadJSON           bool                `json:"apply_bad_json,omitempty"`
+	PlanPadBytes           int                 `json:"plan_pad_bytes,omitempty"`
+	DoctorFail             bool                `json:"doctor_fail"` // doctor reports a failed check
+	DoctorFailures         []Finding           `json:"doctor_failures,omitempty"`
+	DoctorWarnings         []Finding           `json:"doctor_warnings,omitempty"`
+	PlanNotes              map[string][]string `json:"plan_notes,omitempty"`
+	PlanWarnings           map[string][]string `json:"plan_warnings,omitempty"`
 	PlanFixes              map[string]string   `json:"plan_fixes,omitempty"`
 	RestartNote            string              `json:"restart_note,omitempty"`
 	LastPlan               string              `json:"last_plan"`
