@@ -649,6 +649,7 @@ impl Engine {
                 local_endpoint: Some(ep_b),
                 private_caps_changed: false,
                 large_caps_changed: false,
+                attachments_caps_changed: false,
             })
             .await;
         }

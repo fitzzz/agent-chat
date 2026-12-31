@@ -25,8 +25,8 @@ pub mod roster;
 pub mod send;
 
 use agentchat_ipc_contract::{
-    CAP_ROOM_HISTORY_V1, CAP_ROOM_LARGE_V1, CAP_ROOM_PRESENCE_V1, CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1,
-    CAP_TTL_7D_V1, ClientKind, InboxItem,
+    CAP_ATTACHMENTS_V1, CAP_ROOM_HISTORY_V1, CAP_ROOM_LARGE_V1, CAP_ROOM_PRESENCE_V1,
+    CAP_ROOM_PRIVATE_V1, CAP_ROOM_V1, CAP_TTL_7D_V1, ClientKind, InboxItem,
 };
 use agentchat_policy::{InboxItemKind, PeerOrigin, SAFE_LABEL_MAX_CHARS, SafeLabel};
 use agentchat_protocol::{DeviceAddr, GrantId, ParticipantId, RoomMember, SharedSessionId};
@@ -73,6 +73,7 @@ pub(crate) fn local_wire_caps() -> Vec<String> {
         CAP_ROOM_PRESENCE_V1.to_string(),
         CAP_ROOM_PRIVATE_V1.to_string(),
         CAP_ROOM_LARGE_V1.to_string(),
+        CAP_ATTACHMENTS_V1.to_string(),
     ]
 }
 

@@ -24,9 +24,9 @@ use agentchat_platform_api::{
 };
 use agentchat_policy::{Cleared, Doorbell, InboundDelivery, QuietNote};
 use agentchat_ports::{
-    AckToken, ActiveDeviceGrant, AnswerError, AnswerOutcome, AnswerScope, Answerer, Directory,
-    DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Incoming, Link, LinkError,
-    LinkKind, ListenerId, ListenerWake, LiveListener, Reachability, Readiness,
+    AckToken, ActiveDeviceGrant, AnswerError, AnswerOutcome, AnswerScope, Answerer, BlobStore,
+    Directory, DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Incoming, Link,
+    LinkError, LinkKind, ListenerId, ListenerWake, LiveListener, Reachability, Readiness,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, DeviceAddr, DeviceId, GrantId, ParticipantId, SealedEnvelope, ShareId,
@@ -41,7 +41,8 @@ use agentchat_server_contract::{
     UpdateDeviceKeysRequest, UserSettingsDto,
 };
 use agentchat_testkit::{
-    FakeClock, FakeProcessInspector, FakeSecretStore, InMemoryStore, SeededEntropy, SimLink, SimNet,
+    FakeBlobStore, FakeClock, FakeProcessInspector, FakeReceivedFiles, FakeSecretStore,
+    InMemoryStore, MemVault, SeededEntropy, SimLink, SimNet,
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
@@ -708,6 +709,10 @@ impl RecordingEndpoints {
         self.rings.lock().unwrap().len()
     }
 
+    pub fn doorbells(&self) -> Vec<(EndpointId, Doorbell)> {
+        self.rings.lock().unwrap().clone()
+    }
+
     pub fn note_count(&self) -> usize {
         self.notes.lock().unwrap().len()
     }
@@ -1123,6 +1128,7 @@ pub struct World {
     pub net: SimNet,
     pub team: TeamDirectory,
     pub clock: Arc<FakeClock>,
+    pub blobs: Arc<FakeBlobStore>,
     seed: AtomicU64,
 }
 
@@ -1144,6 +1150,9 @@ pub struct Node {
     pub bg: CancellationToken,
     pub cfg: DaemonConfig,
     pub directory: NodeDirectory,
+    pub vault: Arc<MemVault>,
+    pub received_files: Arc<FakeReceivedFiles>,
+    pub blobs: Arc<dyn BlobStore>,
 }
 
 impl Default for World {
@@ -1154,10 +1163,13 @@ impl Default for World {
 
 impl World {
     pub fn new() -> Self {
+        let clock = Arc::new(FakeClock::new(T0));
+        let blobs = Arc::new(FakeBlobStore::with_clock(clock.clone()));
         Self {
             net: SimNet::new(),
             team: TeamDirectory::default(),
-            clock: Arc::new(FakeClock::new(T0)),
+            clock,
+            blobs,
             seed: AtomicU64::new(100),
         }
     }
@@ -1258,6 +1270,9 @@ impl World {
         };
         let store = Arc::new(InMemoryStore::new());
         let processes = Arc::new(FakeProcessInspector::default());
+        let vault = Arc::new(MemVault::new());
+        let received_files = Arc::new(FakeReceivedFiles::default());
+        let blobs: Arc<dyn BlobStore> = self.blobs.clone();
         let mut node = Node {
             name: name.to_string(),
             engine: Engine::new(
@@ -1272,6 +1287,9 @@ impl World {
                     &m1,
                     &m2,
                     &directory,
+                    &vault,
+                    &received_files,
+                    blobs.clone(),
                     seed,
                     paths_root.clone(),
                 ),
@@ -1293,6 +1311,9 @@ impl World {
             bg: CancellationToken::new(),
             cfg,
             directory,
+            vault,
+            received_files,
+            blobs,
         };
         node.start();
         node
@@ -1413,6 +1434,9 @@ impl World {
         };
         let store = Arc::new(InMemoryStore::new());
         let processes = Arc::new(FakeProcessInspector::default());
+        let vault = Arc::new(MemVault::new());
+        let received_files = Arc::new(FakeReceivedFiles::default());
+        let blobs: Arc<dyn BlobStore> = self.blobs.clone();
         let mut node = Node {
             name: device_name.to_string(),
             engine: Engine::new(
@@ -1427,6 +1451,9 @@ impl World {
                     &m1,
                     &m2,
                     &directory,
+                    &vault,
+                    &received_files,
+                    blobs.clone(),
                     seed,
                     paths_root.clone(),
                 ),
@@ -1448,17 +1475,32 @@ impl World {
             bg: CancellationToken::new(),
             cfg,
             directory,
+            vault,
+            received_files,
+            blobs,
         };
         node.start();
         node
     }
 
     /// Simulates a daemon crash + restart: stops the background loop, rebuilds the engine from
-    /// the SAME durable store and secret store (identity reloaded), and reconciles.
+    /// the SAME durable store, secret store, and vault (identity reloaded), and reconciles.
     pub async fn restart(&self, node: &mut Node) -> agentchat_engine::lifecycle::Reconciliation {
+        let blobs = node.blobs.clone();
+        self.restart_with_blobs(node, blobs).await
+    }
+
+    /// Like [`World::restart`], replacing the node's [`BlobStore`] (e.g. swapping a gated/slow
+    /// store for the healthy shared `FakeBlobStore` on restart).
+    pub async fn restart_with_blobs(
+        &self,
+        node: &mut Node,
+        blobs: Arc<dyn BlobStore>,
+    ) -> agentchat_engine::lifecycle::Reconciliation {
         node.bg.cancel();
         node.engine.shutdown();
         tokio::task::yield_now().await;
+        node.blobs = blobs.clone();
         let seed = self.seed.fetch_add(17, Ordering::SeqCst);
         let ids = IdGen::new(self.clock.clone(), Arc::new(SeededEntropy::new(seed)));
         let identity = LocalIdentity::load_or_create(node.secrets.as_ref(), &ids, &node.name)
@@ -1477,6 +1519,9 @@ impl World {
                 &node.m1,
                 &node.m2,
                 &node.directory,
+                &node.vault,
+                &node.received_files,
+                blobs,
                 seed,
                 node.paths_root.clone(),
             ),
@@ -1502,6 +1547,9 @@ fn dummy_parts_with_root(
     m1: &Arc<ScriptedAnswerer>,
     m2: &Arc<ScriptedAnswerer>,
     directory: &NodeDirectory,
+    vault: &Arc<MemVault>,
+    received_files: &Arc<FakeReceivedFiles>,
+    blobs: Arc<dyn BlobStore>,
     seed: u64,
     paths_root: PathBuf,
 ) -> DaemonParts {
@@ -1509,6 +1557,7 @@ fn dummy_parts_with_root(
     platform.secrets = secrets.clone() as Arc<dyn SecretStore>;
     platform.processes = processes.clone();
     platform.presence = presence.clone();
+    platform.files = received_files.clone();
     DaemonParts {
         platform,
         clock: world.clock.clone(),
@@ -1518,8 +1567,8 @@ fn dummy_parts_with_root(
         directory: Arc::new(directory.clone()),
         endpoints: endpoints.clone(),
         answerers: vec![m1.clone(), m2.clone()],
-        blobs: Arc::new(agentchat_ports::NoBlobStore),
-        vault: Arc::new(agentchat_testkit::MemVault::new()),
+        blobs,
+        vault: vault.clone(),
     }
 }
 

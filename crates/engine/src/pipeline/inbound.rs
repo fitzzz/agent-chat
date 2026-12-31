@@ -2195,6 +2195,17 @@ impl Engine {
                         if needs_persist {
                             self.persist_rooms().await;
                         }
+                        let opt_attachments = self
+                            .ingest_inbound_attachments(
+                                &header.grant,
+                                &delivery.get().body.task,
+                                Some(&session.endpoint),
+                                &from_label,
+                                PeerOrigin::Peer,
+                                &req.attachments,
+                                is_loopback,
+                            )
+                            .await;
                         self.state().inbox.push(InboxEntry {
                             endpoint: Some(session.endpoint),
                             item: InboxItem {
@@ -2213,7 +2224,7 @@ impl Engine {
                                 participants,
                                 reply_expected: Some(false),
                                 private: false,
-                                attachments: Vec::new(),
+                                attachments: opt_attachments,
                             },
                             is_note: false,
                             human_only: true,
@@ -2576,6 +2587,17 @@ impl Engine {
                 )
             };
             let reply_optional = reply_expected == Some(false);
+            let live_attachments = self
+                .ingest_inbound_attachments(
+                    &d.grant,
+                    &d.body.task,
+                    Some(&session.endpoint),
+                    &from_display,
+                    source,
+                    &req.attachments,
+                    is_loopback,
+                )
+                .await;
             {
                 let mut st = self.state();
                 // LEGACY-INFORM-COMPAT (L-011): if a pre-upgrade crash committed a closed
@@ -2606,7 +2628,7 @@ impl Engine {
                         participants,
                         reply_expected,
                         private: private_room.is_some(),
-                        attachments: Vec::new(),
+                        attachments: live_attachments,
                     },
                     is_note: false,
                     human_only: false,
@@ -2875,6 +2897,22 @@ impl Engine {
             .iter()
             .any(|e| e.item.ticket == task && e.item.item_kind == Some(InboxItemKind::Reply));
 
+        let is_reply_loopback = matches!(
+            effective_evidence,
+            Some(OriginEvidence::LocalLoopback { .. })
+        ) || (d.from == self.me() && self.is_local_pair_grant(&d.grant));
+        let reply_attachments = self
+            .ingest_inbound_attachments(
+                &d.grant,
+                &task,
+                endpoint.as_ref(),
+                &from_display,
+                source,
+                &reply.attachments,
+                is_reply_loopback,
+            )
+            .await;
+
         // `T-12` (`ASTRA-074`): Persist the unread reply in the encrypted inbox STRICTLY BEFORE
         // transitioning `t.state = TaskState::Completed` and BEFORE bystander fan-out so a
         // persistence failure retries cleanly without being rejected by G4!
@@ -2897,7 +2935,7 @@ impl Engine {
                     participants,
                     reply_expected: None,
                     private: private_room.is_some(),
-                    attachments: Vec::new(),
+                    attachments: reply_attachments.clone(),
                 },
                 is_note: false,
                 human_only: false,
@@ -2949,6 +2987,10 @@ impl Engine {
             if let Some(out) = st.outbound_tickets.get_mut(&task) {
                 out.reply_from = Some(from_display.clone());
             }
+            if !reply_attachments.is_empty() {
+                st.ticket_reply_attachments
+                    .insert(task.clone(), reply_attachments.clone());
+            }
         }
         self.persist_outbound_tickets().await;
         let _ = self
@@ -2974,8 +3016,12 @@ impl Engine {
                 &d.envelope_id,
                 d.sent_at.unwrap_or_else(|| self.now()),
                 &d.body.thread,
-                &d.sanitized_text,
-                &reply.refs,
+                crate::room::model::MessageParts {
+                    text: &d.sanitized_text,
+                    refs: &reply.refs,
+                    attachments: &reply.attachments,
+                },
+                Some(delivery),
             )
             .await;
         } else if proof.is_some() {

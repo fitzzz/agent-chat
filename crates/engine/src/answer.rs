@@ -616,8 +616,18 @@ impl Engine {
                 // `T-08` / `F-08`: Fan out host's automatic answer (`SharedContextOnly` /
                 // `ReadOnlySideHelper`) to group bystanders with exact `reply_envelope`!
                 if let Some(ref tk) = ticket_snap {
-                    self.finalize_host_reply_fanout(None, tk, &text, &sources, Some(envelope))
-                        .await;
+                    self.finalize_host_reply_fanout(
+                        None,
+                        tk,
+                        crate::room::model::MessageParts {
+                            text: &text,
+                            refs: &sources,
+                            attachments: &[],
+                        },
+                        &[],
+                        Some(envelope),
+                    )
+                    .await;
                 }
                 let (from_display, _) = self.peer_display(&d.from).await;
                 let safe_title =

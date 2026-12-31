@@ -24,9 +24,9 @@ use agentchat_policy::{
     build_room_catchup_delivery, build_room_catchup_doorbell, sanitize,
 };
 use agentchat_protocol::{
-    AnsweringMode, BodyKind, CAP_ROOM_HISTORY_V1, Control, EnvelopeBody, EnvelopeHeader,
-    EnvelopeId, GrantId, Intent, ParticipantId, ReasonCode, RoomAuthor, RoomHistoryEntry, RoomTag,
-    SharedSessionId, TaskState, ThreadId, Timestamp,
+    AnsweringMode, AttachmentRef, BodyKind, CAP_ATTACHMENTS_V1, CAP_ROOM_HISTORY_V1, Control,
+    EnvelopeBody, EnvelopeHeader, EnvelopeId, GrantId, Intent, ParticipantId, ReasonCode,
+    RoomAuthor, RoomHistoryEntry, RoomTag, SharedSessionId, TaskState, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,7 @@ pub(crate) struct RoomHistoryRecordSpec {
     pub to_sessions: Vec<SharedSessionId>,
     pub reply_expected: bool,
     pub text: String,
+    pub attachments: Vec<AttachmentRef>,
     pub member_envelopes: Vec<(GrantId, EnvelopeId)>,
 }
 
@@ -304,7 +305,7 @@ impl Engine {
                 to_sessions: spec.to_sessions,
                 reply_expected: spec.reply_expected,
                 text,
-                attachments: Vec::new(),
+                attachments: spec.attachments,
             });
             while q.len() > max_entries {
                 q.pop_front();
@@ -467,6 +468,7 @@ impl Engine {
             member_participant,
             member_session,
             has_large_cap,
+            has_attachments_cap,
             mut entries,
             mut truncated,
             latest_seq,
@@ -505,6 +507,8 @@ impl Engine {
             }
             let has_large_cap = grant_caps
                 .is_some_and(|caps| caps.contains(agentchat_ipc_contract::CAP_ROOM_LARGE_V1));
+            let has_attachments_cap =
+                grant_caps.is_some_and(|caps| caps.contains(CAP_ATTACHMENTS_V1));
             let member_envs = st
                 .room_history_member_envelopes
                 .get(session)
@@ -534,6 +538,7 @@ impl Engine {
                 member.participant.clone(),
                 member.session.clone(),
                 has_large_cap,
+                has_attachments_cap,
                 matched,
                 trunc,
                 hr.latest_history_seq,
@@ -544,6 +549,16 @@ impl Engine {
         if !has_large_cap {
             for entry in &mut entries {
                 cap_history_entry_for_legacy_guest(entry, &member_participant, &member_session);
+            }
+        }
+        if !has_attachments_cap {
+            for entry in &mut entries {
+                if !entry.attachments.is_empty() {
+                    let count = entry.attachments.len();
+                    entry.attachments.clear();
+                    entry.text =
+                        crate::attachments::append_legacy_omitted_notice(&entry.text, count);
+                }
             }
         }
 
@@ -582,6 +597,7 @@ impl Engine {
                         .any(|f| f.kind == agentchat_scanner::FindingKind::ForbiddenPath);
                 if unredactable || worst >= agentchat_scanner::Severity::High {
                     entry.text = ROOM_HISTORY_WITHHELD_TEXT.to_string();
+                    entry.attachments.clear();
                 } else {
                     entry.text = scanner.redact(&entry.text, &report).0;
                 }
@@ -1070,6 +1086,28 @@ impl Engine {
         let live_enforced = store_as_live && guard_admits_live;
         let awaiting_hook_proof = store_as_live && !guard_admits_live;
 
+        let mut replayed_refs: Vec<AttachmentRef> = Vec::new();
+        let max_atts = usize::from(self.limits().attach_max_per_message);
+        for entry in &unseen {
+            for att in &entry.attachments {
+                if replayed_refs.len() >= max_atts {
+                    break;
+                }
+                replayed_refs.push(att.clone());
+            }
+        }
+        let replayed_attachments = self
+            .ingest_inbound_attachments(
+                grant,
+                &task,
+                Some(&local_endpoint),
+                &from_display,
+                PeerOrigin::Peer,
+                &replayed_refs,
+                false,
+            )
+            .await;
+
         let item = InboxItem {
             ticket: task.clone(),
             thread: thread.clone(),
@@ -1090,7 +1128,7 @@ impl Engine {
             participants,
             reply_expected: Some(false),
             private: false,
-            attachments: Vec::new(),
+            attachments: replayed_attachments,
         };
 
         let entry = InboxEntry {

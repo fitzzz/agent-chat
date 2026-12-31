@@ -12,13 +12,15 @@
 //! - The host's `agentchatd` relays guest-to-guest private messages in memory. It stores no
 //!   plaintext and shows nothing to the host's own agent, inbox, holds, or activity feed.
 
-use agentchat_ipc_contract::{AskParams, AskResult, CAP_ROOM_PRIVATE_V1, DeliveryId, WakePath};
+use agentchat_ipc_contract::{
+    AskParams, AskResult, CAP_ROOM_PRIVATE_V1, DeliveryId, SentAttachmentSummary, WakePath,
+};
 use agentchat_policy::{
     Cleared, InboundDelivery, PeerOrigin, SAFE_LABEL_MAX_CHARS, SafeLabel, guidance,
 };
 use agentchat_protocol::{
-    BodyKind, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId, Intent, ReasonCode, Request,
-    RoomPrivate, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+    AttachmentRef, BodyKind, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId, Intent, ReasonCode,
+    Request, RoomPrivate, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
 };
 use agentchat_server_contract::ActivityEventKind;
 
@@ -26,12 +28,14 @@ use super::model::{
     ActiveRoomView, DeliveryClass, HostDeliveryOutcome, HostDeliverySpec, HostRoom, HostRoomMember,
     MAX_ROOM_THREADS, PrivateRoomRef, RoomRelayBridge, RoomTargetMember, RoomTicketMeta,
 };
+use super::roster::member_attachments_capable;
 use super::send::OutboundSendSettlement;
 use super::{
     format_legacy_private_group_prefix, format_member_label, format_safe_peer_member_label,
     member_disambiguator,
 };
 use crate::ask::{WaitGuard, preambles_for_reply};
+use crate::attachments::jobs::{PendingUploadJob, PendingUploadTarget, UploadRunOutcome};
 use crate::engine::{
     Caller, ConnId, Direction, Engine, EngineError, PRIVATE_CAPS_WAIT_MS, State,
     StoredOutboundTicket, Ticket,
@@ -607,6 +611,37 @@ impl Engine {
 
         let thread = self.private_thread_for(params.thread.as_ref(), &pair)?;
         self.persist_rooms().await;
+
+        let prepared_attachments = if params.attachments.is_empty() {
+            None
+        } else {
+            let (scope, repo_policy, session_record) =
+                self.require_attach_scope(caller, None, true).await?;
+            if !target.attachments_capable {
+                return Err(EngineError::Invalid(format!(
+                    "{} does not support file attachments yet -- ask them to run `agentchat update`",
+                    labels.target
+                )));
+            }
+            if let Some(ref grant) = room.guest_grant {
+                self.check_peer_attachments_cap(grant, route.is_local)
+                    .await?;
+            }
+            let blob_info = self.check_blob_store_available(route.is_local).await?;
+            Some(
+                Box::pin(self.prepare_outbound_attachments(
+                    caller,
+                    &params.attachments,
+                    scope,
+                    repo_policy.as_ref(),
+                    session_record.as_ref(),
+                    blob_info.as_ref(),
+                    route.is_local,
+                ))
+                .await?,
+            )
+        };
+
         let task = self.inner.ids.task();
         let turn_budget = params
             .turn_budget
@@ -771,11 +806,113 @@ impl Engine {
             .await;
 
         let still_there = still_member(&self.state());
-        let sent = if still_there {
+        let mut sent_attachments: Vec<SentAttachmentSummary> = Vec::new();
+        let sent = if !still_there {
+            Ok(SendOutcome::Blocked(ReasonCode::Unavailable))
+        } else if let Some(prepared) = prepared_attachments {
+            if route.is_local {
+                let att_refs: Vec<AttachmentRef> = prepared.refs;
+                if let BodyKind::Request(r) = &mut body.kind {
+                    r.attachments = att_refs;
+                }
+                let res = self
+                    .send_body_with_attachments(
+                        &route.device,
+                        &route.grant,
+                        body,
+                        false,
+                        &prepared.cleared,
+                        None,
+                    )
+                    .await;
+                if matches!(res, Ok(SendOutcome::Sent { .. })) {
+                    self.record_loopback_sent_attachments(
+                        &task,
+                        &route.grant,
+                        caller.endpoint.as_ref(),
+                        &prepared.pending_blobs,
+                    )
+                    .await;
+                    sent_attachments = prepared
+                        .pending_blobs
+                        .iter()
+                        .map(|b| {
+                            b.to_sent_summary(
+                                agentchat_ipc_contract::AttachmentSendState::Sent,
+                                None,
+                            )
+                        })
+                        .collect();
+                }
+                res
+            } else {
+                let recipient_grants = if room.is_host || target.host {
+                    vec![route.grant.clone()]
+                } else {
+                    Vec::new()
+                };
+                let job = PendingUploadJob {
+                    task: task.clone(),
+                    grant: route.grant.clone(),
+                    recipient_grants,
+                    delete_on_ack: true,
+                    created_at: now,
+                    endpoint: caller.endpoint.clone(),
+                    blobs: prepared.pending_blobs,
+                    target: PendingUploadTarget::Envelope {
+                        to: route.device.clone(),
+                        grant: route.grant.clone(),
+                        body,
+                        tainted_turn_active: false,
+                        record_guest_seen: false,
+                    },
+                    omitted_for: Vec::new(),
+                    cancelled: false,
+                };
+                match Box::pin(self.submit_upload_job(job, prepared.cleared)).await {
+                    Ok(UploadRunOutcome::Sent { outcome, summaries }) => {
+                        sent_attachments = summaries;
+                        Ok(outcome)
+                    }
+                    Ok(UploadRunOutcome::UploadingInBackground { summaries }) => {
+                        self.persist_rate_state().await;
+                        let (wake, has_active_interest) = self.caller_wake(caller).await;
+                        let turns_remaining = self.turns_remaining(&thread);
+                        return Ok((
+                            AskResult {
+                                ticket: task,
+                                thread,
+                                state: TaskState::Submitted,
+                                reply_text: None,
+                                provenance: None,
+                                reason: None,
+                                wake,
+                                has_active_interest,
+                                turns_remaining,
+                                reply_source: PeerOrigin::Peer,
+                                reply_from: None,
+                                guidance: Some(guidance::GROUP_PRIVATE_SENT_GUIDANCE.to_string()),
+                                preamble_own: None,
+                                preamble_peer: None,
+                                posted_to: Vec::new(),
+                                room_title: Some(labels.room_title),
+                                to: Some(labels.target.clone()),
+                                participants: vec![labels.own, labels.target],
+                                private: true,
+                                recipient_passive_wake: false,
+                                sent_attachments: summaries,
+                                reply_attachments: Vec::new(),
+                                attachments_omitted_for: Vec::new(),
+                            },
+                            None,
+                        ));
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        } else {
             self.send_body(&route.device, &route.grant, body, false)
                 .await
-        } else {
-            Ok(SendOutcome::Blocked(ReasonCode::Unavailable))
         };
         let delivered_live = match self
             .settle_outbound_send_outcome(sent, &task, &wire_task, route.is_local)
@@ -849,6 +986,12 @@ impl Engine {
         let (wake, has_active_interest) = self.caller_wake(caller).await;
         let turns_remaining = self.turns_remaining(&thread);
         let (room_title, to, participants) = self.room_meta_for_ticket(&ticket);
+        let reply_attachments = self
+            .state()
+            .ticket_reply_attachments
+            .get(&task)
+            .cloned()
+            .unwrap_or_default();
         Ok((
             AskResult {
                 ticket: task,
@@ -871,8 +1014,8 @@ impl Engine {
                 participants,
                 private: true,
                 recipient_passive_wake,
-                sent_attachments: Vec::new(),
-                reply_attachments: Vec::new(),
+                sent_attachments,
+                reply_attachments,
                 attachments_omitted_for: Vec::new(),
             },
             reply_delivery,
@@ -1167,6 +1310,11 @@ impl Engine {
                 .reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::Unavailable)
                 .await;
         }
+        if !req.attachments.is_empty() && !member_attachments_capable(&self.state(), target) {
+            return self
+                .reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::UnsupportedVersion)
+                .await;
+        }
         if !target.local_pair {
             let now = self.now();
             let target_grant_live = self
@@ -1391,9 +1539,22 @@ impl Engine {
             .maybe_bridge_local_room_task(target.local_pair, &hub_task, &send_grant, true)
             .await;
         body.task = wire_task.clone();
+        if !req.attachments.is_empty()
+            && let BodyKind::Request(r) = &mut body.kind
+        {
+            r.attachments = req.attachments.clone();
+        }
 
+        let relay_delivery = (!req.attachments.is_empty()).then_some(delivery);
         let reason = match self
-            .send_body(&target_device, &send_grant, body, false)
+            .send_body_with_attachments(
+                &target_device,
+                &send_grant,
+                body,
+                false,
+                &[],
+                relay_delivery,
+            )
             .await
         {
             Ok(SendOutcome::Sent { .. }) => {

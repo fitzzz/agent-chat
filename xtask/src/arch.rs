@@ -56,6 +56,7 @@ struct Isolation {
 #[derive(Debug, Deserialize)]
 struct CallSites {
     seal_envelope_file: String,
+    seal_blob_part_file: String,
     link_send_file: String,
 }
 
@@ -765,6 +766,40 @@ fn has_method_link_send(code: &str) -> bool {
     false
 }
 
+/// Checks Rule A12 for `seal_blob_part(` call sites (outside `agentchat-crypto`,
+/// `agentchat-xtask`, and `seal_blob_part_file`).
+fn seal_blob_part_violation(
+    prod: &str,
+    pkg_name: &str,
+    rel: &str,
+    seal_blob_part_file: &str,
+) -> bool {
+    if pkg_name == "agentchat-crypto" || pkg_name == "agentchat-xtask" || rel == seal_blob_part_file
+    {
+        return false;
+    }
+    let code = strip_comments_and_strings(prod);
+    let bytes = code.as_bytes();
+    let needle = b"seal_blob_part";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after_ok = bytes
+                .get(i + needle.len())
+                .is_none_or(|&b| !is_ident_byte(b));
+            if before_ok && after_ok {
+                let k = skip_ws(bytes, i + needle.len());
+                if bytes.get(k) == Some(&b'(') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Checks Rule A12 for `Link::send` call sites (both UFCS and 2-arg method syntax).
 /// `crates/transport/src/router.rs` is the sole authorized concrete `Link::send` site;
 /// `crates/engine/src/pipeline/outbound.rs` (Rule A8 ports-only engine) is allowed only the
@@ -1175,6 +1210,17 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
                 violations.push(format!(
                     "[A12] `seal_envelope(` called outside `{}` in `{rel}`",
                     policy.call_sites.seal_envelope_file
+                ));
+            }
+            if seal_blob_part_violation(
+                &prod,
+                &pkg.name,
+                &rel,
+                &policy.call_sites.seal_blob_part_file,
+            ) {
+                violations.push(format!(
+                    "[A12] `seal_blob_part(` called outside `{}` in `{rel}`",
+                    policy.call_sites.seal_blob_part_file
                 ));
             }
             if pkg.name != "agentchat-xtask"
@@ -1612,6 +1658,46 @@ gtk4 = { version = "0.11", optional = true }
     );
     if link_send_violation(&helper_then_bad, rogue_file, router_file, outbound_file).is_none() {
         bail!("self-test failed: A12 missed Link::send after earlier #[cfg(test)] helper");
+    }
+
+    // Rule A12 negative & positive fixtures for seal_blob_part_file (ICR ATTACH-001)
+    let blob_outbound_file = "crates/engine/src/attachments/outbound.rs";
+    for bad_blob in [
+        "fn f() { seal_blob_part(&k, &l, 0, b); }",
+        "fn f() { agentchat_crypto::seal_blob_part (&k, &l, 0, b); }",
+    ] {
+        if !seal_blob_part_violation(
+            bad_blob,
+            "agentchat-engine",
+            "crates/engine/src/ask.rs",
+            blob_outbound_file,
+        ) {
+            bail!("self-test failed: A12 missed seal_blob_part violation in `{bad_blob}`");
+        }
+    }
+    if seal_blob_part_violation(
+        "fn f() { seal_blob_part(&k, &l, 0, b); }",
+        "agentchat-engine",
+        blob_outbound_file,
+        blob_outbound_file,
+    ) {
+        bail!("self-test failed: A12 rejected authorized seal_blob_part_file");
+    }
+    if seal_blob_part_violation(
+        "fn f() { seal_blob_part(&k, &l, 0, b); }",
+        "agentchat-crypto",
+        "crates/crypto/src/blob.rs",
+        blob_outbound_file,
+    ) {
+        bail!("self-test failed: A12 rejected agentchat-crypto definition");
+    }
+    if seal_blob_part_violation(
+        "fn f() { // seal_blob_part(&k, &l, 0, b)\n let _ = \"seal_blob_part(\"; }",
+        "agentchat-engine",
+        "crates/engine/src/ask.rs",
+        blob_outbound_file,
+    ) {
+        bail!("self-test failed: A12 false positive on comment/string seal_blob_part");
     }
 
     // Invariant I1 ("No Hidden Turns") negative & positive fixtures

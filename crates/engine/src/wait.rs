@@ -304,6 +304,25 @@ impl Engine {
                         reply_text.is_some(),
                         reply_source,
                     );
+                    let (sent_attachments, reply_attachments, attachments_omitted_for) =
+                        if params.kind == ListenerKind::ToolResult {
+                            let sent = self
+                                .state()
+                                .ticket_sent_attachments
+                                .get(&t.task)
+                                .cloned()
+                                .unwrap_or_default();
+                            let reply_atts = self.reply_attachments_for_ticket(&t.task);
+                            let omitted = self
+                                .state()
+                                .ticket_attachments_omitted_for
+                                .get(&t.task)
+                                .cloned()
+                                .unwrap_or_default();
+                            (sent, reply_atts, omitted)
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new())
+                        };
                     let status = TicketStatusResult {
                         ticket: t.task,
                         thread: t.thread,
@@ -323,9 +342,9 @@ impl Engine {
                         participants,
                         private,
                         recipient_passive_wake,
-                        sent_attachments: Vec::new(),
-                        reply_attachments: Vec::new(),
-                        attachments_omitted_for: Vec::new(),
+                        sent_attachments,
+                        reply_attachments,
+                        attachments_omitted_for,
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((
@@ -426,9 +445,14 @@ impl Engine {
                     .into_iter()
                     .map(|n| gate_wake_notice(n, caller))
                     .collect();
+                self.refresh_inbox_item_attachments(&mut items);
                 let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
                 self.arm_peer_widening_fence_for_items(caller, &items);
                 crate::room::gate_inbox_items_for_caller(caller, &mut items);
+                let wait_guidance = (caller.kind == ClientKind::McpShim
+                    && !caller.has_capability(agentchat_ipc_contract::CAP_ATTACHMENTS_V1)
+                    && items.iter().any(|i| !i.attachments.is_empty()))
+                .then(|| agentchat_policy::guidance::LEGACY_SHIM_ATTACHMENTS_GUIDANCE.to_string());
                 return Ok((
                     WaitResult::Ready {
                         delivery: delivery.clone(),
@@ -436,7 +460,7 @@ impl Engine {
                         items,
                         ticket: None,
                         has_active_interest,
-                        guidance: None,
+                        guidance: wait_guidance,
                         preamble_own,
                         preamble_peer,
                     },
@@ -500,9 +524,16 @@ impl Engine {
                             .into_iter()
                             .map(|n| gate_wake_notice(n, caller))
                             .collect();
+                        self.refresh_inbox_item_attachments(&mut items);
                         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
                         self.arm_peer_widening_fence_for_items(caller, &items);
                         crate::room::gate_inbox_items_for_caller(caller, &mut items);
+                        let wait_guidance = (caller.kind == ClientKind::McpShim
+                            && !caller.has_capability(agentchat_ipc_contract::CAP_ATTACHMENTS_V1)
+                            && items.iter().any(|i| !i.attachments.is_empty()))
+                        .then(|| {
+                            agentchat_policy::guidance::LEGACY_SHIM_ATTACHMENTS_GUIDANCE.to_string()
+                        });
                         return Ok((
                             WaitResult::Ready {
                                 delivery: delivery.clone(),
@@ -510,7 +541,7 @@ impl Engine {
                                 items,
                                 ticket: None,
                                 has_active_interest,
-                                guidance: None,
+                                guidance: wait_guidance,
                                 preamble_own,
                                 preamble_peer,
                             },

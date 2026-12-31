@@ -372,6 +372,7 @@ impl Engine {
                     member_session: Some(m.session.clone()),
                     disconnected: m.disconnected_since.is_some(),
                     private_capable: member_private_capable(&st, m),
+                    attachments_capable: super::roster::member_attachments_capable(&st, m),
                 })
                 .collect();
             out.push(ActiveRoomView {
@@ -422,6 +423,7 @@ impl Engine {
                     member_session: m.session.clone(),
                     disconnected: m.disconnected,
                     private_capable: m.private_capable,
+                    attachments_capable: m.attachments_capable,
                 })
                 .collect();
             out.push(ActiveRoomView {

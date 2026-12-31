@@ -41,6 +41,16 @@ pub(crate) struct InboundRoomState<'a> {
     pub members: Vec<RoomMember>,
 }
 
+/// `true` iff `member`'s daemon supports `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+pub(crate) fn member_attachments_capable(st: &State, member: &HostRoomMember) -> bool {
+    !member.legacy
+        && (member.local_pair
+            || st
+                .peer_grant_caps
+                .get(&member.grant)
+                .is_some_and(|c| c.contains(agentchat_protocol::CAP_ATTACHMENTS_V1)))
+}
+
 impl Engine {
     /// `true` iff `grant` belongs to an active member of the group this daemon hosts as `session`.
     pub(crate) fn is_hosted_member(&self, session: &SharedSessionId, grant: &GrantId) -> bool {
@@ -176,7 +186,7 @@ impl Engine {
             disconnected: room.host_disconnected_since.is_some(),
             private_capable: true,
             passive_wake: host_passive,
-            attachments_capable: false,
+            attachments_capable: true,
         });
         let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
         ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
@@ -185,6 +195,7 @@ impl Engine {
             out.push(RoomMember {
                 private_capable: member_private_capable(&st, m),
                 passive_wake: m.is_passive_wake(&st),
+                attachments_capable: member_attachments_capable(&st, m),
                 ..m.to_room_member()
             });
         }
@@ -865,6 +876,7 @@ impl Engine {
             };
             let metadata_changed = prev_member.as_ref().is_some_and(|old| {
                 reg.private_caps_changed
+                    || reg.attachments_caps_changed
                     || old.disconnected_since.is_some()
                     || old.legacy != member.legacy
                     || old.passive_wake != member.passive_wake

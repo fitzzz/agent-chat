@@ -966,6 +966,27 @@ pub struct State {
     /// or proof verification failure).
     pub device_keys_cache:
         BTreeMap<ParticipantId, (Timestamp, Vec<agentchat_server_contract::DeviceRecord>)>,
+    /// Local outbound attachment policy (`AllowOwnComputerWorkspace` default, ICR ATTACH-001).
+    pub attachment_outbound_policy: agentchat_protocol::AttachmentOutboundPolicy,
+    /// Encrypted local attachment metadata index (`agentchat/attachments-v1`).
+    pub attachments_index: crate::attachments::index::AttachmentIndex,
+    /// Pending resumable outbound attachment upload jobs (`agentchat/attachment-jobs-v1`, outside
+    /// SQLite outbox for lossless N-1 rollback).
+    pub attachment_jobs: BTreeMap<TaskId, crate::attachments::jobs::PendingUploadJob>,
+    /// Active background upload tasks currently running (prevents duplicate concurrent uploads).
+    pub active_upload_jobs: BTreeSet<TaskId>,
+    /// Timestamp of the last peer content released to each endpoint (for hookless 900 s quiet
+    /// window in `policy::attach::attach_scope`).
+    pub last_peer_content_at: BTreeMap<EndpointId, Timestamp>,
+    /// Rate-limiter for 60 s-spaced `SessionConnect` cap refreshes before refusing stale 1:1 caps.
+    pub attach_caps_refresh_at: BTreeMap<GrantId, Timestamp>,
+    /// Outbound attachment send summaries keyed by ticket `TaskId`.
+    pub ticket_sent_attachments:
+        BTreeMap<TaskId, Vec<agentchat_ipc_contract::SentAttachmentSummary>>,
+    /// Inbound reply attachment summaries keyed by outbound ticket `TaskId`.
+    pub ticket_reply_attachments: BTreeMap<TaskId, Vec<agentchat_ipc_contract::AttachmentSummary>>,
+    /// Legacy group members for whom attachments were omitted, keyed by outbound ticket `TaskId`.
+    pub ticket_attachments_omitted_for: BTreeMap<TaskId, Vec<String>>,
 }
 
 impl State {
@@ -1273,12 +1294,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Arms the per-endpoint post-peer mode-widening fence (`FIX-C1`).
+    /// Arms the per-endpoint post-peer mode-widening fence (`FIX-C1`) and records
+    /// `last_peer_content_at` for hookless attachment quiet-window enforcement (`ICR ATTACH-001`).
     pub(crate) fn arm_peer_widening_fence(&self, endpoint: &EndpointId) {
         let now = self.now();
-        self.state()
-            .peer_widening_fences
-            .insert(endpoint.clone(), now);
+        let mut st = self.state();
+        st.peer_widening_fences.insert(endpoint.clone(), now);
+        st.last_peer_content_at.insert(endpoint.clone(), now);
     }
 
     /// Arms the mode-widening fence when untrusted `PeerOrigin::Peer` items (excluding
@@ -3661,6 +3683,9 @@ impl Engine {
             pinned.insert(tk.clone());
         }
         for tk in st.room_relays.keys().chain(st.room_private_relays.keys()) {
+            pinned.insert(tk.clone());
+        }
+        for tk in st.attachment_jobs.keys() {
             pinned.insert(tk.clone());
         }
         // `T-03` & `T-23`: Expire orphaned open inbound AND outbound `reply_optional` tickets

@@ -2820,6 +2820,13 @@ impl Engine {
             self.close_single_active_machine_session(caller).await?
         };
 
+        if params.all {
+            let _ = self.inner.vault.purge_staging_and_views().await;
+        } else if let Some(ep) = caller.endpoint.as_ref()
+            && query.is_none()
+        {
+            self.remove_views_for_endpoint(ep).await;
+        }
         let has_active_interest = match caller.endpoint.as_ref() {
             Some(ep) => self.has_active_interest(ep).await,
             None => false,

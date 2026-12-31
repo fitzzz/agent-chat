@@ -779,12 +779,13 @@ impl Engine {
         let _ = runs_in;
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
-        let (had_private, had_large) = {
+        let (had_private, had_large, had_attachments) = {
             let st = self.state();
             let prev = st.peer_grant_caps.get(grant);
             (
                 prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_PRIVATE_V1)),
                 prev.is_some_and(|c| c.contains(agentchat_ipc_contract::CAP_ROOM_LARGE_V1)),
+                prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_ATTACHMENTS_V1)),
             )
         };
         self.record_peer_grant_caps(grant, caps).await;
@@ -795,6 +796,9 @@ impl Engine {
         let has_large = caps
             .iter()
             .any(|c| c == agentchat_ipc_contract::CAP_ROOM_LARGE_V1);
+        let has_attachments = caps
+            .iter()
+            .any(|c| c == agentchat_protocol::CAP_ATTACHMENTS_V1);
         let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
         self.host_room_register_member(crate::room::MemberRegistration {
             owner_session: &owner_session,
@@ -811,6 +815,7 @@ impl Engine {
             local_endpoint: None,
             private_caps_changed: had_private != has_private,
             large_caps_changed: had_large != has_large,
+            attachments_caps_changed: had_attachments != has_attachments,
         })
         .await;
         // `F-04`: On 1:1 targeted shares and 2-party shares where `HostRoom.active == false`,

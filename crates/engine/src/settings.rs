@@ -1799,6 +1799,7 @@ impl Engine {
         let _ = self.inner.link.revoke_all_peers().await;
         self.clear_room_state_on_sign_out().await;
         self.clear_shares_and_redeems_on_teardown().await;
+        self.clear_attachments_on_sign_out().await;
         let cleared_setting_ids: Vec<String> = {
             let mut st = self.state();
             st.dirty_session_modes.clear();
