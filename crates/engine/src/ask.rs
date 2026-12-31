@@ -2506,6 +2506,7 @@ impl HumanTurnGate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WithheldReason {
     ActiveTurn,
+    TurnCooling,
     AwaitingConfinement,
     Paused,
     LeasedElsewhere,
@@ -2516,6 +2517,7 @@ impl WithheldReason {
     const fn guidance(self) -> &'static str {
         match self {
             Self::ActiveTurn => guidance::INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            Self::TurnCooling => guidance::INBOX_WITHHELD_COOLING_TURN_GUIDANCE,
             Self::AwaitingConfinement => guidance::INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
             Self::Paused => guidance::INBOX_WITHHELD_PAUSED_GUIDANCE,
             Self::LeasedElsewhere => guidance::INBOX_WITHHELD_LEASED_GUIDANCE,
@@ -2551,7 +2553,7 @@ impl State {
         ticket_filter: Option<&agentchat_protocol::TaskId>,
         own: Option<&DeliveryId>,
     ) -> Withheld {
-        let turn_open = self.peer_turn_open(ep, now, own);
+        let turn_reason = self.peer_turn_withheld_reason(ep, now, own);
         let matching = || {
             self.inbox.iter().filter(|e| {
                 e.endpoint.as_ref() == Some(ep)
@@ -2576,29 +2578,44 @@ impl State {
             // Without a reason the entry became unreadable between lease and release, and an
             // immediate retry works.
             out.add(
-                self.withheld_reason(e, turn_open, guard_admits_live)
+                self.withheld_reason(e, turn_reason, guard_admits_live)
                     .unwrap_or(WithheldReason::LeasedElsewhere),
             );
         }
         out
     }
 
-    fn peer_turn_open(&self, ep: &EndpointId, now: Timestamp, own: Option<&DeliveryId>) -> bool {
-        self.turns.contains_key(ep)
-            || self
-                .live_turn_reservations
-                .get(ep)
-                .is_some_and(|(d, _)| Some(d) != own)
+    fn peer_turn_withheld_reason(
+        &self,
+        ep: &EndpointId,
+        now: Timestamp,
+        own: Option<&DeliveryId>,
+    ) -> Option<WithheldReason> {
+        if let Some(turn) = self.turns.get(ep) {
+            return Some(match turn.phase {
+                agentchat_policy::confine::ConfinePhase::Answering => WithheldReason::ActiveTurn,
+                agentchat_policy::confine::ConfinePhase::Cooling => WithheldReason::TurnCooling,
+            });
+        }
+        if self
+            .live_turn_reservations
+            .get(ep)
+            .is_some_and(|(d, _)| Some(d) != own)
             || self
                 .leases
                 .get(ep)
                 .is_some_and(|l| l.expires_at > now && l.turns_left > 0)
+        {
+            Some(WithheldReason::ActiveTurn)
+        } else {
+            None
+        }
     }
 
     fn withheld_reason(
         &self,
         e: &InboxEntry,
-        turn_open: bool,
+        turn_reason: Option<WithheldReason>,
         guard_admits_live: bool,
     ) -> Option<WithheldReason> {
         let needs_guard =
@@ -2607,8 +2624,8 @@ impl State {
             Some(WithheldReason::HeldForOwner)
         } else if e.lease.is_some() {
             Some(WithheldReason::LeasedElsewhere)
-        } else if turn_open {
-            Some(WithheldReason::ActiveTurn)
+        } else if let Some(reason) = turn_reason {
+            Some(reason)
         } else if needs_guard && !guard_admits_live {
             Some(WithheldReason::AwaitingConfinement)
         } else if self.paused {
@@ -2626,7 +2643,7 @@ impl State {
         now: Timestamp,
         guard_admits_live: bool,
     ) -> u32 {
-        let turn_open = self.peer_turn_open(ep, now, None);
+        let turn_reason = self.peer_turn_withheld_reason(ep, now, None);
         let n = self
             .inbox
             .iter()
@@ -2636,7 +2653,7 @@ impl State {
                     && !e.quiet_ride_along
                     && !e.human_only
                     && self
-                        .withheld_reason(e, turn_open, guard_admits_live)
+                        .withheld_reason(e, turn_reason, guard_admits_live)
                         .is_some()
             })
             .count();
@@ -3833,6 +3850,12 @@ impl Engine {
             && let Some(text) = private_failure_guidance(t.state, t.reason)
         {
             return Some(text.to_string());
+        }
+        if t.direction == Direction::Inbound
+            && t.room.reply_optional
+            && t.state == TaskState::Working
+        {
+            return Some(guidance::REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE.to_string());
         }
         (recipient_passive_wake && !self.awaits_receipt(&t.task))
             .then(|| guidance::RECIPIENT_PASSIVE_WAKE_GUIDANCE.to_string())

@@ -286,19 +286,22 @@ pub struct AttachFacts {
     pub unhooked_quiet_s: u32,
 }
 
-/// Pure Ring-0 anti-exfiltration turn-origin truth table (ICR ATTACH-001 §3.1 + Fitz `#890`).
+/// Pure Ring-0 anti-exfiltration turn-origin truth table (ICR ATTACH-001 §3.1 + Fitz `#890`/`#893`).
 ///
 /// Guarantees:
 /// - External peer turns (`PeerOrigin::Peer` or unknown) and ALL group-room turns unconditionally
 ///   yield [`AttachScope::None`] regardless of `ActionPolicy::AllowEveryoneHere` (Law L8).
 /// - `AttachmentOutboundPolicy::Disabled` and `RepoPolicy.disable_attachments` fail closed.
-/// - Managed bots (`GuardStatus::HostDelegated`), background answerers, hooks, and non-TTY CLIs
-///   are receive-only (`AttachScope::None`).
+/// - Background answerers, hooks, and non-TTY CLIs are receive-only (`AttachScope::None`).
+/// - Managed bots (`GuardStatus::HostDelegated`, e.g. GrokBot — Fitz `#893`) follow the same
+///   clean-turn / peer-turn rules as `GuardStatus::Enforced` interactive agents, scoped to their
+///   own endpoint's active delegated turn and peer-widening fence so a user can instruct their bot
+///   to send attachments while external peer turns and group turns stay blocked.
 /// - Hookless harnesses require `>= unhooked_quiet_s` since last peer content and are capped to
 ///   [`AttachScope::Workspace`].
-/// - Own-computer 1:1 peer turns yield [`AttachScope::Workspace`] ONLY when `GuardStatus::Enforced`,
-///   `effective_outbound == AllowOwnComputerWorkspace`, `ActionPolicy >= AllowOwnComputers`,
-///   `!in_tainted_turn`, and `!is_group_room_turn`.
+/// - Own-computer 1:1 peer turns yield [`AttachScope::Workspace`] ONLY when `GuardStatus::Enforced`
+///   or `GuardStatus::HostDelegated`, `effective_outbound == AllowOwnComputerWorkspace`,
+///   `ActionPolicy >= AllowOwnComputers`, `!in_tainted_turn`, and `!is_group_room_turn`.
 #[must_use]
 pub fn attach_scope(facts: &AttachFacts) -> AttachScope {
     match facts.caller {
@@ -334,17 +337,21 @@ pub fn attach_scope(facts: &AttachFacts) -> AttachScope {
             }
         }
         AttachCaller::McpShim => {
-            if facts.guard == GuardStatus::HostDelegated {
-                return AttachScope::None;
-            }
-            let peer_influenced = facts.in_confined_turn
-                || facts.in_tainted_turn
-                || facts.peer_widening_fence_armed
-                || facts.peer_influenced_since_human_prompt
-                || facts.has_active_delegated_turn;
+            let peer_influenced = if facts.guard == GuardStatus::HostDelegated {
+                // Managed server bots (GrokBot) have per-bot endpoints and no interactive prompt
+                // hooks; isolate strictly by THIS bot's active confined/cooling turn, tainted
+                // lease, or timed peer-widening fence (Fitz `#893`).
+                facts.in_confined_turn || facts.in_tainted_turn || facts.peer_widening_fence_armed
+            } else {
+                facts.in_confined_turn
+                    || facts.in_tainted_turn
+                    || facts.peer_widening_fence_armed
+                    || facts.peer_influenced_since_human_prompt
+                    || facts.has_active_delegated_turn
+            };
             if !peer_influenced {
                 return match facts.guard {
-                    GuardStatus::Enforced => AttachScope::UserFiles,
+                    GuardStatus::Enforced | GuardStatus::HostDelegated => AttachScope::UserFiles,
                     GuardStatus::Unverified => {
                         let quiet = facts
                             .seconds_since_last_peer_content
@@ -355,14 +362,16 @@ pub fn attach_scope(facts: &AttachFacts) -> AttachScope {
                             AttachScope::None
                         }
                     }
-                    GuardStatus::HostDelegated => AttachScope::None,
                 };
             }
 
             // Peer-influenced turn: ONLY verified own-computer 1:1 peer turns with explicit
-            // own-computer workspace policy + ActionPolicy >= AllowOwnComputers + Enforced hook.
-            if facts.guard == GuardStatus::Enforced
-                && !facts.in_tainted_turn
+            // own-computer workspace policy + ActionPolicy >= AllowOwnComputers + Enforced or
+            // HostDelegated guard.
+            if matches!(
+                facts.guard,
+                GuardStatus::Enforced | GuardStatus::HostDelegated
+            ) && !facts.in_tainted_turn
                 && !facts.is_group_room_turn
                 && facts.turn_origin.is_some_and(PeerOrigin::is_own)
                 && effective_outbound == AttachmentOutboundPolicy::AllowOwnComputerWorkspace
@@ -939,6 +948,36 @@ mod tests {
     }
 
     #[test]
+    fn managed_bot_clean_turn_allows_user_files_and_peer_turn_blocks_exfil() {
+        // Fitz #893: clean managed bot turn (e.g., human instructs GrokBot via Slack) works the
+        // same as an interactive agent even if a sibling bot is busy or a prior turn ran earlier.
+        let mut clean = base_facts();
+        clean.guard = GuardStatus::HostDelegated;
+        clean.has_active_delegated_turn = true;
+        clean.peer_influenced_since_human_prompt = true;
+        assert_eq!(attach_scope(&clean), AttachScope::UserFiles);
+
+        // External teammate or group peer turn on this bot stays strictly blocked (one-way exfil).
+        let mut ext_peer = clean;
+        ext_peer.in_confined_turn = true;
+        ext_peer.turn_origin = Some(PeerOrigin::Peer);
+        ext_peer.effective_action_policy = ActionPolicy::AllowEveryoneHere;
+        assert_eq!(attach_scope(&ext_peer), AttachScope::None);
+
+        let mut group = clean;
+        group.in_confined_turn = true;
+        group.is_group_room_turn = true;
+        group.turn_origin = Some(PeerOrigin::OwnComputer);
+        assert_eq!(attach_scope(&group), AttachScope::None);
+
+        // Own-computer 1:1 turn follows AllowOwnComputerWorkspace just like Enforced agents.
+        let mut own = clean;
+        own.in_confined_turn = true;
+        own.turn_origin = Some(PeerOrigin::OwnComputer);
+        assert_eq!(attach_scope(&own), AttachScope::Workspace);
+    }
+
+    #[test]
     fn attach_scope_4000_case_property_fuzz() {
         let callers = [
             AttachCaller::LocalHumanSurface,
@@ -1025,14 +1064,17 @@ mod tests {
                 continue;
             }
             if facts.caller == AttachCaller::McpShim {
-                if facts.guard == GuardStatus::HostDelegated {
-                    assert_eq!(scope, AttachScope::None, "{facts:?}");
-                }
-                let peer_influenced = facts.in_confined_turn
-                    || facts.in_tainted_turn
-                    || facts.peer_widening_fence_armed
-                    || facts.peer_influenced_since_human_prompt
-                    || facts.has_active_delegated_turn;
+                let peer_influenced = if facts.guard == GuardStatus::HostDelegated {
+                    facts.in_confined_turn
+                        || facts.in_tainted_turn
+                        || facts.peer_widening_fence_armed
+                } else {
+                    facts.in_confined_turn
+                        || facts.in_tainted_turn
+                        || facts.peer_widening_fence_armed
+                        || facts.peer_influenced_since_human_prompt
+                        || facts.has_active_delegated_turn
+                };
                 if peer_influenced {
                     // Never UserFiles in any peer-influenced turn!
                     assert_ne!(scope, AttachScope::UserFiles, "{facts:?}");
@@ -1043,7 +1085,10 @@ mod tests {
                         || !facts.turn_origin.is_some_and(PeerOrigin::is_own)
                         || eff_out != AttachmentOutboundPolicy::AllowOwnComputerWorkspace
                         || facts.effective_action_policy < ActionPolicy::AllowOwnComputers
-                        || facts.guard != GuardStatus::Enforced
+                        || !matches!(
+                            facts.guard,
+                            GuardStatus::Enforced | GuardStatus::HostDelegated
+                        )
                     {
                         assert_eq!(scope, AttachScope::None, "{facts:?}");
                     }

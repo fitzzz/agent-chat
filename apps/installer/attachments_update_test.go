@@ -82,17 +82,27 @@ func TestFreshSixStepWizardAttachmentsOnAndOff(t *testing.T) {
 			}
 
 			s := screen(m)
+			var words []string
+			for _, f := range strings.Fields(s) {
+				if strings.Trim(f, "·.") == "" {
+					continue
+				}
+				words = append(words, f)
+			}
+			norm := strings.Join(words, " ")
 			for _, want := range []string{
 				"Attachments",
 				"Allow your agent to send file attachments when you ask",
-				"end-to-end encrypted",
+				"How it works: Files are end-to-end encrypted",
 				"automatically deleted from the server as soon as all recipients",
-				"7 days if someone stays offline",
-				"If turned off, your agent cannot send files",
+				"7 days if a chat participant is offline",
 			} {
-				if !strings.Contains(s, want) {
+				if !strings.Contains(norm, want) {
 					t.Errorf("Attachments screen missing %q:\n%s", want, s)
 				}
+			}
+			if strings.Contains(norm, "If turned off, your agent cannot send files") {
+				t.Errorf("Attachments screen should not contain removed verbose paragraph:\n%s", s)
 			}
 
 			if len(tc.toggle) > 0 {

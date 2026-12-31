@@ -1487,10 +1487,20 @@ async fn ring_from_step2(
             }
             Ok(refused @ DeliveryOutcome::Refused { .. }) => last_refusal = Some(refused),
             Err(ConnectorError::Drift(detail)) => {
-                tracing::warn!(connector = %member.connector_id, %detail, "connector drift; stepping down");
+                tracing::warn!(
+                    connector = %member.connector_id,
+                    endpoint = %ep.id.0,
+                    %detail,
+                    "connector drift; stepping down"
+                );
             }
             Err(e) => {
-                tracing::debug!(connector = %member.connector_id, error = %e, "rung unavailable; stepping down");
+                tracing::warn!(
+                    connector = %member.connector_id,
+                    endpoint = %ep.id.0,
+                    error = %e,
+                    "connector rung ring failed; stepping down"
+                );
             }
         }
     }

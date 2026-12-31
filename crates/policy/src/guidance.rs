@@ -152,6 +152,14 @@ pub const INBOX_NOT_CONNECTED_GUIDANCE: &str = "This session is not currently co
 /// `InboxResult.guidance` when unread messages wait behind an open peer turn.
 pub const INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE: &str = "Message(s) are waiting behind a request you are still answering. Reply to the open request (or check `status`), then call `inbox` again.";
 
+/// `InboxResult.guidance` when unread messages from another peer or session wait until the current
+/// cooling turn ends (after replying or reading an optional broadcast).
+pub const INBOX_WITHHELD_COOLING_TURN_GUIDANCE: &str = "Message(s) from another session or peer are waiting until this turn finishes for cross-session isolation. Finish this turn without calling `inbox` again; Agent Chat will deliver them on the next turn.";
+
+/// `TicketStatusResult.guidance` for an inbound `reply_optional` group broadcast still marked
+/// `working` for the remainder of the current turn.
+pub const REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE: &str = "This is a group broadcast (no reply expected); it closes automatically when this turn finishes.";
+
 /// `InboxResult.guidance` when unread messages wait for verified live confinement.
 pub const INBOX_WITHHELD_CONFINEMENT_GUIDANCE: &str = "Message(s) are waiting, but live session confinement is not verified yet. Wait for session/hook initialization or run `agentchat doctor`, then call `inbox` again.";
 
@@ -430,6 +438,8 @@ pub fn guidance_rev() -> String {
         INBOX_DISCONNECTED_GUIDANCE,
         INBOX_NOT_CONNECTED_GUIDANCE,
         INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+        INBOX_WITHHELD_COOLING_TURN_GUIDANCE,
+        REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE,
         INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
         INBOX_WITHHELD_PAUSED_GUIDANCE,
         INBOX_WITHHELD_LEASED_GUIDANCE,
@@ -569,6 +579,14 @@ mod tests {
             (
                 "INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE",
                 INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            ),
+            (
+                "INBOX_WITHHELD_COOLING_TURN_GUIDANCE",
+                INBOX_WITHHELD_COOLING_TURN_GUIDANCE,
+            ),
+            (
+                "REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE",
+                REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE,
             ),
             (
                 "INBOX_WITHHELD_CONFINEMENT_GUIDANCE",
@@ -743,6 +761,8 @@ mod tests {
         assert!(TOOL_DESC_FIND_PEER.contains("`passive_wake: true`"));
         for text in [
             INBOX_WITHHELD_ACTIVE_TURN_GUIDANCE,
+            INBOX_WITHHELD_COOLING_TURN_GUIDANCE,
+            REPLY_OPTIONAL_BROADCAST_STATUS_GUIDANCE,
             INBOX_WITHHELD_CONFINEMENT_GUIDANCE,
             INBOX_WITHHELD_PAUSED_GUIDANCE,
             INBOX_WITHHELD_LEASED_GUIDANCE,

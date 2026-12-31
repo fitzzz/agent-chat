@@ -289,6 +289,11 @@ impl Engine {
             Some(ep) => self.guard_status(ep),
             None => GuardStatus::Unverified,
         };
+        if guard == GuardStatus::HostDelegated
+            && let Some(ep) = caller.endpoint.as_ref()
+        {
+            self.maybe_release_expired_delegated_cooling(ep).await;
+        }
         let confined_turn = caller
             .endpoint
             .as_ref()

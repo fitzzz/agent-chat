@@ -407,6 +407,15 @@ fn active_turn_behavior(provider: Option<&str>, natives: &[String]) -> &'static 
     if native { STEER } else { QUEUE }
 }
 
+/// Matches Commander's rejection of `--behavior queue` on older Paseo releases (verified on Paseo
+/// `0.13.2`, whose `paseo send --behavior` only accepted `interrupt` or `steer`).
+fn is_unsupported_queue_behavior(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("--behavior")
+        && lower.contains("queue")
+        && (lower.contains("invalid") || lower.contains("allowed choices"))
+}
+
 pub struct PaseoConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
@@ -418,7 +427,12 @@ pub struct PaseoConnector {
     /// Set once an older Paseo rejects `ls --background`, so later polls use the legacy listing
     /// instead of failing on every tick. Cleared when `probe` sees another Paseo version.
     legacy_listing: AtomicBool,
-    /// The version `probe` last saw, so an in-place Paseo upgrade retries `ls --background`.
+    /// Set once an older Paseo (such as `0.13.2`) rejects `send --behavior queue`, so idle wakes
+    /// fall back to `--behavior steer` while busy non-native turns stay refused instead of
+    /// interrupting. Cleared when `probe` sees another Paseo version.
+    legacy_no_queue: AtomicBool,
+    /// The version `probe` last saw, so an in-place Paseo upgrade retries `ls --background` and
+    /// `send --behavior queue`.
     probed_version: Mutex<Option<String>>,
 }
 
@@ -457,6 +471,7 @@ impl PaseoConnector {
             discover_cache_cfg: None,
             discover_cache: Mutex::new(None),
             legacy_listing: AtomicBool::new(false),
+            legacy_no_queue: AtomicBool::new(false),
             probed_version: Mutex::new(None),
         }
     }
@@ -475,6 +490,7 @@ impl PaseoConnector {
             discover_cache_cfg: Some((paseo_dir, safety_ttl)),
             discover_cache: Mutex::new(None),
             legacy_listing: AtomicBool::new(false),
+            legacy_no_queue: AtomicBool::new(false),
             probed_version: Mutex::new(None),
         }
     }
@@ -572,26 +588,56 @@ impl PaseoConnector {
             SessionState::Idle | SessionState::Busy => {}
         }
         let provider = agent.get("provider").and_then(Value::as_str);
-        let behavior = active_turn_behavior(provider, &self.native_steer_providers());
+        let requested_behavior = active_turn_behavior(provider, &self.native_steer_providers());
+        let legacy_no_queue = self.legacy_no_queue.load(Ordering::Relaxed);
+        let behavior = if requested_behavior == QUEUE && legacy_no_queue {
+            if state == SessionState::Busy {
+                // Never fall back to `steer` on a busy non-native provider: Paseo replaces the
+                // running turn when a person-steer is refused (#469).
+                return Ok(DeliveryOutcome::Refused {
+                    state: SessionState::Busy,
+                });
+            }
+            STEER
+        } else {
+            requested_behavior
+        };
         let text = doorbell.render();
         // Always an explicit behavior + --no-wait: a caller without `PASEO_AGENT_ID` is a person to
         // Paseo and defaults to `interrupt` (which replaces the turn), and omitting `--no-wait`
         // blocks until turn completion (tripping the CLI timeout).
-        let args = [
-            "send",
-            "--behavior",
-            behavior,
-            "--no-wait",
-            "--json",
-            session.0.as_str(),
-            text.as_str(),
-        ];
-        match self.run(&args).await {
+        let send_args = |b: &'static str| {
+            [
+                "send",
+                "--behavior",
+                b,
+                "--no-wait",
+                "--json",
+                session.0.as_str(),
+                text.as_str(),
+            ]
+        };
+        let send_res = self.run(&send_args(behavior)).await;
+        let (effective_behavior, final_res) = match send_res {
+            Err(DoorError::Rejected { ref message, .. })
+                if behavior == QUEUE && is_unsupported_queue_behavior(message) =>
+            {
+                self.legacy_no_queue.store(true, Ordering::Relaxed);
+                if state == SessionState::Busy {
+                    return Ok(DeliveryOutcome::Refused {
+                        state: SessionState::Busy,
+                    });
+                }
+                (STEER, self.run(&send_args(STEER)).await)
+            }
+            other => (behavior, other),
+        };
+        match final_res {
             Ok(v) => {
                 let paseo_queued = v.get("deliveryStatus").and_then(Value::as_str)
                     == Some("queued")
                     || v.get("queued").and_then(Value::as_bool) == Some(true);
-                if paseo_queued || (behavior == QUEUE && state == SessionState::Busy) {
+                if paseo_queued || (effective_behavior == QUEUE && state == SessionState::Busy) {
                     Ok(DeliveryOutcome::Queued)
                 } else {
                     Ok(DeliveryOutcome::Delivered {
@@ -641,9 +687,10 @@ impl Connector for PaseoConnector {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if last.as_deref().is_some_and(|prev| prev != ver) {
-                // Paseo changed under a running daemon: try `ls --background` again and drop any
-                // listing cached under the old version.
+                // Paseo changed under a running daemon: try `ls --background` and
+                // `send --behavior queue` again and drop any listing cached under the old version.
                 self.legacy_listing.store(false, Ordering::Relaxed);
+                self.legacy_no_queue.store(false, Ordering::Relaxed);
                 *self
                     .discover_cache
                     .lock()
@@ -1543,5 +1590,119 @@ mod tests {
         assert_eq!(got_user, user_cli);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn legacy_paseo_without_queue_falls_back_to_steer_when_idle_and_refuses_busy() {
+        use std::sync::Mutex;
+
+        struct LegacyPaseoDoor {
+            status: Mutex<&'static str>,
+            version: Mutex<&'static str>,
+            supports_queue: AtomicBool,
+            recorded: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Door for LegacyPaseoDoor {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+                let args: Vec<String> = params["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                if method == "--version" {
+                    return Ok(json!({ "version": *self.version.lock().unwrap() }));
+                }
+                if method == "ls" {
+                    return Ok(json!([{
+                        "id": "3f487d8d",
+                        "title": "company-brain",
+                        "status": *self.status.lock().unwrap(),
+                        "provider": "antigravity/gemini",
+                        "cwd": "/work/company-brain"
+                    }]));
+                }
+                self.recorded.lock().unwrap().push(args.clone());
+                if args.get(2).map(String::as_str) == Some("queue")
+                    && !self.supports_queue.load(Ordering::Relaxed)
+                {
+                    return Err(DoorError::Rejected {
+                        code: 1,
+                        message: "error: option '--behavior <behavior>' argument 'queue' is invalid. Allowed choices are interrupt, steer.".into(),
+                    });
+                }
+                Ok(json!({ "agentId": "3f487d8d", "status": "sent" }))
+            }
+        }
+
+        let door = Arc::new(LegacyPaseoDoor {
+            status: Mutex::new("idle"),
+            version: Mutex::new("0.13.2"),
+            supports_queue: AtomicBool::new(false),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn = PaseoConnector::with_door(bundled_manifest().unwrap(), env, door.clone());
+        let id = NativeSessionId("3f487d8d".into());
+
+        // 1. First probe records 0.13.2.
+        let p = conn.probe().await.unwrap();
+        assert_eq!(p.harness_version.as_deref(), Some("paseo 0.13.2"));
+
+        // 2. First idle wake tries `--behavior queue`, sees 0.13.2 rejection, falls back to `steer`.
+        let out = conn
+            .ring_doorbell(&id, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(out, DeliveryOutcome::Delivered { .. }), "{out:?}");
+        {
+            let calls = door.recorded.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0][2], "queue");
+            assert_eq!(calls[1][2], "steer");
+        }
+
+        // 3. Cached `legacy_no_queue`: next idle wake goes straight to `steer`.
+        let out2 = conn
+            .ring_doorbell(&id, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, DeliveryOutcome::Delivered { .. }),
+            "{out2:?}"
+        );
+        assert_eq!(door.recorded.lock().unwrap().len(), 3);
+        assert_eq!(door.recorded.lock().unwrap()[2][2], "steer");
+
+        // 4. Busy Antigravity on legacy Paseo MUST be refused (never `steer` -> #469).
+        *door.status.lock().unwrap() = "running";
+        let busy_out = conn
+            .ring_doorbell(&id, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            busy_out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Busy
+            }
+        );
+        assert_eq!(door.recorded.lock().unwrap().len(), 3);
+
+        // 5. After in-place Paseo upgrade to 0.20.3, `probe()` resets `legacy_no_queue` so busy
+        //    Antigravity wakes use `--behavior queue` again!
+        *door.version.lock().unwrap() = "0.20.3";
+        door.supports_queue.store(true, Ordering::Relaxed);
+        let p2 = conn.probe().await.unwrap();
+        assert_eq!(p2.harness_version.as_deref(), Some("paseo 0.20.3"));
+        let upgraded_out = conn
+            .ring_doorbell(&id, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(upgraded_out, DeliveryOutcome::Queued);
+        assert_eq!(door.recorded.lock().unwrap().len(), 4);
+        assert_eq!(door.recorded.lock().unwrap()[3][2], "queue");
     }
 }

@@ -539,20 +539,9 @@ func (m *model) viewAttachments(cw, bodyH int) block {
 	out = append(out, "")
 	proseW := max(20, bw-2)
 	para1 := wrapRich(proseW,
-		richSpan{"Files are end-to-end encrypted through the " + brandName + " relay and", th.mute},
-		richSpan{"automatically deleted from the server as soon as all recipients receive them", th.strong},
-		richSpan{"(or after 7 days if someone stays offline).", th.mute},
+		richSpan{"How it works: Files are end-to-end encrypted through the " + brandName + " relay and automatically deleted from the server as soon as all recipients receive them (or after 7 days if a chat participant is offline).", th.mute},
 	)
 	for _, l := range para1 {
-		out = append(out, "  "+l)
-	}
-	if bodyH >= 18 {
-		out = append(out, "")
-	}
-	para2 := wrapRich(proseW,
-		richSpan{"If turned off, your agent cannot send files and will offer to let you turn this setting on later.", th.mute},
-	)
-	for _, l := range para2 {
 		out = append(out, "  "+l)
 	}
 

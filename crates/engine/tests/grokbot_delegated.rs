@@ -1696,6 +1696,17 @@ async fn a_message_waiting_behind_an_open_request_is_never_reported_as_no_messag
     }
 
     bot.reply(&first).await;
+    // Immediately after replying (while the turn is in `Cooling`), waiting messages from a
+    // different peer are held for cross-session isolation — guidance must explain `TurnCooling`,
+    // not falsely tell the agent it is still answering an open request!
+    let cooling = empty(&bot).await;
+    assert!(cooling.items.is_empty());
+    assert_eq!((cooling.withheld_count, cooling.deferred_count), (1, 0));
+    assert_eq!(
+        cooling.guidance.as_deref(),
+        Some(guidance::INBOX_WITHHELD_COOLING_TURN_GUIDANCE)
+    );
+
     world
         .clock
         .advance_ms(u64::from(bot.node.cfg.limits.delegated_cooling_s) * 1_000);
