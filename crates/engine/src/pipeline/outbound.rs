@@ -7,7 +7,8 @@
 
 use agentchat_crypto::{CryptoError, DeviceKeys};
 use agentchat_policy::{
-    Cleared, LEGACY_MAX_TTL_S, OutboundContext, OutboundMessage, OutboundVerdict, evaluate_outbound,
+    Cleared, InboundDelivery, LEGACY_MAX_TTL_S, OutboundAttachment, OutboundContext,
+    OutboundMessage, OutboundVerdict, evaluate_outbound_with_attachments,
 };
 use agentchat_ports::{LinkError, OutboxState, PinnedPeerDevice};
 use agentchat_protocol::{
@@ -104,6 +105,21 @@ impl Engine {
         body: EnvelopeBody,
         tainted_turn_active: bool,
     ) -> Result<SendOutcome, EngineError> {
+        self.send_body_with_attachments(to, grant, body, tainted_turn_active, &[], None)
+            .await
+    }
+
+    /// Runs `body` (optionally carrying cleared outbound or hub-relayed `AttachmentRef`s) through
+    /// the full outbound pipeline and Law L6 custody check.
+    pub(crate) async fn send_body_with_attachments(
+        &self,
+        to: &DeviceAddr,
+        grant: &GrantId,
+        body: EnvelopeBody,
+        tainted_turn_active: bool,
+        cleared_attachments: &[Cleared<OutboundAttachment>],
+        relay_delivery: Option<&Cleared<InboundDelivery>>,
+    ) -> Result<SendOutcome, EngineError> {
         let now = self.now();
         let envelope_id = self.inner.ids.envelope();
         let ref_count = match &body.kind {
@@ -149,7 +165,7 @@ impl Engine {
             self.refresh_managed_secrets().await;
         }
         let scanner = self.current_scanner();
-        let verdict = evaluate_outbound(
+        let verdict = evaluate_outbound_with_attachments(
             body,
             &OutboundContext {
                 envelope_id: envelope_id.clone(),
@@ -159,6 +175,8 @@ impl Engine {
                 allow_redacted_low: true,
             },
             &scanner,
+            cleared_attachments,
+            relay_delivery,
         );
         let (cleared, redactions) = match verdict {
             OutboundVerdict::Send(c) => (c, 0),

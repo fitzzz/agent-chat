@@ -179,6 +179,10 @@ pub struct ConfinedTurn {
     /// Identity of this turn within one daemon run, so a late rollback never touches a newer one.
     #[serde(default)]
     pub generation: u64,
+    /// Exact canonical paths of materialized read-only attachment views released to THIS exact
+    /// endpoint during this turn (`#913` per-session temp view isolation).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_attachment_paths: BTreeSet<String>,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -422,6 +426,19 @@ fn is_agentchat_send_tool(tool_name: &str) -> bool {
                 .and_then(|rest| rest.strip_prefix(server))
                 .map(|rest| rest.trim_start_matches('_'))
                 .is_some_and(|tool| matches!(tool, "ask" | "message"))
+        })
+}
+
+fn is_agentchat_attach_tool(tool_name: &str) -> bool {
+    ["agent-chat", "agentchat", "agent_chat"]
+        .iter()
+        .any(|server| {
+            tool_name
+                .strip_prefix("mcp")
+                .map(|rest| rest.trim_start_matches('_'))
+                .and_then(|rest| rest.strip_prefix(server))
+                .map(|rest| rest.trim_start_matches('_'))
+                .is_some_and(|tool| matches!(tool, "ask" | "message" | "reply"))
         })
 }
 
@@ -1626,7 +1643,7 @@ impl Engine {
         Ok(agentchat_ipc_contract::AccountSettingsResult {
             allow_own_computer_actions: st.allow_own_computer_actions,
             restrict_reads_to_workspace: st.restrict_reads_to_workspace,
-            attachment_outbound_policy: agentchat_protocol::AttachmentOutboundPolicy::default(),
+            attachment_outbound_policy: st.attachment_outbound_policy,
         })
     }
 
@@ -2900,6 +2917,7 @@ impl Engine {
             user_input_hash,
             started_in_human_turn,
             generation,
+            allowed_attachment_paths: BTreeSet::new(),
         };
         // Write the private fail-closed marker FIRST (ES-30).
         self.write_marker(&turn).await?;
@@ -3069,6 +3087,7 @@ impl Engine {
             user_input_hash: None,
             started_in_human_turn: false,
             generation: 0,
+            allowed_attachment_paths: BTreeSet::new(),
         })
     }
 
@@ -3888,6 +3907,86 @@ impl Engine {
                 agentchat_policy::guidance::GROUP_PRIVATE_OLD_SHIM_BLOCKED,
             ));
         }
+        // Applies with or without a peer turn: an un-restarted epoch <= 7 shim would drop
+        // `attachments` silently (`ICR ATTACH-001`).
+        if is_pre_tool && self.old_shim_would_drop_attachments(endpoint, payload) {
+            return Some(block(
+                "This session's Agent Chat connector predates file attachment support and would drop your attachments. Reload MCP or start a fresh session to send files.",
+            ));
+        }
+        // Independent PreToolUse anti-exfiltration gate for `ask`/`message`/`reply` with
+        // non-empty `attachments` (runs both inside and outside a confined turn, catching
+        // disabled policy, peer turns, and armed `peer_widening_fences` with zero popups!),
+        // plus per-session attachment view isolation (`#913`): any write/edit/chmod to an
+        // attachment view path or read of another session's view path is always hard-denied.
+        if is_pre_tool {
+            let (tool_name, tool_input) = extract_hook_tool(payload);
+            if is_agentchat_attach_tool(&tool_name)
+                && agentchat_policy::confine::tool_has_attachments(&tool_input)
+            {
+                let turn_session = match self.confined_turn(endpoint).and_then(|t| t.session) {
+                    Some(sid) => self.session_record(&sid).await.ok(),
+                    None => None,
+                };
+                if let Err(err) = self
+                    .require_attach_scope(
+                        &Caller::mcp(endpoint.clone()),
+                        turn_session.as_ref(),
+                        false,
+                    )
+                    .await
+                {
+                    let msg = match err {
+                        EngineError::Forbidden(m) | EngineError::Invalid(m) => m,
+                        other => other.to_string(),
+                    };
+                    return Some(json!({
+                        "decision": "block",
+                        "reason": msg,
+                    }));
+                }
+            }
+            let view_paths = tool_paths(&tool_input);
+            if view_paths
+                .iter()
+                .any(|p| agentchat_policy::is_attachment_view_path(p))
+            {
+                let parsed_harness = HarnessKind::parse(harness).unwrap_or(HarnessKind::Claude);
+                let is_read = is_read_tool(parsed_harness, &tool_name);
+                if !is_read {
+                    return Some(block(
+                        "Attachment view files are read-only and cannot be modified or executed.",
+                    ));
+                }
+                let own_hash = crate::attachments::index::endpoint_view_hash(endpoint);
+                let own_posix = format!("/view/{own_hash}/");
+                let own_win = format!("\\view\\{own_hash}\\");
+                let any_foreign = view_paths.iter().any(|p| {
+                    agentchat_policy::is_attachment_view_path(p)
+                        && !p.contains(&own_posix)
+                        && !p.contains(&own_win)
+                });
+                if any_foreign {
+                    return Some(block(
+                        "Attachment view files are isolated per session and cannot be read from another session.",
+                    ));
+                }
+            }
+        }
+        // Clear any same-turn `peer_widening_fences` on a fresh human `UserPromptSubmit` even
+        // when no `ConfinedTurn` is active (e.g. human read a peer attachment during a clean turn).
+        if is_prompt && !not_a_takeover {
+            let prompt_is_human =
+                crate::human_turn::extract_prompt_input(payload).is_none_or(|t| {
+                    !matches!(
+                        classify_prompt(&t),
+                        PromptClass::AgentChatWake | PromptClass::MachineNotification
+                    )
+                });
+            if prompt_is_human {
+                self.clear_peer_widening_fence(endpoint);
+            }
+        }
         let turn = self.confined_turn(endpoint)?;
         if is_prompt {
             if not_a_takeover {
@@ -4031,6 +4130,31 @@ impl Engine {
             })
     }
 
+    /// `true` when an `ask`/`message`/`reply` tool call passes non-empty `attachments` on an
+    /// endpoint whose connected shims ALL lack `CAP_ATTACHMENTS_V1` (ICR ATTACH-001).
+    fn old_shim_would_drop_attachments(&self, endpoint: &EndpointId, payload: &Value) -> bool {
+        let (tool_name, input) = extract_hook_tool(payload);
+        if !is_agentchat_attach_tool(&tool_name)
+            || !agentchat_policy::confine::tool_has_attachments(&input)
+        {
+            return false;
+        }
+        let st = self.state();
+        let mut shims = st
+            .connected_shims
+            .values()
+            .filter(|s| s.endpoint.as_ref() == Some(endpoint))
+            .peekable();
+        shims.peek().is_some()
+            && !shims.any(|s| {
+                s.client_build.as_ref().is_some_and(|b| {
+                    b.capabilities
+                        .iter()
+                        .any(|c| c == agentchat_ipc_contract::CAP_ATTACHMENTS_V1)
+                })
+            })
+    }
+
     async fn confined_pre_tool_use(
         &self,
         endpoint: &EndpointId,
@@ -4085,20 +4209,22 @@ impl Engine {
             if paths.is_empty() {
                 true
             } else {
-                match &session {
-                    Some(record) => {
-                        let mut own = record.clone();
-                        own.shared_paths = vec![".".to_string()];
-                        let reader = self.repo_access(&own).reader;
-                        if is_read {
-                            paths
-                                .iter()
-                                .all(|p| reader.check_read_path(p, restrict_reads))
-                        } else {
-                            paths.iter().all(|p| reader.check_path(p))
-                        }
-                    }
-                    None => false,
+                let reader = session.as_ref().map(|record| {
+                    let mut own = record.clone();
+                    own.shared_paths = vec![".".to_string()];
+                    self.repo_access(&own).reader
+                });
+                if is_read {
+                    paths.iter().all(|p| {
+                        self.is_released_attachment_view_for_turn(endpoint, &turn, p)
+                            || reader
+                                .as_ref()
+                                .is_some_and(|r| r.check_read_path(p, restrict_reads))
+                    })
+                } else {
+                    reader
+                        .as_ref()
+                        .is_some_and(|r| paths.iter().all(|p| r.check_path(p)))
                 }
             }
         };

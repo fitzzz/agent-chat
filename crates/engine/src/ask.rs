@@ -6,10 +6,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, CAP_INBOX_DEFER_V1, CAP_ROOM_PRIVATE_V1,
-    ClientKind, DeliveryId, FindPeerResult, InboxItem, InboxParams, InboxResult, PeerDeviceSummary,
-    PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult, TicketStatusParams,
-    TicketStatusResult, WakePath, split_private_selector,
+    AskParams, AskResult, CAP_ATTACHMENTS_V1, CAP_DAEMON_GUIDANCE_V1, CAP_INBOX_DEFER_V1,
+    CAP_ROOM_PRIVATE_V1, ClientKind, DeliveryId, FindPeerResult, InboxItem, InboxParams,
+    InboxResult, PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary, ReplyParams,
+    ReplyResult, SentAttachmentSummary, TicketStatusParams, TicketStatusResult, WakePath,
+    split_private_selector,
 };
 use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
@@ -1012,7 +1013,7 @@ impl Engine {
     /// Direct callers (unit/integration tests) consume inline replies immediately; IPC calls
     /// [`Engine::ask_leased`] so inline replies are leased until socket write succeeds (`T-20`).
     pub async fn ask(&self, caller: &Caller, params: AskParams) -> Result<AskResult, EngineError> {
-        let (res, _) = self.ask_inner(caller, None, params).await?;
+        let (res, _) = Box::pin(self.ask_inner(caller, None, params)).await?;
         self.arm_peer_widening_fence_for_reply(caller, res.reply_text.is_some(), res.reply_source);
         Ok(res)
     }
@@ -1025,7 +1026,7 @@ impl Engine {
         conn: ConnId,
         params: AskParams,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
-        let (res, delivery) = self.ask_inner(caller, Some(conn), params).await?;
+        let (res, delivery) = Box::pin(self.ask_inner(caller, Some(conn), params)).await?;
         self.arm_peer_widening_fence_for_reply(caller, res.reply_text.is_some(), res.reply_source);
         Ok((res, delivery))
     }
@@ -1083,16 +1084,15 @@ impl Engine {
             )
             .await?
         {
-            return self
-                .route_group_ask(
-                    caller,
-                    conn,
-                    params,
-                    resolved_room,
-                    confined.as_ref(),
-                    private,
-                )
-                .await;
+            return Box::pin(self.route_group_ask(
+                caller,
+                conn,
+                params,
+                resolved_room,
+                confined.as_ref(),
+                private,
+            ))
+            .await;
         }
         let share = if private {
             self.resolve_private_peer(caller.endpoint.as_ref(), &params.peer)
@@ -1106,16 +1106,15 @@ impl Engine {
         if let Some(resolved_room) =
             self.room_target_for_active_grant(caller.endpoint.as_ref(), &share.grant)
         {
-            return self
-                .route_group_ask(
-                    caller,
-                    conn,
-                    params,
-                    resolved_room,
-                    confined.as_ref(),
-                    private,
-                )
-                .await;
+            return Box::pin(self.route_group_ask(
+                caller,
+                conn,
+                params,
+                resolved_room,
+                confined.as_ref(),
+                private,
+            ))
+            .await;
         }
         // No roster for this link, so it may be a group chat this guest has not heard about yet.
         // Until the host proves it can keep a message private, assume it could show it to the
@@ -1151,6 +1150,29 @@ impl Engine {
             // In-place upgrade: pair this accepted link back so the peer can ask us too.
             self.upgrade_unpaired_shares(ep, Some(&share.grant)).await;
         }
+        // Atomic attachment preflight BEFORE reserving turns, mutating tickets, or touching the
+        // network (ICR ATTACH-001).
+        let prepared_attachments = if !params.attachments.is_empty() {
+            let (scope, repo_policy, local_session) =
+                self.require_attach_scope(caller, None, false).await?;
+            self.check_peer_attachments_cap(&share.grant, is_local_loopback)
+                .await?;
+            let blob_info = self.check_blob_store_available(is_local_loopback).await?;
+            Some(
+                self.prepare_outbound_attachments(
+                    caller,
+                    &params.attachments,
+                    scope,
+                    repo_policy.as_ref(),
+                    local_session.as_ref(),
+                    blob_info.as_ref(),
+                    is_local_loopback,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         // LEGACY-INFORM-COMPAT (L-011): canonicalize retired `Intent::Inform` -> `Intent::Ask`
         // before sealing so even un-restarted older shims wake older receivers reliably (ICR
         // MSG-UNIFY-001). Never coerces `RequestAction` or `Handoff` (Law L8).
@@ -1224,7 +1246,7 @@ impl Engine {
         } else {
             task.clone()
         };
-        let body = EnvelopeBody {
+        let mut body = EnvelopeBody {
             thread: thread.clone(),
             task: wire_task.clone(),
             seq: 0,
@@ -1298,9 +1320,104 @@ impl Engine {
             .task_set(&task, TaskState::Submitted, None, None)
             .await;
         // `tainted` was already rejected at the top of `ask_inner` (always `false` here, `FABLE-14`).
-        let outcome = self
-            .send_body(&share.owner, &share.grant, body, false)
-            .await;
+        let (outcome, sent_attachments): (
+            Result<SendOutcome, EngineError>,
+            Vec<SentAttachmentSummary>,
+        ) = match prepared_attachments {
+            Some(prepared) if is_local_loopback => {
+                if let BodyKind::Request(ref mut req) = body.kind {
+                    req.attachments = prepared.refs;
+                }
+                let res = self
+                    .send_body_with_attachments(
+                        &share.owner,
+                        &share.grant,
+                        body,
+                        false,
+                        &prepared.cleared,
+                        None,
+                    )
+                    .await;
+                if matches!(res, Ok(SendOutcome::Sent { .. })) {
+                    self.record_loopback_sent_attachments(
+                        &task,
+                        &share.grant,
+                        caller.endpoint.as_ref(),
+                        &prepared.pending_blobs,
+                    )
+                    .await;
+                }
+                (res, prepared.summaries)
+            }
+            Some(prepared) => {
+                let job = crate::attachments::jobs::PendingUploadJob {
+                    task: task.clone(),
+                    grant: share.grant.clone(),
+                    recipient_grants: vec![share.grant.clone()],
+                    delete_on_ack: true,
+                    created_at: self.now(),
+                    endpoint: caller.endpoint.clone(),
+                    blobs: prepared.pending_blobs,
+                    target: crate::attachments::jobs::PendingUploadTarget::Envelope {
+                        to: share.owner.clone(),
+                        grant: share.grant.clone(),
+                        body,
+                        tainted_turn_active: false,
+                        record_guest_seen: false,
+                    },
+                    omitted_for: Vec::new(),
+                    cancelled: false,
+                };
+                match Box::pin(self.submit_upload_job(job, prepared.cleared)).await {
+                    Ok(crate::attachments::jobs::UploadRunOutcome::Sent { outcome, summaries }) => {
+                        (Ok(outcome), summaries)
+                    }
+                    Ok(crate::attachments::jobs::UploadRunOutcome::UploadingInBackground {
+                        summaries,
+                    }) => {
+                        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                        let has_active_interest = match caller.endpoint.as_ref() {
+                            Some(ep) => self.has_active_interest(ep).await,
+                            None => false,
+                        };
+                        return Ok((
+                            AskResult {
+                                ticket: task,
+                                thread: thread.clone(),
+                                state: TaskState::Submitted,
+                                reply_text: None,
+                                provenance: None,
+                                reason: None,
+                                wake,
+                                has_active_interest,
+                                turns_remaining: self.turns_remaining(&thread),
+                                reply_source: PeerOrigin::Peer,
+                                reply_from: None,
+                                guidance: None,
+                                preamble_own: None,
+                                preamble_peer: None,
+                                posted_to: Vec::new(),
+                                room_title: None,
+                                to: None,
+                                participants: Vec::new(),
+                                private: false,
+                                recipient_passive_wake: false,
+                                sent_attachments: summaries,
+                                reply_attachments: Vec::new(),
+                                attachments_omitted_for: Vec::new(),
+                            },
+                            None,
+                        ));
+                    }
+                    Err(e) => (Err(e), Vec::new()),
+                }
+            }
+            None => (
+                self.send_body(&share.owner, &share.grant, body, false)
+                    .await,
+                Vec::new(),
+            ),
+        };
         let delivered_live = matches!(
             outcome,
             Ok(SendOutcome::Sent {
@@ -1503,8 +1620,13 @@ impl Engine {
         } else {
             (PeerOrigin::Peer, None)
         };
-        let (preamble_own, preamble_peer) =
-            preambles_for_reply(caller, ticket.reply_text.is_some(), reply_source, false);
+        let reply_attachments = self.reply_attachments_for_ticket(&task);
+        let (preamble_own, preamble_peer) = preambles_for_reply(
+            caller,
+            ticket.reply_text.is_some() || !reply_attachments.is_empty(),
+            reply_source,
+            false,
+        );
         Ok((
             AskResult {
                 ticket: task,
@@ -1533,8 +1655,8 @@ impl Engine {
                 participants: Vec::new(),
                 private: false,
                 recipient_passive_wake,
-                sent_attachments: Vec::new(),
-                reply_attachments: Vec::new(),
+                sent_attachments,
+                reply_attachments,
                 attachments_omitted_for: Vec::new(),
             },
             reply_delivery,
@@ -1729,16 +1851,44 @@ impl Engine {
         }
         if ticket.room.reply_optional && ticket.room.room_session.is_some() {
             return self
-                .reply_optional_group(caller, &ticket, params.text, params.refs, None)
+                .reply_optional_group(
+                    caller,
+                    &ticket,
+                    params.text,
+                    params.refs,
+                    params.attachments,
+                    None,
+                )
                 .await;
         }
-        let binding_generation = match &ticket.session {
-            Some(s) => self
-                .session_record(s)
-                .await
-                .map_or(0, |r| r.binding_generation),
-            None => 0,
+        let is_local_loopback = ticket.peer == self.me() && self.is_local_pair_grant(&ticket.grant);
+        let local_session = match &ticket.session {
+            Some(s) => self.session_record(s).await.ok(),
+            None => None,
         };
+        let prepared_attachments = if !params.attachments.is_empty() {
+            let (scope, repo_policy, resolved_session) = self
+                .require_attach_scope(caller, local_session.as_ref(), ticket.room.is_room())
+                .await?;
+            self.check_peer_attachments_cap(&ticket.grant, is_local_loopback)
+                .await?;
+            let blob_info = self.check_blob_store_available(is_local_loopback).await?;
+            Some(
+                self.prepare_outbound_attachments(
+                    caller,
+                    &params.attachments,
+                    scope,
+                    repo_policy.as_ref(),
+                    resolved_session.as_ref(),
+                    blob_info.as_ref(),
+                    is_local_loopback,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let binding_generation = local_session.as_ref().map_or(0, |r| r.binding_generation);
         let tainted = caller
             .endpoint
             .as_ref()
@@ -1748,7 +1898,7 @@ impl Engine {
             .unwrap_or_else(|| ticket.task.clone());
         let reply_text_for_fanout = params.text.clone();
         let reply_refs_for_fanout = params.refs.clone();
-        let body = EnvelopeBody {
+        let mut body = EnvelopeBody {
             thread: ticket.thread.clone(),
             task: wire_task,
             seq: ticket.seq.saturating_add(1),
@@ -1775,10 +1925,117 @@ impl Engine {
                 attachments: Vec::new(),
             }),
         };
-        match self
-            .send_body(&ticket.peer, &ticket.grant, body, tainted)
-            .await?
-        {
+        let (send_outcome, sent_attachments, fanout_att_refs, fanout_cleared) =
+            match prepared_attachments {
+                Some(prepared) if is_local_loopback => {
+                    if let BodyKind::Reply(ref mut rep) = body.kind {
+                        rep.attachments = prepared.refs.clone();
+                    }
+                    let outcome = self
+                        .send_body_with_attachments(
+                            &ticket.peer,
+                            &ticket.grant,
+                            body,
+                            tainted,
+                            &prepared.cleared,
+                            None,
+                        )
+                        .await?;
+                    if matches!(outcome, SendOutcome::Sent { .. }) {
+                        self.record_loopback_sent_attachments(
+                            &ticket.task,
+                            &ticket.grant,
+                            caller.endpoint.as_ref(),
+                            &prepared.pending_blobs,
+                        )
+                        .await;
+                    }
+                    (outcome, prepared.summaries, prepared.refs, prepared.cleared)
+                }
+                Some(prepared) => {
+                    let recipient_grants = if let Some(room_sid) =
+                        self.host_room_for_caller(caller, &ticket)
+                        && !ticket.room.is_private()
+                    {
+                        let st = self.state();
+                        st.host_rooms
+                            .get(&room_sid)
+                            .map(|hr| {
+                                let mut gs: Vec<GrantId> = hr
+                                    .members
+                                    .values()
+                                    .filter(|m| {
+                                        !m.local_pair
+                                            && crate::room::roster::member_attachments_capable(
+                                                &st, m,
+                                            )
+                                    })
+                                    .map(|m| m.grant.clone())
+                                    .collect();
+                                if !gs.contains(&ticket.grant) {
+                                    gs.push(ticket.grant.clone());
+                                }
+                                gs
+                            })
+                            .unwrap_or_else(|| vec![ticket.grant.clone()])
+                    } else {
+                        vec![ticket.grant.clone()]
+                    };
+                    let att_refs_for_fanout = prepared.refs;
+                    let cleared_clone = prepared.cleared.clone();
+                    let job = crate::attachments::jobs::PendingUploadJob {
+                        task: ticket.task.clone(),
+                        grant: ticket.grant.clone(),
+                        recipient_grants,
+                        delete_on_ack: true,
+                        created_at: self.now(),
+                        endpoint: caller.endpoint.clone().or_else(|| ticket.endpoint.clone()),
+                        blobs: prepared.pending_blobs,
+                        target: crate::attachments::jobs::PendingUploadTarget::Envelope {
+                            to: ticket.peer.clone(),
+                            grant: ticket.grant.clone(),
+                            body,
+                            tainted_turn_active: tainted,
+                            record_guest_seen: false,
+                        },
+                        omitted_for: Vec::new(),
+                        cancelled: false,
+                    };
+                    match Box::pin(self.submit_upload_job(job, prepared.cleared)).await? {
+                        crate::attachments::jobs::UploadRunOutcome::Sent { outcome, summaries } => {
+                            (outcome, summaries, att_refs_for_fanout, cleared_clone)
+                        }
+                        crate::attachments::jobs::UploadRunOutcome::UploadingInBackground {
+                            summaries,
+                        } => {
+                            let ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
+                            let wake = self.endpoint_wake_path(ep).await;
+                            let has_active_interest = match ep {
+                                Some(ep) => self.has_active_interest(ep).await,
+                                None => false,
+                            };
+                            return Ok(ReplyResult {
+                                private: ticket.room.is_private(),
+                                ticket: ticket.task,
+                                state: TaskState::Submitted,
+                                redactions: 0,
+                                wake,
+                                has_active_interest,
+                                guidance: None,
+                                sent_attachments: summaries,
+                            });
+                        }
+                    }
+                }
+                None => (
+                    self.send_body(&ticket.peer, &ticket.grant, body, tainted)
+                        .await?,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
+        match send_outcome {
             SendOutcome::Sent {
                 envelope,
                 redactions,
@@ -1839,8 +2096,12 @@ impl Engine {
                 self.finalize_host_reply_fanout(
                     Some(caller),
                     &ticket,
-                    &reply_text_for_fanout,
-                    &reply_refs_for_fanout,
+                    crate::room::model::MessageParts {
+                        text: &reply_text_for_fanout,
+                        refs: &reply_refs_for_fanout,
+                        attachments: &fanout_att_refs,
+                    },
+                    &fanout_cleared,
                     Some(envelope),
                 )
                 .await;
@@ -1895,7 +2156,7 @@ impl Engine {
                         }
                         .to_string()
                     }),
-                    sent_attachments: Vec::new(),
+                    sent_attachments,
                 })
             }
             SendOutcome::Held { worst } => Err(EngineError::HeldForOwner(format!(
@@ -2157,6 +2418,7 @@ impl Engine {
             .iter()
             .map(|entry| self.reclassify_inbox_entry_sync(entry))
             .collect();
+        self.refresh_inbox_item_attachments(&mut items);
         self.arm_peer_widening_fence_for_items(caller, &items);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
@@ -2173,12 +2435,17 @@ impl Engine {
             }
             _ => Withheld::default(),
         };
+        let legacy_attach_notice = (caller.kind == ClientKind::McpShim
+            && !caller.has_capability(CAP_ATTACHMENTS_V1)
+            && items.iter().any(|i| !i.attachments.is_empty()))
+        .then_some(guidance::LEGACY_SHIM_ATTACHMENTS_GUIDANCE);
         let guidance = match caller.endpoint.as_ref() {
             None if scoped_drain => unbound_inbox_guidance(caller),
             None => human_turn_guidance(deferred_count, opened_in_human_turn),
             Some(ep) => human_turn_guidance(deferred_count, opened_in_human_turn)
                 .or_else(|| self.withheld_guidance(ep, scoped_drain && items.is_empty(), withheld)),
         }
+        .or(legacy_attach_notice)
         .map(str::to_string);
         InboxResult {
             items,
@@ -3333,6 +3600,7 @@ impl Engine {
                 used_bytes = used_bytes.saturating_add(item_bytes);
                 items.push(item);
             }
+            self.refresh_inbox_item_attachments(&mut items);
             let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
             crate::room::gate_inbox_items_for_caller(caller, &mut items);
             return (
@@ -3394,10 +3662,15 @@ impl Engine {
             )
             .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
+        self.refresh_inbox_item_attachments(&mut items);
         self.arm_peer_widening_fence_for_items(caller, &items);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
         let human_turn_note = human_turn_guidance(deferred_count, opened_in_human_turn);
+        let legacy_attach_notice = (caller.kind == ClientKind::McpShim
+            && !caller.has_capability(CAP_ATTACHMENTS_V1)
+            && items.iter().any(|i| !i.attachments.is_empty()))
+        .then_some(guidance::LEGACY_SHIM_ATTACHMENTS_GUIDANCE);
         let guidance = if human_turn_note.is_some() {
             human_turn_note.map(str::to_string)
         } else if let Some(note) = self.withheld_guidance(ep, items.is_empty(), withheld) {
@@ -3416,7 +3689,7 @@ impl Engine {
             if has_active_interest {
                 self.state().disconnected_endpoints.remove(ep);
             }
-            None
+            legacy_attach_notice.map(str::to_string)
         };
         (
             InboxResult {
@@ -3499,9 +3772,31 @@ impl Engine {
         } else {
             (PeerOrigin::Peer, None)
         };
-        let (preamble_own, preamble_peer) =
-            preambles_for_reply(caller, t.reply_text.is_some(), reply_source, private);
-        self.arm_peer_widening_fence_for_reply(caller, t.reply_text.is_some(), reply_source);
+        let (sent_attachments, attachments_omitted_for) = {
+            let st = self.state();
+            (
+                st.ticket_sent_attachments
+                    .get(&t.task)
+                    .cloned()
+                    .unwrap_or_default(),
+                st.ticket_attachments_omitted_for
+                    .get(&t.task)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let reply_attachments = self.reply_attachments_for_ticket(&t.task);
+        let (preamble_own, preamble_peer) = preambles_for_reply(
+            caller,
+            t.reply_text.is_some() || !reply_attachments.is_empty(),
+            reply_source,
+            private,
+        );
+        self.arm_peer_widening_fence_for_reply(
+            caller,
+            t.reply_text.is_some() || !reply_attachments.is_empty(),
+            reply_source,
+        );
         Ok(TicketStatusResult {
             ticket: t.task,
             thread: t.thread,
@@ -3519,9 +3814,9 @@ impl Engine {
             participants,
             private,
             recipient_passive_wake,
-            sent_attachments: Vec::new(),
-            reply_attachments: Vec::new(),
-            attachments_omitted_for: Vec::new(),
+            sent_attachments,
+            reply_attachments,
+            attachments_omitted_for,
         })
     }
 

@@ -18,6 +18,7 @@
 
 pub mod answer;
 pub mod ask;
+pub mod attachments;
 pub mod cookie;
 pub mod doctor;
 pub mod engine;

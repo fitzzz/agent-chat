@@ -10,7 +10,7 @@ checks: []
 
 ## Tamper-Proof Lock (Rule A13)
 
-`ARCH_LOCK_SHA256: 90ea8df274d1b745789477872517d3c3d9afbbebea0ba33800dbec093ae35e69`
+`ARCH_LOCK_SHA256: 75228d71a734eec81f79a3c2905154d7ef3655e69dfda7190aa17274ca93f1e1`
 
 Any intentional change to `arch.toml` or `deny.toml` must update this hash in the same commit. Parallel WP-1..WP-6 branches may never modify `arch.toml`, `deny.toml`, or this file.
 
@@ -24,7 +24,7 @@ Any intentional change to `arch.toml` or `deny.toml` must update this hash in th
 - **A7:** Heavy crates quarantined: `iroh` (`transport-iroh`), `laravel-rust` (`apps/server`), `rusqlite` (`store` + `apps/server`), `rmcp` (`apps/mcp`), `agent-client-protocol` (`connectors/acp`), `ratatui`/`crossterm` (`apps/cli`), `ksni`/`zbus`/`zbus-secret-service-keyring-store` (`platform-linux`).
 - **A8–A9:** `engine` ports-only; `server` workspace deps limited to `{brand, protocol, crypto, server-contract}`; connectors isolated from each other; views isolated from engine/store/transport/connectors.
 - **A10:** Ring-0 purity (zero async/IO/clock deps or tokens; verified by `mise run arch:wasm`).
-- **A11–A12:** Workspace lints inherited everywhere; sole `seal_envelope` call site in `crates/engine/src/pipeline/outbound.rs` and sole `Link::send` call site in `crates/transport/src/router.rs`.
+- **A11–A12:** Workspace lints inherited everywhere; sole `seal_envelope` call site in `crates/engine/src/pipeline/outbound.rs`, sole `seal_blob_part` call site in `crates/engine/src/attachments/outbound.rs`, and sole `Link::send` call site in `crates/transport/src/router.rs`.
 - **A13–A14:** Policy SHA-256 lock + `--self-test`; OSI-permissive licenses (`ksni` scoped `Unlicense` exception `D-3`); banned crates (`mcp_agent_mail`, `trufflehog`, `agentapi`, `openssl`, `openssl-sys`, `native-tls`, `nucleo`, `notify-rust`); single `libsqlite3-sys`; zero `CLAUDE.md` or nested `AGENTS.md`.
 
 ## Clippy Allowlist (`allow_attributes_without_reason = "deny"`)

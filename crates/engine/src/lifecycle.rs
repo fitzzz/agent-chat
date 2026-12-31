@@ -125,6 +125,10 @@ impl Engine {
         self.load_inbox().await;
         self.load_dirty_session_sync().await;
         self.load_account_action_policy().await;
+        self.load_attachment_outbound_policy().await;
+        self.load_attachments_index().await;
+        self.load_attachment_jobs().await;
+        let _ = self.inner.vault.purge_staging_and_views().await;
         self.load_session_anchors().await;
         self.load_parked_memberships().await;
         self.load_parked_endpoints().await;
@@ -215,6 +219,7 @@ impl Engine {
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
         self.resume_pending_room_relays().await;
+        self.resume_pending_attachment_jobs();
         self.flush_pending_terminal_closes().await;
         report.resent_envelopes = self.retry_outbox().await;
         // `AC134-10`: Schedule a FIFO wake for surviving enforced endpoints whose expired restored
@@ -575,6 +580,7 @@ impl Engine {
         }
         self.expire_confined_turns().await;
         self.resume_pending_room_relays().await;
+        self.resume_pending_attachment_jobs();
         self.retry_outbox().await;
         if !self.state().pending_inbox_ids.is_empty() {
             let _ = self.resume_pending_inbox().await;
@@ -777,6 +783,7 @@ impl Engine {
                         let _ = self.inner.store.prune(self.now()).await;
                         self.prune_stale_rooms_and_members().await;
                         self.sweep_expired_room_relays().await;
+                        self.prune_attachments_index_and_vault().await;
                         self.prune_terminal_tickets();
                     }
                 }

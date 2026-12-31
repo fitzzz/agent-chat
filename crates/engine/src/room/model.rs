@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use agentchat_ipc_contract::{AskResult, WakePath};
-use agentchat_policy::{Cleared, InboundDelivery, PeerOrigin};
+use agentchat_ipc_contract::{AskResult, SentAttachmentSummary, WakePath};
+use agentchat_policy::{Cleared, InboundDelivery, OutboundAttachment, PeerOrigin};
 use agentchat_ports::{EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
-    ContentRef, DeviceAddr, DeviceId, EnvelopeId, GrantId, Intent, ParticipantId, ReasonCode,
-    RoomAuthor, RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState, ThreadId,
-    Timestamp,
+    AttachmentRef, ContentRef, DeviceAddr, DeviceId, EnvelopeId, GrantId, Intent, ParticipantId,
+    ReasonCode, RoomAuthor, RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState,
+    ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -566,6 +566,8 @@ pub(crate) struct RoomTargetMember {
     pub disconnected: bool,
     /// The member's daemon marks private messages as private (`ICR ROOM-PRIVATE-001`).
     pub private_capable: bool,
+    /// The member's daemon supports E2EE file attachments (`ICR ATTACH-001`).
+    pub attachments_capable: bool,
 }
 
 impl RoomTargetMember {
@@ -700,6 +702,15 @@ impl DeliveryClass {
     }
 }
 
+/// Compiler-checked bundle of message body parts copied across room send, hub relay, and
+/// history sites so attachments are never silently dropped during copy (`ICR ATTACH-001` WP5).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MessageParts<'a> {
+    pub text: &'a str,
+    pub refs: &'a [ContentRef],
+    pub attachments: &'a [AttachmentRef],
+}
+
 /// Typed Parameter Object for `Engine::hub_fanout_members` (`T-26`).
 pub(crate) struct FanoutSpec<'a> {
     /// Proof that this message is not private (`ICR ROOM-PRIVATE-001`).
@@ -712,8 +723,11 @@ pub(crate) struct FanoutSpec<'a> {
     pub to_participants: &'a [ParticipantId],
     pub to_sessions: &'a [SharedSessionId],
     pub to_label: &'a str,
-    pub text: &'a str,
-    pub refs: &'a [ContentRef],
+    pub parts: MessageParts<'a>,
+    /// Policy-cleared local outbound attachments (when host originated the attachments).
+    pub cleared_attachments: &'a [Cleared<OutboundAttachment>],
+    /// Policy-cleared inbound delivery (when hub is relaying a guest's attachments via `HubRelay`).
+    pub relay_delivery: Option<&'a Cleared<InboundDelivery>>,
     pub intent: Intent,
     pub delivery_class: DeliveryClass,
     pub auto: bool,
@@ -731,6 +745,7 @@ pub(crate) struct FanoutReport {
     pub delivered_grants: Vec<GrantId>,
     pub delivered_envelopes: Vec<(GrantId, EnvelopeId)>,
     pub pruned_grants: Vec<GrantId>,
+    pub attachments_omitted_for: Vec<String>,
 }
 
 /// Typed Parameter Object for `Engine::host_room_register_member` (`T-26`).
@@ -753,6 +768,9 @@ pub(crate) struct MemberRegistration<'a> {
     /// The member's `room_large_v1` support changed with this connect, so in rooms exceeding
     /// `LEGACY_ROOM_MAX_MEMBERS` the member needs an updated roster immediately (`FIX-C7`).
     pub large_caps_changed: bool,
+    /// The member's `attachments_v1` support changed with this connect, so the roster must be
+    /// broadcast again (`ICR ATTACH-001`).
+    pub attachments_caps_changed: bool,
 }
 
 /// Typed Parameter Object for `Engine::deliver_room_entry_to_host_endpoint` (`T-26`).
@@ -795,6 +813,8 @@ pub(crate) struct PostedAskOutcome {
     pub room_title: Option<String>,
     pub to: Option<String>,
     pub participants: Vec<String>,
+    pub sent_attachments: Vec<SentAttachmentSummary>,
+    pub attachments_omitted_for: Vec<String>,
 }
 
 /// Ergonomic `AskResult` constructors for group-chat rejection and broadcast/subset posts (`T-26`).
@@ -871,9 +891,9 @@ impl AskResultExt for AskResult {
             participants: outcome.participants,
             private: false,
             recipient_passive_wake: false,
-            sent_attachments: Vec::new(),
+            sent_attachments: outcome.sent_attachments,
             reply_attachments: Vec::new(),
-            attachments_omitted_for: Vec::new(),
+            attachments_omitted_for: outcome.attachments_omitted_for,
         }
     }
 }

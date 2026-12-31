@@ -175,8 +175,9 @@ ring0_forbidden_tokens = [
 ]
 
 [call_sites]
-# Rule A12: Sole seal_envelope and Link::send call sites (outside tests/ and #[cfg(test)])
+# Rule A12: Sole seal_envelope, seal_blob_part, and Link::send call sites (outside tests/ and #[cfg(test)])
 seal_envelope_file = "crates/engine/src/pipeline/outbound.rs"
+seal_blob_part_file = "crates/engine/src/attachments/outbound.rs"
 link_send_file = "crates/transport/src/router.rs"
 
 [licenses]

@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, AccountSetReadScopeParams, AckParams, ApprovalDecideParams,
-    AskParams, ClientBuildInfo, ClientKind, CloseParams, ConnectParams, DaemonBuildInfo,
-    DaemonShutdownParams, DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams,
-    HelloParams, HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams,
+    AccountSetActionPolicyParams, AccountSetAttachmentPolicyParams, AccountSetReadScopeParams,
+    AckParams, ApprovalDecideParams, AskParams, AttachmentsExportParams, AttachmentsListParams,
+    AttachmentsOpenParams, AttachmentsRemoveParams, AttachmentsRevokeParams, ClientBuildInfo,
+    ClientKind, CloseParams, ConnectParams, DaemonBuildInfo, DaemonShutdownParams,
+    DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams, HelloParams, HelloResult,
+    HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadAttachmentParams, ReadSharedParams,
     ReplyParams, SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
     ShareSetActionPolicyParams, ShareSetModeParams, ShimRestartLevel, TicketStatusParams,
     ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
@@ -1182,15 +1184,45 @@ impl IpcServer {
                 };
                 to_value(&engine.request_daemon_shutdown(p))
             }
-            IpcMethod::McpReadAttachment
-            | IpcMethod::AttachmentsList
-            | IpcMethod::AttachmentsOpen
-            | IpcMethod::AttachmentsExport
-            | IpcMethod::AttachmentsRemove
-            | IpcMethod::AttachmentsRevoke
-            | IpcMethod::AccountSetAttachmentPolicy => Err(EngineError::Unavailable(
-                "attachment IPC handlers are not yet enabled".to_string(),
-            )),
+            IpcMethod::McpReadAttachment => {
+                let p: ReadAttachmentParams = params(raw)?;
+                to_value(&engine.read_attachment(&caller, &p).await?)
+            }
+            IpcMethod::AttachmentsList => {
+                let p: AttachmentsListParams = if raw.is_null() {
+                    AttachmentsListParams::default()
+                } else {
+                    params(raw)?
+                };
+                to_value(&engine.attachments_list(&caller, &p)?)
+            }
+            IpcMethod::AttachmentsOpen => {
+                let p: AttachmentsOpenParams = params(raw)?;
+                to_value(&engine.attachments_open(&caller, &p).await?)
+            }
+            IpcMethod::AttachmentsExport => {
+                let p: AttachmentsExportParams = params(raw)?;
+                to_value(&engine.attachments_export(&caller, &p).await?)
+            }
+            IpcMethod::AttachmentsRemove => {
+                let p: AttachmentsRemoveParams = if raw.is_null() {
+                    AttachmentsRemoveParams::default()
+                } else {
+                    params(raw)?
+                };
+                to_value(&engine.attachments_remove(&caller, &p).await?)
+            }
+            IpcMethod::AttachmentsRevoke => {
+                let p: AttachmentsRevokeParams = params(raw)?;
+                to_value(&engine.attachments_revoke(&caller, &p).await?)
+            }
+            IpcMethod::AccountSetAttachmentPolicy => {
+                let p: AccountSetAttachmentPolicyParams = params(raw)?;
+                let policy = engine
+                    .set_attachment_outbound_policy(&caller, p.policy)
+                    .await?;
+                Ok(json!({ "attachment_outbound_policy": policy }))
+            }
         }
     }
 }

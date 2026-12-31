@@ -9,14 +9,14 @@ use agentchat_connector_api::RingMode;
 use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{
-    Cleared, HoldReason, InboundDelivery, InboxItemKind, OutboundContext, OutboundVerdict,
-    PeerOrigin, Route, SafeLabel, build_daemon_notice_doorbell, build_doorbell, evaluate_outbound,
-    guidance, rebind_room_local_delivery,
+    Cleared, HoldReason, InboundDelivery, InboxItemKind, OutboundAttachment, OutboundContext,
+    OutboundVerdict, PeerOrigin, Route, SafeLabel, build_daemon_notice_doorbell, build_doorbell,
+    evaluate_outbound, guidance, rebind_room_local_delivery,
 };
 use agentchat_protocol::{
-    AnsweringMode, BodyKind, ContentRef, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId, Intent,
-    ParticipantId, ReasonCode, Reply, Request, RoomAuthor, RoomTag, SharedSessionId, StatusUpdate,
-    TaskId, TaskState, ThreadId,
+    AnsweringMode, AttachmentRef, BodyKind, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId,
+    Intent, ParticipantId, ReasonCode, Reply, Request, RoomAuthor, RoomTag, SharedSessionId,
+    StatusUpdate, TaskId, TaskState, ThreadId,
 };
 use agentchat_server_contract::ActivityEventKind;
 
@@ -24,7 +24,7 @@ use super::audience::RoomWide;
 use super::history::RoomHistoryRecordSpec;
 use super::model::{
     DeliveryClass, FanoutReport, FanoutSpec, HostDeliveryOutcome, HostDeliverySpec, HostRoomMember,
-    RoomRelayBridge, RoomTicketMeta,
+    MessageParts, RoomRelayBridge, RoomTicketMeta,
 };
 use super::{
     format_legacy_group_prefix, format_member_label, resolve_to_label, roster_participant_labels,
@@ -471,8 +471,13 @@ impl Engine {
                     to_participants: &to_list,
                     to_sessions: &to_sessions,
                     to_label: &to_label,
-                    text: &d.sanitized_text,
-                    refs: &req.refs,
+                    parts: MessageParts {
+                        text: &d.sanitized_text,
+                        refs: &req.refs,
+                        attachments: &req.attachments,
+                    },
+                    cleared_attachments: &[],
+                    relay_delivery: Some(delivery),
                     intent: effective_intent,
                     delivery_class,
                     auto: auto_flag,
@@ -558,6 +563,7 @@ impl Engine {
                 to_sessions,
                 reply_expected: false,
                 text: d.sanitized_text.clone(),
+                attachments: req.attachments.clone(),
                 member_envelopes: delivered_envelopes.into_iter().collect(),
             })
             .await;
@@ -673,8 +679,13 @@ impl Engine {
                 to_participants: std::slice::from_ref(&me.participant),
                 to_sessions: std::slice::from_ref(&updated_room.session),
                 to_label: &host_label,
-                text: &d.sanitized_text,
-                refs: &req.refs,
+                parts: MessageParts {
+                    text: &d.sanitized_text,
+                    refs: &req.refs,
+                    attachments: &req.attachments,
+                },
+                cleared_attachments: &[],
+                relay_delivery: Some(delivery),
                 intent: Intent::Ask,
                 delivery_class: DeliveryClass::QuietRideAlong,
                 auto: auto_flag,
@@ -705,6 +716,7 @@ impl Engine {
                 to_sessions: vec![updated_room.session.clone()],
                 reply_expected: true,
                 text: hist_text,
+                attachments: req.attachments.clone(),
                 member_envelopes,
             })
             .await;
@@ -956,20 +968,38 @@ impl Engine {
             (ht, wt)
         };
 
-        let (req_text, req_room) = if target_member.legacy {
+        let target_can_attach =
+            super::roster::member_attachments_capable(&self.state(), &target_member);
+        let (req_text, req_room, req_attachments) = if target_member.legacy {
+            let text_with_notice = crate::attachments::append_legacy_omitted_notice(
+                &d.sanitized_text,
+                req.attachments.len(),
+            );
             (
                 format_legacy_group_prefix(
                     &updated_room.title,
                     sender_label,
                     &target_label,
-                    &d.sanitized_text,
+                    &text_with_notice,
                     self.limits().max_body_bytes as usize,
                 ),
                 None,
+                Vec::new(),
             )
         } else {
+            let (text_val, atts) = if !req.attachments.is_empty() && !target_can_attach {
+                (
+                    crate::attachments::append_legacy_omitted_notice(
+                        &d.sanitized_text,
+                        req.attachments.len(),
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (d.sanitized_text.clone(), req.attachments.clone())
+            };
             (
-                d.sanitized_text.clone(),
+                text_val,
                 Some(RoomTag {
                     session: updated_room.session.clone(),
                     seq: target_seq,
@@ -983,6 +1013,7 @@ impl Engine {
                     auto_paused_notice: false,
                     private: None,
                 }),
+                atts,
             )
         };
         let effective_intent = agentchat_policy::canonical_request_intent(req.intent);
@@ -999,12 +1030,19 @@ impl Engine {
                 refs: req.refs.clone(),
                 turn_budget: req.turn_budget,
                 room: req_room,
-                attachments: Vec::new(),
+                attachments: req_attachments,
             }),
         };
 
         let send_outcome = self
-            .send_body(&target_device, &target_send_grant, forward_body, false)
+            .send_body_with_attachments(
+                &target_device,
+                &target_send_grant,
+                forward_body,
+                false,
+                &[],
+                Some(delivery),
+            )
             .await;
         if matches!(send_outcome, Ok(SendOutcome::Sent { .. })) {
             let mut seq_advanced = false;
@@ -1070,8 +1108,13 @@ impl Engine {
                         to_participants: std::slice::from_ref(&target_member.participant),
                         to_sessions: std::slice::from_ref(&target_member.session),
                         to_label: &target_label,
-                        text: &d.sanitized_text,
-                        refs: &req.refs,
+                        parts: MessageParts {
+                            text: &d.sanitized_text,
+                            refs: &req.refs,
+                            attachments: &req.attachments,
+                        },
+                        cleared_attachments: &[],
+                        relay_delivery: Some(delivery),
                         intent: Intent::Ask,
                         delivery_class: DeliveryClass::QuietRideAlong,
                         auto: auto_flag,
@@ -1104,6 +1147,7 @@ impl Engine {
                         to_sessions: vec![target_member.session.clone()],
                         reply_expected: true,
                         text: hist_text,
+                        attachments: req.attachments.clone(),
                         member_envelopes: delivered,
                     })
                     .await;
@@ -1278,6 +1322,10 @@ impl Engine {
                     .store
                     .task_set(&hub_task, TaskState::Submitted, None, None)
                     .await;
+                let legacy_text = crate::attachments::append_legacy_omitted_notice(
+                    spec.parts.text,
+                    spec.parts.attachments.len(),
+                );
                 let body = EnvelopeBody {
                     thread: spec.thread.clone(),
                     task: hub_task.clone(),
@@ -1291,10 +1339,10 @@ impl Engine {
                             spec.room_title,
                             spec.author_label,
                             spec.to_label,
-                            spec.text,
+                            &legacy_text,
                             max_body_bytes,
                         ),
-                        refs: spec.refs.to_vec(),
+                        refs: spec.parts.refs.to_vec(),
                         turn_budget: None,
                         room: None,
                         attachments: Vec::new(),
@@ -1305,9 +1353,11 @@ impl Engine {
                     .await
                 {
                     Ok(SendOutcome::Sent { envelope, .. }) => {
-                        report
-                            .delivered_labels
-                            .push(super::format_host_member_in_roster(member, &roster));
+                        let member_label = super::format_host_member_in_roster(member, &roster);
+                        if !spec.parts.attachments.is_empty() {
+                            report.attachments_omitted_for.push(member_label.clone());
+                        }
+                        report.delivered_labels.push(member_label);
                         report.delivered_grants.push(member.grant.clone());
                         report
                             .delivered_envelopes
@@ -1389,6 +1439,20 @@ impl Engine {
                 .and_then(|hr| hr.next_seq_by_member.get(&member.grant).copied())
                 .unwrap_or(1);
 
+            let member_can_attach =
+                super::roster::member_attachments_capable(&self.state(), member);
+            let omitted_for_member = !spec.parts.attachments.is_empty() && !member_can_attach;
+            let (member_text, member_attachments) = if omitted_for_member {
+                (
+                    crate::attachments::append_legacy_omitted_notice(
+                        spec.parts.text,
+                        spec.parts.attachments.len(),
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (spec.parts.text.to_string(), spec.parts.attachments.to_vec())
+            };
             let body = EnvelopeBody {
                 thread: spec.thread.clone(),
                 task: relay_task.clone(),
@@ -1398,8 +1462,8 @@ impl Engine {
                 binding_generation: 0,
                 kind: BodyKind::Request(Request {
                     intent: spec.intent,
-                    text: spec.text.to_string(),
-                    refs: spec.refs.to_vec(),
+                    text: member_text,
+                    refs: spec.parts.refs.to_vec(),
                     turn_budget: None,
                     room: Some(RoomTag {
                         session: spec.room_session.clone(),
@@ -1414,10 +1478,19 @@ impl Engine {
                         auto_paused_notice: false,
                         private: None,
                     }),
-                    attachments: Vec::new(),
+                    attachments: member_attachments,
                 }),
             };
-            match Box::pin(self.send_body(&target_device, send_grant, body, false)).await {
+            match Box::pin(self.send_body_with_attachments(
+                &target_device,
+                send_grant,
+                body,
+                false,
+                spec.cleared_attachments,
+                spec.relay_delivery,
+            ))
+            .await
+            {
                 Ok(SendOutcome::Sent { envelope, .. }) => {
                     {
                         let mut st = self.state();
@@ -1470,9 +1543,11 @@ impl Engine {
                             }
                         }
                     }
-                    report
-                        .delivered_labels
-                        .push(super::format_host_member_in_roster(member, &roster));
+                    let member_label = super::format_host_member_in_roster(member, &roster);
+                    if omitted_for_member {
+                        report.attachments_omitted_for.push(member_label.clone());
+                    }
+                    report.delivered_labels.push(member_label);
                     report.delivered_grants.push(member.grant.clone());
                     report
                         .delivered_envelopes
@@ -1812,6 +1887,23 @@ impl Engine {
 
             // Optional post in non-live mode (`T-04`): store as `human_only = true`, `Inform`,
             // zero open ticket, zero live release to MCP/non-TTY, visible ONLY to interactive TTY!
+            let incoming_atts: &[AttachmentRef] = match &d.body.kind {
+                BodyKind::Request(r) => &r.attachments,
+                BodyKind::Reply(r) => &r.attachments,
+                _ => &[],
+            };
+            let is_local_in = d.from == self.me() && self.is_local_pair_grant(&d.grant);
+            let host_opt_atts = self
+                .ingest_inbound_attachments(
+                    &d.grant,
+                    &spec.local_task,
+                    Some(&session.endpoint),
+                    spec.from_label,
+                    PeerOrigin::Peer,
+                    incoming_atts,
+                    is_local_in,
+                )
+                .await;
             self.state().inbox.push(InboxEntry {
                 endpoint: Some(session.endpoint.clone()),
                 item: InboxItem {
@@ -1830,7 +1922,7 @@ impl Engine {
                     participants: spec.participants,
                     reply_expected: Some(false),
                     private: false,
-                    attachments: Vec::new(),
+                    attachments: host_opt_atts,
                 },
                 is_note: false,
                 human_only: true,
@@ -1994,6 +2086,23 @@ impl Engine {
             .store
             .task_set(&spec.local_task, TaskState::Working, None, None)
             .await;
+        let incoming_atts: &[AttachmentRef] = match &d.body.kind {
+            BodyKind::Request(r) => &r.attachments,
+            BodyKind::Reply(r) => &r.attachments,
+            _ => &[],
+        };
+        let is_local_in = d.from == self.me() && self.is_local_pair_grant(&d.grant);
+        let host_live_atts = self
+            .ingest_inbound_attachments(
+                &d.grant,
+                &spec.local_task,
+                Some(&session.endpoint),
+                spec.from_label,
+                PeerOrigin::Peer,
+                incoming_atts,
+                is_local_in,
+            )
+            .await;
         {
             let mut st = self.state();
             st.tickets.insert(spec.local_task.clone(), ticket.clone());
@@ -2017,7 +2126,7 @@ impl Engine {
                     participants: spec.participants,
                     reply_expected: Some(reply_expected),
                     private: is_private,
-                    attachments: Vec::new(),
+                    attachments: host_live_atts,
                 },
                 is_note: false,
                 human_only: false,
@@ -2391,7 +2500,11 @@ impl Engine {
             asker_grant,
             asker_participant,
             thread,
-            guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
+            MessageParts {
+                text: guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
+                refs: &[],
+                attachments: &[],
+            },
             &[],
             None,
         )
@@ -2438,8 +2551,13 @@ impl Engine {
                 to_participants: std::slice::from_ref(&bridge.asker_author.participant),
                 to_sessions: &[],
                 to_label: &asker_label,
-                text: guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
-                refs: &[],
+                parts: MessageParts {
+                    text: guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
+                    refs: &[],
+                    attachments: &[],
+                },
+                cleared_attachments: &[],
+                relay_delivery: None,
                 intent: Intent::Ask,
                 delivery_class: DeliveryClass::Optional,
                 auto: false,
@@ -2547,6 +2665,22 @@ impl Engine {
         let wire_asker_task = self
             .bridge_receiver_to_asker(&bridge.asker_task)
             .unwrap_or_else(|| bridge.asker_task.clone());
+        let asker_can_attach = room_snapshot
+            .members
+            .get(&bridge.asker_grant)
+            .is_some_and(|m| super::roster::member_attachments_capable(&self.state(), m));
+        let (bridged_text, bridged_attachments) =
+            if !reply.attachments.is_empty() && !asker_can_attach {
+                (
+                    crate::attachments::append_legacy_omitted_notice(
+                        &d.sanitized_text,
+                        reply.attachments.len(),
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (d.sanitized_text.clone(), reply.attachments.clone())
+            };
         let bridged_reply = EnvelopeBody {
             thread: bridge.thread.clone(),
             task: wire_asker_task,
@@ -2555,19 +2689,21 @@ impl Engine {
             target: Some(bridge.room_session.clone()),
             binding_generation: 0,
             kind: BodyKind::Reply(Reply {
-                text: d.sanitized_text.clone(),
+                text: bridged_text,
                 refs: reply.refs.clone(),
                 provenance: reply.provenance.clone(),
                 author: Some(bridge.target_author.clone()),
-                attachments: Vec::new(),
+                attachments: bridged_attachments,
             }),
         };
         let bridged_envelope = match self
-            .send_body(
+            .send_body_with_attachments(
                 &bridge.asker_device,
                 &bridge.asker_grant,
                 bridged_reply,
                 false,
+                &[],
+                Some(delivery),
             )
             .await
         {
@@ -2677,8 +2813,13 @@ impl Engine {
                 to_participants: std::slice::from_ref(&bridge.asker_author.participant),
                 to_sessions: &[],
                 to_label: &asker_label,
-                text: &d.sanitized_text,
-                refs: &reply.refs,
+                parts: MessageParts {
+                    text: &d.sanitized_text,
+                    refs: &reply.refs,
+                    attachments: &reply.attachments,
+                },
+                cleared_attachments: &[],
+                relay_delivery: Some(delivery),
                 intent: Intent::Ask,
                 delivery_class: DeliveryClass::Optional,
                 auto: false,
@@ -2718,6 +2859,7 @@ impl Engine {
                 to_sessions,
                 reply_expected: false,
                 text: hist_text,
+                attachments: reply.attachments.clone(),
                 member_envelopes: delivered,
             })
             .await;
@@ -2843,8 +2985,13 @@ impl Engine {
                 to_participants: &[],
                 to_sessions: &[],
                 to_label: "everyone",
-                text: &d.sanitized_text,
-                refs: &reply.refs,
+                parts: MessageParts {
+                    text: &d.sanitized_text,
+                    refs: &reply.refs,
+                    attachments: &reply.attachments,
+                },
+                cleared_attachments: &[],
+                relay_delivery: Some(delivery),
                 intent: Intent::Ask,
                 delivery_class,
                 auto: true,
@@ -2897,6 +3044,7 @@ impl Engine {
                     to_sessions: Vec::new(),
                     reply_expected: false,
                     text: d.sanitized_text.clone(),
+                    attachments: reply.attachments.clone(),
                     member_envelopes: report.delivered_envelopes,
                 })
                 .await;
@@ -2918,8 +3066,8 @@ impl Engine {
         reply_envelope_id: &agentchat_protocol::EnvelopeId,
         sent_at: agentchat_protocol::Timestamp,
         thread: &ThreadId,
-        reply_text: &str,
-        refs: &[ContentRef],
+        parts: MessageParts<'_>,
+        relay_delivery: Option<&Cleared<InboundDelivery>>,
     ) {
         let (room_title, replier_author, replier_label, bystanders) = {
             let mut st = self.state();
@@ -2966,8 +3114,9 @@ impl Engine {
                     to_participants: std::slice::from_ref(&me_pid),
                     to_sessions: std::slice::from_ref(room_session),
                     to_label: &host_label,
-                    text: reply_text,
-                    refs,
+                    parts,
+                    cleared_attachments: &[],
+                    relay_delivery,
                     intent: Intent::Ask,
                     delivery_class: DeliveryClass::Optional,
                     auto: false,
@@ -2982,12 +3131,12 @@ impl Engine {
             None
         };
         let (hist_text, member_envelopes) = match bystander_report {
-            Some(Ok(rep)) => (reply_text.to_string(), rep.delivered_envelopes),
+            Some(Ok(rep)) => (parts.text.to_string(), rep.delivered_envelopes),
             Some(Err(ReasonCode::HeldForOwner)) => (
                 agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT.to_string(),
                 Vec::new(),
             ),
-            _ => (reply_text.to_string(), Vec::new()),
+            _ => (parts.text.to_string(), Vec::new()),
         };
         let _ = self
             .record_room_history_entry(RoomHistoryRecordSpec {
@@ -3001,6 +3150,7 @@ impl Engine {
                 to_sessions: vec![room_session.clone()],
                 reply_expected: false,
                 text: hist_text,
+                attachments: parts.attachments.to_vec(),
                 member_envelopes,
             })
             .await;
@@ -3021,8 +3171,8 @@ impl Engine {
         asker_grant: &GrantId,
         asker_participant: &ParticipantId,
         thread: &ThreadId,
-        reply_text: &str,
-        refs: &[ContentRef],
+        parts: MessageParts<'_>,
+        cleared_attachments: &[Cleared<OutboundAttachment>],
         reply_envelope: Option<agentchat_protocol::EnvelopeId>,
     ) {
         let sent_at = self.now();
@@ -3077,8 +3227,9 @@ impl Engine {
                     to_participants: std::slice::from_ref(asker_participant),
                     to_sessions: &to_sessions,
                     to_label: &asker_label,
-                    text: reply_text,
-                    refs,
+                    parts,
+                    cleared_attachments,
+                    relay_delivery: None,
                     intent: Intent::Ask,
                     delivery_class: DeliveryClass::Optional,
                     auto: false,
@@ -3099,12 +3250,12 @@ impl Engine {
         let hist_text = match bystander_report {
             Some(Ok(rep)) => {
                 member_envelopes.extend(rep.delivered_envelopes);
-                reply_text.to_string()
+                parts.text.to_string()
             }
             Some(Err(ReasonCode::HeldForOwner)) => {
                 agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT.to_string()
             }
-            _ => reply_text.to_string(),
+            _ => parts.text.to_string(),
         };
         let hist_env = reply_envelope
             .or_else(|| member_envelopes.first().map(|(_, e)| e.clone()))
@@ -3121,6 +3272,7 @@ impl Engine {
                 to_sessions,
                 reply_expected: false,
                 text: hist_text,
+                attachments: parts.attachments.to_vec(),
                 member_envelopes,
             })
             .await;

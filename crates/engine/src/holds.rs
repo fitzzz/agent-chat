@@ -118,6 +118,31 @@ impl Engine {
         if let Some(ref ev) = origin_evidence {
             self.persist_hold_origin(&id, Some(ev)).await;
         }
+        if let BodyKind::Request(req) = &held.get().body.kind
+            && !req.attachments.is_empty()
+        {
+            let h = held.get();
+            let ep = match h.effective_target() {
+                Some(sid) => self.session_record(sid).await.ok().map(|s| s.endpoint),
+                None => None,
+            };
+            let is_loopback = matches!(origin_evidence, Some(OriginEvidence::LocalLoopback { .. }));
+            let source = self
+                .classify_origin(&h.from, origin_evidence.as_ref())
+                .await;
+            let (from_display, _) = self.peer_display(&h.from).await;
+            let _ = self
+                .ingest_inbound_attachments(
+                    &h.grant,
+                    &h.body.task,
+                    ep.as_ref(),
+                    &from_display,
+                    source,
+                    &req.attachments,
+                    is_loopback,
+                )
+                .await;
+        }
         let entry = self
             .build_hold_entry(
                 &id,
@@ -272,6 +297,32 @@ impl Engine {
             let report = scanner.scan(text);
             scanner.redact(text, &report).0
         });
+        let card_attachments: Vec<agentchat_viewmodel::AttachmentSummaryView> = match &h.body.kind {
+            BodyKind::Request(r) => {
+                let st = self.state();
+                r.attachments
+                    .iter()
+                    .map(|att| {
+                        st.attachments_index.entries.get(&att.id).map_or_else(
+                            || agentchat_viewmodel::AttachmentSummaryView {
+                                id: att.id.as_str().to_string(),
+                                name: agentchat_policy::attach::SafeFileName::new(&att.name)
+                                    .as_str()
+                                    .to_string(),
+                                kind: att.kind,
+                                mime: att.mime.clone(),
+                                size_bytes: att.size,
+                                dims: att.dims,
+                                caption: att.caption.clone(),
+                                chips: Vec::new(),
+                            },
+                            crate::attachments::index::StoredAttachment::to_view,
+                        )
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let card = ApprovalCard {
             hold: id.clone(),
             from_display,
@@ -286,7 +337,7 @@ impl Engine {
             received_at: h.received_at,
             peer_device,
             action_request: None,
-            attachments: Vec::new(),
+            attachments: card_attachments,
         };
         HoldEntry {
             held,
@@ -1149,6 +1200,23 @@ impl Engine {
         let private_title = private_info.as_ref().map(|p| private_wake_title(&p.title));
         let private_room = private_info.map(|p| p.room);
         let is_room = room_session_opt.is_some() || private_room.is_some();
+        let released_attachments = if let BodyKind::Request(req) = &d.body.kind
+            && !req.attachments.is_empty()
+        {
+            let is_loopback = matches!(eff_origin, Some(OriginEvidence::LocalLoopback { .. }));
+            self.ingest_inbound_attachments(
+                &d.grant,
+                &task,
+                Some(&record.endpoint),
+                &from_display,
+                source,
+                &req.attachments,
+                is_loopback,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
         let stored_ticket = {
             let mut st = self.state();
             if let Some(existing) = st.leases.get(&record.endpoint)
@@ -1249,7 +1317,7 @@ impl Engine {
                     participants,
                     reply_expected: reply_expected_opt,
                     private: private_room.is_some(),
-                    attachments: Vec::new(),
+                    attachments: released_attachments,
                 },
                 is_note: false,
                 human_only: false,
@@ -1364,7 +1432,7 @@ impl Engine {
             && tk.room.room_session.is_some()
         {
             return match self
-                .reply_optional_group(caller, tk, text, Vec::new(), Some(false))
+                .reply_optional_group(caller, tk, text, Vec::new(), Vec::new(), Some(false))
                 .await
             {
                 Ok(res) => {
@@ -1463,7 +1531,11 @@ impl Engine {
                     self.finalize_host_reply_fanout(
                         None,
                         tk,
-                        &reply_text_for_fanout,
+                        crate::room::model::MessageParts {
+                            text: &reply_text_for_fanout,
+                            refs: &[],
+                            attachments: &[],
+                        },
                         &[],
                         Some(envelope),
                     )

@@ -2320,6 +2320,7 @@ mod tests {
                 to_sessions: Vec::new(),
                 reply_expected: false,
                 text: "Day 1 persisted message".into(),
+                attachments: Vec::new(),
                 member_envelopes: vec![(guest_grant.clone(), mem_env1.clone())],
             })
             .await
@@ -2384,6 +2385,7 @@ mod tests {
                 to_sessions: Vec::new(),
                 reply_expected: false,
                 text: "Day 2 new message".into(),
+                attachments: Vec::new(),
                 member_envelopes: Vec::new(),
             })
             .await
@@ -2572,6 +2574,7 @@ mod tests {
             to_sessions: Vec::new(),
             reply_expected: false,
             text: "hi".into(),
+            attachments: Vec::new(),
             member_envelopes: vec![(
                 m_grant.clone(),
                 EnvelopeId::from_timestamp_and_random(200_002, [15; 10]),

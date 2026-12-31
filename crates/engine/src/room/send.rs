@@ -3,12 +3,16 @@
 //! / `settle_outbound_send_outcome`) (`T-02`, `T-06`, `T-08`, `T-10`, `T-11`, `T-12`, `T-15`, `T-16`,
 //! `T-17`, `T-19`, `T-20`, `T-26`).
 
-use agentchat_ipc_contract::{AskParams, AskResult, ClientKind, DeliveryId, ReplyResult};
-use agentchat_policy::{PeerOrigin, guidance};
+use agentchat_ipc_contract::{
+    AskParams, AskResult, AttachmentInput, AttachmentSendState, ClientKind, DeliveryId,
+    ReplyResult, SentAttachmentSummary,
+};
+use agentchat_policy::attach::OutboundAttachment;
+use agentchat_policy::{Cleared, PeerOrigin, guidance};
 use agentchat_ports::EndpointId;
 use agentchat_protocol::{
-    BodyKind, ContentRef, DeviceAddr, EnvelopeBody, EnvelopeId, GrantId, Intent, ParticipantId,
-    ReasonCode, Request, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId,
+    AttachmentRef, BodyKind, ContentRef, DeviceAddr, EnvelopeBody, EnvelopeId, GrantId, Intent,
+    ParticipantId, ReasonCode, Request, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId,
 };
 use agentchat_server_contract::ActivityEventKind;
 
@@ -16,11 +20,13 @@ use super::audience::RoomWide;
 use super::history::RoomHistoryRecordSpec;
 
 use super::model::{
-    AskResultExt, DeliveryClass, FanoutSpec, HostRoomMember, PostedAskOutcome, ResolvedRoomTarget,
-    RoomTargetMember, RoomTicketMeta,
+    AskResultExt, DeliveryClass, FanoutSpec, HostRoomMember, MessageParts, PostedAskOutcome,
+    ResolvedRoomTarget, RoomTargetMember, RoomTicketMeta,
 };
+use super::roster::member_attachments_capable;
 use super::{format_legacy_group_prefix, format_member_label};
 use crate::ask::preambles_for_reply;
+use crate::attachments::jobs::{PendingUploadJob, PendingUploadTarget, UploadRunOutcome};
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
 use crate::live::ConfinedTurn;
 use crate::local::LocalTaskBridge;
@@ -176,19 +182,18 @@ impl Engine {
         let room = resolved.room().clone();
 
         if room.is_host {
-            return self
-                .ask_as_host_room(
-                    caller,
-                    conn,
-                    params,
-                    resolved,
-                    effective_intent,
-                    auto,
-                    legacy_inform_coerced,
-                )
-                .await;
+            return Box::pin(self.ask_as_host_room(
+                caller,
+                conn,
+                params,
+                resolved,
+                effective_intent,
+                auto,
+                legacy_inform_coerced,
+            ))
+            .await;
         }
-        self.ask_as_guest_room(
+        Box::pin(self.ask_as_guest_room(
             caller,
             conn,
             params,
@@ -196,7 +201,7 @@ impl Engine {
             effective_intent,
             auto,
             legacy_inform_coerced,
-        )
+        ))
         .await
     }
 
@@ -360,6 +365,65 @@ impl Engine {
                     ));
                 }
 
+                // Attachment capability check, scope check, and preparation BEFORE advancing seq.
+                let mut host_omitted_for: Vec<String> = Vec::new();
+                let mut capable_remote_grants: Vec<GrantId> = Vec::new();
+                let prepared_attachments = if params.attachments.is_empty() {
+                    None
+                } else {
+                    let (scope, repo_policy, session_record) =
+                        self.require_attach_scope(caller, None, true).await?;
+                    let hr_snap = self
+                        .state()
+                        .host_rooms
+                        .get(&room_session)
+                        .cloned()
+                        .ok_or_else(|| {
+                            EngineError::NotFound("group chat no longer active".to_string())
+                        })?;
+                    let roster = self.host_room_roster_members(&hr_snap);
+                    let (capable_count, omitted_labels, remote_grants) = {
+                        let st = self.state();
+                        let mut capable_count = 0usize;
+                        let mut omitted = Vec::new();
+                        let mut remotes = Vec::new();
+                        for m in &members {
+                            if member_attachments_capable(&st, m) {
+                                capable_count += 1;
+                                if !m.local_pair {
+                                    remotes.push(m.grant.clone());
+                                }
+                            } else {
+                                omitted.push(super::format_host_member_in_roster(m, &roster));
+                            }
+                        }
+                        (capable_count, omitted, remotes)
+                    };
+                    if capable_count == 0
+                        || (!is_broadcast && targets.iter().all(|t| !t.attachments_capable))
+                    {
+                        return Err(EngineError::Invalid(
+                            "no recipients in this group chat support file attachments yet -- ask them to run `agentchat update`".to_string(),
+                        ));
+                    }
+                    host_omitted_for = omitted_labels;
+                    capable_remote_grants = remote_grants;
+                    let all_local_loopback = capable_remote_grants.is_empty();
+                    let blob_info = self.check_blob_store_available(all_local_loopback).await?;
+                    Some(
+                        self.prepare_outbound_attachments(
+                            caller,
+                            &params.attachments,
+                            scope,
+                            repo_policy.as_ref(),
+                            session_record.as_ref(),
+                            blob_info.as_ref(),
+                            all_local_loopback,
+                        )
+                        .await?,
+                    )
+                };
+
                 let streak = {
                     let mut st = self.state();
                     let advance = {
@@ -375,6 +439,189 @@ impl Engine {
                     advance
                 };
                 self.persist_rooms().await;
+
+                if !capable_remote_grants.is_empty()
+                    && let Some(prepared) = prepared_attachments
+                {
+                    self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                        task: &task,
+                        thread: &thread,
+                        endpoint: caller.endpoint.clone(),
+                        room_session: &room_session,
+                        host: &me,
+                        state: TaskState::Submitted,
+                        reason: None,
+                        to_label: Some(to_label.clone()),
+                    })
+                    .await;
+                    if !host_omitted_for.is_empty() {
+                        self.state()
+                            .ticket_attachments_omitted_for
+                            .insert(task.clone(), host_omitted_for.clone());
+                    }
+                    let job = PendingUploadJob {
+                        task: task.clone(),
+                        grant: capable_remote_grants[0].clone(),
+                        recipient_grants: capable_remote_grants,
+                        delete_on_ack: true,
+                        created_at: self.now(),
+                        endpoint: caller.endpoint.clone(),
+                        blobs: prepared.pending_blobs,
+                        target: PendingUploadTarget::HostGroupFanout {
+                            room_session: room_session.clone(),
+                            room_title: room_title.clone(),
+                            thread: thread.clone(),
+                            to_participants: to_participants.clone(),
+                            to_sessions: to_sessions.clone(),
+                            to_label: to_label.clone(),
+                            text: params.text.clone(),
+                            refs: params.refs.clone(),
+                            intent: effective_intent,
+                            auto,
+                            quiet: streak.tripped,
+                            in_reply_to: None,
+                        },
+                        omitted_for: host_omitted_for.clone(),
+                        cancelled: false,
+                    };
+                    let participants = {
+                        let hr = self.state().host_rooms.get(&room_session).cloned();
+                        hr.as_ref()
+                            .map(|r| {
+                                super::roster_participant_labels(&self.host_room_roster_members(r))
+                            })
+                            .unwrap_or_default()
+                    };
+                    match Box::pin(self.submit_upload_job(job, prepared.cleared)).await? {
+                        UploadRunOutcome::UploadingInBackground { summaries } => {
+                            return Ok((
+                                AskResult::posted(PostedAskOutcome {
+                                    ticket: task,
+                                    thread,
+                                    state: TaskState::Submitted,
+                                    wake,
+                                    has_active_interest,
+                                    guidance: Some(guidance::GROUP_POSTED_GUIDANCE.to_string()),
+                                    posted_to: Vec::new(),
+                                    room_title: Some(room_title),
+                                    to: Some(to_label),
+                                    participants,
+                                    sent_attachments: summaries,
+                                    attachments_omitted_for: host_omitted_for,
+                                }),
+                                None,
+                            ));
+                        }
+                        UploadRunOutcome::Sent { outcome, summaries } => match outcome {
+                            SendOutcome::Sent { .. } => {
+                                if streak.emit_notice {
+                                    self.emit_breaker_pause_notice(&room_session).await;
+                                }
+                                self.record_activity(
+                                    ActivityEventKind::RequestSent,
+                                    format!("Posted to group chat {room_title}"),
+                                    None,
+                                    0,
+                                    None,
+                                    Some(&room_session),
+                                );
+                                let guidance_str = if legacy_inform_coerced {
+                                    Some(guidance::INTENT_RETIRED_NOTICE.to_string())
+                                } else if params.turn_budget.is_some() {
+                                    Some(guidance::GROUP_TURN_BUDGET_DIRECTED_ONLY.to_string())
+                                } else {
+                                    Some(guidance::GROUP_POSTED_GUIDANCE.to_string())
+                                };
+                                let posted_to: Vec<String> = {
+                                    let hr = self.state().host_rooms.get(&room_session).cloned();
+                                    hr.as_ref()
+                                        .map(|r| {
+                                            let roster = self.host_room_roster_members(r);
+                                            members
+                                                .iter()
+                                                .map(|m| {
+                                                    super::format_host_member_in_roster(m, &roster)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                return Ok((
+                                    AskResult::posted(PostedAskOutcome {
+                                        ticket: task,
+                                        thread,
+                                        state: TaskState::Completed,
+                                        wake,
+                                        has_active_interest,
+                                        guidance: guidance_str,
+                                        posted_to,
+                                        room_title: Some(room_title),
+                                        to: Some(to_label),
+                                        participants,
+                                        sent_attachments: summaries,
+                                        attachments_omitted_for: host_omitted_for,
+                                    }),
+                                    None,
+                                ));
+                            }
+                            SendOutcome::Held { .. } => {
+                                self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                                    task: &task,
+                                    thread: &thread,
+                                    endpoint: caller.endpoint.clone(),
+                                    room_session: &room_session,
+                                    host: &me,
+                                    state: TaskState::Rejected,
+                                    reason: Some(ReasonCode::HeldForOwner),
+                                    to_label: Some(to_label.clone()),
+                                })
+                                .await;
+                                return Ok((
+                                    AskResult::rejected(
+                                        task,
+                                        thread,
+                                        ReasonCode::HeldForOwner,
+                                        wake,
+                                        has_active_interest,
+                                        Some(room_title),
+                                        None,
+                                    ),
+                                    None,
+                                ));
+                            }
+                            SendOutcome::Blocked(code) => {
+                                self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                                    task: &task,
+                                    thread: &thread,
+                                    endpoint: caller.endpoint.clone(),
+                                    room_session: &room_session,
+                                    host: &me,
+                                    state: TaskState::Rejected,
+                                    reason: Some(code),
+                                    to_label: Some(to_label.clone()),
+                                })
+                                .await;
+                                return Ok((
+                                    AskResult::rejected(
+                                        task,
+                                        thread,
+                                        code,
+                                        wake,
+                                        has_active_interest,
+                                        Some(room_title),
+                                        None,
+                                    ),
+                                    None,
+                                ));
+                            }
+                        },
+                    }
+                }
+
+                let (att_refs, cleared_atts, loopback_blobs) = match prepared_attachments {
+                    Some(p) => (p.refs, p.cleared, Some(p.pending_blobs)),
+                    None => (Vec::new(), Vec::new(), None),
+                };
 
                 let delivery_class = if streak.tripped {
                     DeliveryClass::QuietRideAlong
@@ -393,8 +640,13 @@ impl Engine {
                         to_participants: &to_participants,
                         to_sessions: &to_sessions,
                         to_label: &to_label,
-                        text: &params.text,
-                        refs: &params.refs,
+                        parts: MessageParts {
+                            text: &params.text,
+                            refs: &params.refs,
+                            attachments: &att_refs,
+                        },
+                        cleared_attachments: &cleared_atts,
+                        relay_delivery: None,
                         intent: effective_intent,
                         delivery_class,
                         auto,
@@ -462,6 +714,31 @@ impl Engine {
                     ));
                 }
 
+                let sent_attachments = if let Some(blobs) = loopback_blobs {
+                    let primary_grant =
+                        report.delivered_grants.first().cloned().unwrap_or_else(|| {
+                            GrantId::from_timestamp_and_random(post_sent_at.as_millis(), [0; 10])
+                        });
+                    self.record_loopback_sent_attachments(
+                        &task,
+                        &primary_grant,
+                        caller.endpoint.as_ref(),
+                        &blobs,
+                    )
+                    .await;
+                    blobs
+                        .iter()
+                        .map(|b| b.to_sent_summary(AttachmentSendState::Sent, None))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !report.attachments_omitted_for.is_empty() {
+                    self.state()
+                        .ticket_attachments_omitted_for
+                        .insert(task.clone(), report.attachments_omitted_for.clone());
+                }
+
                 if streak.emit_notice {
                     self.emit_breaker_pause_notice(&room_session).await;
                 }
@@ -483,6 +760,7 @@ impl Engine {
                         to_sessions: to_sessions.clone(),
                         reply_expected: false,
                         text: params.text.clone(),
+                        attachments: att_refs,
                         member_envelopes: report.delivered_envelopes,
                     })
                     .await;
@@ -536,6 +814,8 @@ impl Engine {
                         room_title: Some(room_title),
                         to: Some(to_label),
                         participants,
+                        sent_attachments,
+                        attachments_omitted_for: report.attachments_omitted_for,
                     }),
                     None,
                 ))
@@ -575,6 +855,55 @@ impl Engine {
                         "legacy own device cannot receive group messages until updated".to_string(),
                     ));
                 }
+
+                let mut directed_omitted_for: Vec<String> = Vec::new();
+                let mut directed_remote_grants: Vec<GrantId> = Vec::new();
+                let prepared_attachments = if params.attachments.is_empty() {
+                    None
+                } else {
+                    let (scope, repo_policy, session_record) =
+                        self.require_attach_scope(caller, None, true).await?;
+                    let hr_snap = self.state().host_rooms.get(&room_session).cloned();
+                    let roster = hr_snap
+                        .as_ref()
+                        .map(|r| self.host_room_roster_members(r))
+                        .unwrap_or_default();
+                    {
+                        let st = self.state();
+                        if !member_attachments_capable(&st, &target_member) {
+                            return Err(EngineError::Invalid(format!(
+                                "{target_label} does not support file attachments yet -- ask them to run `agentchat update`"
+                            )));
+                        }
+                        if !target_member.local_pair {
+                            directed_remote_grants.push(target_member.grant.clone());
+                        }
+                        for b in &bystanders {
+                            if member_attachments_capable(&st, b) {
+                                if !b.local_pair {
+                                    directed_remote_grants.push(b.grant.clone());
+                                }
+                            } else {
+                                directed_omitted_for
+                                    .push(super::format_host_member_in_roster(b, &roster));
+                            }
+                        }
+                    }
+                    let all_local_loopback = directed_remote_grants.is_empty();
+                    let blob_info = self.check_blob_store_available(all_local_loopback).await?;
+                    Some(
+                        self.prepare_outbound_attachments(
+                            caller,
+                            &params.attachments,
+                            scope,
+                            repo_policy.as_ref(),
+                            session_record.as_ref(),
+                            blob_info.as_ref(),
+                            all_local_loopback,
+                        )
+                        .await?,
+                    )
+                };
 
                 // Apply `turn_budget` on directed group asks (`T-20`).
                 let turn_budget = params
@@ -646,7 +975,7 @@ impl Engine {
 
                 // Serialize per-member seq allocation through durable `send_body` (`T-23` / `AST-003`).
                 let room_lock = self.room_send_lock(&room_session);
-                let send_guard = room_lock.lock().await;
+                let mut send_guard = Some(room_lock.lock().await);
 
                 let (target_seq, streak) = {
                     let mut st = self.state();
@@ -789,9 +1118,140 @@ impl Engine {
                     .task_set(&task, TaskState::Submitted, None, None)
                     .await;
 
-                let send_res = self
-                    .send_body(&target_device, &send_grant, body, false)
-                    .await;
+                if !directed_omitted_for.is_empty() {
+                    self.state()
+                        .ticket_attachments_omitted_for
+                        .insert(task.clone(), directed_omitted_for.clone());
+                }
+
+                let mut sent_attachments: Vec<SentAttachmentSummary> = Vec::new();
+                let mut job_handled_fanout = false;
+                let send_res = if let Some(prepared) = prepared_attachments {
+                    if directed_remote_grants.is_empty() {
+                        let att_refs = prepared.refs;
+                        let mut local_body = body;
+                        if let BodyKind::Request(r) = &mut local_body.kind {
+                            r.attachments = att_refs.clone();
+                        }
+                        let res = self
+                            .send_body_with_attachments(
+                                &target_device,
+                                &send_grant,
+                                local_body,
+                                false,
+                                &prepared.cleared,
+                                None,
+                            )
+                            .await;
+                        if matches!(res, Ok(SendOutcome::Sent { .. })) {
+                            self.record_loopback_sent_attachments(
+                                &task,
+                                &send_grant,
+                                caller.endpoint.as_ref(),
+                                &prepared.pending_blobs,
+                            )
+                            .await;
+                            sent_attachments = prepared
+                                .pending_blobs
+                                .iter()
+                                .map(|b| b.to_sent_summary(AttachmentSendState::Sent, None))
+                                .collect();
+                        }
+                        (res, att_refs, prepared.cleared)
+                    } else {
+                        // Release `room_send_lock` before `submit_upload_job`, because
+                        // `finalize_upload_job` calls `hub_fanout_members` which acquires it.
+                        send_guard.take();
+                        job_handled_fanout = true;
+                        let job = PendingUploadJob {
+                            task: task.clone(),
+                            grant: directed_remote_grants[0].clone(),
+                            recipient_grants: directed_remote_grants,
+                            delete_on_ack: true,
+                            created_at: now,
+                            endpoint: caller.endpoint.clone(),
+                            blobs: prepared.pending_blobs,
+                            target: PendingUploadTarget::HostGroupDirected {
+                                room_session: room_session.clone(),
+                                room_title: room_title.clone(),
+                                target_grant: target_member.grant.clone(),
+                                target_device: target_device.clone(),
+                                send_grant: send_grant.clone(),
+                                target_participant: target_member.participant.clone(),
+                                target_session: target_member.session.clone(),
+                                target_label: target_label.clone(),
+                                body,
+                                text: params.text.clone(),
+                                refs: params.refs.clone(),
+                                intent: effective_intent,
+                                auto,
+                            },
+                            omitted_for: directed_omitted_for.clone(),
+                            cancelled: false,
+                        };
+                        match Box::pin(self.submit_upload_job(job, prepared.cleared)).await {
+                            Ok(UploadRunOutcome::Sent { outcome, summaries }) => {
+                                sent_attachments = summaries;
+                                (Ok(outcome), Vec::new(), Vec::new())
+                            }
+                            Ok(UploadRunOutcome::UploadingInBackground { summaries }) => {
+                                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                                let has_active_interest = match caller.endpoint.as_ref() {
+                                    Some(ep) => self.has_active_interest(ep).await,
+                                    None => false,
+                                };
+                                let participants = {
+                                    let hr = self.state().host_rooms.get(&room_session).cloned();
+                                    hr.as_ref()
+                                        .map(|r| {
+                                            super::roster_participant_labels(
+                                                &self.host_room_roster_members(r),
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                let turns_remaining = self.turns_remaining(&thread);
+                                return Ok((
+                                    AskResult {
+                                        ticket: task,
+                                        thread,
+                                        state: TaskState::Submitted,
+                                        reply_text: None,
+                                        provenance: None,
+                                        reason: None,
+                                        wake,
+                                        has_active_interest,
+                                        turns_remaining,
+                                        reply_source: PeerOrigin::Peer,
+                                        reply_from: None,
+                                        guidance: None,
+                                        preamble_own: None,
+                                        preamble_peer: None,
+                                        posted_to: Vec::new(),
+                                        room_title: Some(room_title),
+                                        to: Some(target_label),
+                                        participants,
+                                        private: false,
+                                        recipient_passive_wake: false,
+                                        sent_attachments: summaries,
+                                        reply_attachments: Vec::new(),
+                                        attachments_omitted_for: directed_omitted_for,
+                                    },
+                                    None,
+                                ));
+                            }
+                            Err(e) => (Err(e), Vec::new(), Vec::new()),
+                        }
+                    }
+                } else {
+                    (
+                        self.send_body(&target_device, &send_grant, body, false)
+                            .await,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                let (send_res, directed_att_refs, directed_cleared_atts) = send_res;
                 let delivered_live = matches!(
                     send_res,
                     Ok(SendOutcome::Sent {
@@ -799,7 +1259,7 @@ impl Engine {
                         ..
                     })
                 );
-                if matches!(send_res, Ok(SendOutcome::Sent { .. })) {
+                if !job_handled_fanout && matches!(send_res, Ok(SendOutcome::Sent { .. })) {
                     let advanced = {
                         let mut st = self.state();
                         if let Some(hr) = st.host_rooms.get_mut(&room_session) {
@@ -829,56 +1289,67 @@ impl Engine {
                             Some(&target_device),
                             Some(&room_session),
                         );
-                        let ask_sent_at = self.now();
-                        // Send quiet ride-along of host's question to all other non-legacy members.
-                        let bystander_report = self
-                            .hub_fanout_members(FanoutSpec {
-                                proof: RoomWide::for_public_send(),
-                                room_session: &room_session,
-                                room_title: &room_title,
-                                thread: &thread,
-                                author: None,
-                                author_label: &host_label,
-                                to_participants: std::slice::from_ref(&target_member.participant),
-                                to_sessions: std::slice::from_ref(&target_member.session),
-                                to_label: &target_label,
-                                text: &params.text,
-                                refs: &params.refs,
-                                intent: effective_intent,
-                                delivery_class: DeliveryClass::QuietRideAlong,
-                                auto,
-                                in_reply_to: None,
-                                recipients: &bystanders,
-                                exclude_grant: None,
-                                skip_legacy_recipients: false,
-                            })
-                            .await;
-                        let mut delivered = vec![(target_member.grant.clone(), envelope.clone())];
-                        let hist_text = match bystander_report {
-                            Ok(rep) => {
-                                delivered.extend(rep.delivered_envelopes);
-                                params.text.clone()
-                            }
-                            Err(ReasonCode::HeldForOwner) => {
-                                agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT.to_string()
-                            }
-                            Err(_) => params.text.clone(),
-                        };
-                        let _ = self
-                            .record_room_history_entry(RoomHistoryRecordSpec {
-                                proof: RoomWide::for_public_send(),
-                                room_session: room_session.clone(),
-                                envelope_id: envelope,
-                                sent_at: ask_sent_at,
-                                thread: thread.clone(),
-                                author: self.own_room_author(&room_title),
-                                to: vec![target_member.participant.clone()],
-                                to_sessions: vec![target_member.session.clone()],
-                                reply_expected: true,
-                                text: hist_text,
-                                member_envelopes: delivered,
-                            })
-                            .await;
+                        if !job_handled_fanout {
+                            let ask_sent_at = self.now();
+                            // Send quiet ride-along of host's question to all other non-legacy members.
+                            let bystander_report = self
+                                .hub_fanout_members(FanoutSpec {
+                                    proof: RoomWide::for_public_send(),
+                                    room_session: &room_session,
+                                    room_title: &room_title,
+                                    thread: &thread,
+                                    author: None,
+                                    author_label: &host_label,
+                                    to_participants: std::slice::from_ref(
+                                        &target_member.participant,
+                                    ),
+                                    to_sessions: std::slice::from_ref(&target_member.session),
+                                    to_label: &target_label,
+                                    parts: MessageParts {
+                                        text: &params.text,
+                                        refs: &params.refs,
+                                        attachments: &directed_att_refs,
+                                    },
+                                    cleared_attachments: &directed_cleared_atts,
+                                    relay_delivery: None,
+                                    intent: effective_intent,
+                                    delivery_class: DeliveryClass::QuietRideAlong,
+                                    auto,
+                                    in_reply_to: None,
+                                    recipients: &bystanders,
+                                    exclude_grant: None,
+                                    skip_legacy_recipients: false,
+                                })
+                                .await;
+                            let mut delivered =
+                                vec![(target_member.grant.clone(), envelope.clone())];
+                            let hist_text = match bystander_report {
+                                Ok(rep) => {
+                                    delivered.extend(rep.delivered_envelopes);
+                                    params.text.clone()
+                                }
+                                Err(ReasonCode::HeldForOwner) => {
+                                    agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT.to_string()
+                                }
+                                Err(_) => params.text.clone(),
+                            };
+                            let _ = self
+                                .record_room_history_entry(RoomHistoryRecordSpec {
+                                    proof: RoomWide::for_public_send(),
+                                    room_session: room_session.clone(),
+                                    envelope_id: envelope,
+                                    sent_at: ask_sent_at,
+                                    thread: thread.clone(),
+                                    author: self.own_room_author(&room_title),
+                                    to: vec![target_member.participant.clone()],
+                                    to_sessions: vec![target_member.session.clone()],
+                                    reply_expected: true,
+                                    text: hist_text,
+                                    attachments: directed_att_refs,
+                                    member_envelopes: delivered,
+                                })
+                                .await;
+                        }
                         if streak.emit_notice {
                             self.emit_breaker_pause_notice(&room_session).await;
                         }
@@ -950,6 +1421,12 @@ impl Engine {
                     false,
                 );
                 let turns_remaining = self.turns_remaining(&thread);
+                let reply_attachments = self
+                    .state()
+                    .ticket_reply_attachments
+                    .get(&task)
+                    .cloned()
+                    .unwrap_or_default();
                 Ok((
                     AskResult {
                         ticket: task,
@@ -978,9 +1455,9 @@ impl Engine {
                         participants,
                         private: false,
                         recipient_passive_wake,
-                        sent_attachments: Vec::new(),
-                        reply_attachments: Vec::new(),
-                        attachments_omitted_for: Vec::new(),
+                        sent_attachments,
+                        reply_attachments,
+                        attachments_omitted_for: directed_omitted_for,
                     },
                     reply_delivery,
                 ))
@@ -1148,6 +1625,102 @@ impl Engine {
 
         let task = self.inner.ids.task();
         let is_local = room.host == self.me() && self.is_local_pair_grant(&grant);
+
+        let mut guest_omitted_for: Vec<String> = Vec::new();
+        let prepared_attachments = if params.attachments.is_empty() {
+            None
+        } else {
+            let (scope, repo_policy, session_record) =
+                match self.require_attach_scope(caller, None, true).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(inserted) = inserted_budget_opt {
+                            self.rollback_thread_turn(&thread, inserted);
+                        }
+                        return Err(err);
+                    }
+                };
+            // Fail closed BEFORE preparing/uploading any blob if the group host does not advertise
+            // `CAP_ATTACHMENTS_V1` (`WP5`).
+            if let Err(err) = self.check_peer_attachments_cap(&grant, is_local).await {
+                if let Some(inserted) = inserted_budget_opt {
+                    self.rollback_thread_turn(&thread, inserted);
+                }
+                return Err(err);
+            }
+            match &resolved {
+                ResolvedRoomTarget::Directed { target, .. } => {
+                    if !target.attachments_capable {
+                        if let Some(inserted) = inserted_budget_opt {
+                            self.rollback_thread_turn(&thread, inserted);
+                        }
+                        return Err(EngineError::Invalid(format!(
+                            "{} does not support file attachments yet -- ask them to run `agentchat update`",
+                            room.format_target_label(target)
+                        )));
+                    }
+                    guest_omitted_for = room
+                        .other_members
+                        .iter()
+                        .filter(|m| {
+                            !m.attachments_capable && m.member_session != target.member_session
+                        })
+                        .map(|m| room.format_target_label(m))
+                        .collect();
+                }
+                ResolvedRoomTarget::Subset { targets, .. } => {
+                    if targets.iter().all(|t| !t.attachments_capable) {
+                        return Err(EngineError::Invalid(
+                            "no addressed recipients in this group chat support file attachments yet -- ask them to run `agentchat update`".to_string(),
+                        ));
+                    }
+                    guest_omitted_for = room
+                        .other_members
+                        .iter()
+                        .filter(|m| !m.attachments_capable)
+                        .map(|m| room.format_target_label(m))
+                        .collect();
+                }
+                ResolvedRoomTarget::Broadcast { .. } => {
+                    guest_omitted_for = room
+                        .other_members
+                        .iter()
+                        .filter(|m| !m.attachments_capable)
+                        .map(|m| room.format_target_label(m))
+                        .collect();
+                }
+            }
+            let blob_info = match self.check_blob_store_available(is_local).await {
+                Ok(info) => info,
+                Err(err) => {
+                    if let Some(inserted) = inserted_budget_opt {
+                        self.rollback_thread_turn(&thread, inserted);
+                    }
+                    return Err(err);
+                }
+            };
+            match self
+                .prepare_outbound_attachments(
+                    caller,
+                    &params.attachments,
+                    scope,
+                    repo_policy.as_ref(),
+                    session_record.as_ref(),
+                    blob_info.as_ref(),
+                    is_local,
+                )
+                .await
+            {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    if let Some(inserted) = inserted_budget_opt {
+                        self.rollback_thread_turn(&thread, inserted);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
         let wire_task = self
             .maybe_bridge_local_room_task(is_local, &task, &grant, false)
             .await;
@@ -1262,7 +1835,140 @@ impl Engine {
             .task_set(&task, TaskState::Submitted, None, None)
             .await;
 
-        let send_res = self.send_body(&room.host, &grant, body, false).await;
+        if !guest_omitted_for.is_empty() {
+            self.state()
+                .ticket_attachments_omitted_for
+                .insert(task.clone(), guest_omitted_for.clone());
+        }
+
+        let mut sent_attachments: Vec<SentAttachmentSummary> = Vec::new();
+        let send_res = if let Some(prepared) = prepared_attachments {
+            if is_local {
+                let mut local_body = body;
+                if let BodyKind::Request(r) = &mut local_body.kind {
+                    r.attachments = prepared.refs;
+                }
+                let res = self
+                    .send_body_with_attachments(
+                        &room.host,
+                        &grant,
+                        local_body,
+                        false,
+                        &prepared.cleared,
+                        None,
+                    )
+                    .await;
+                if matches!(res, Ok(SendOutcome::Sent { .. })) {
+                    self.record_loopback_sent_attachments(
+                        &task,
+                        &grant,
+                        caller.endpoint.as_ref(),
+                        &prepared.pending_blobs,
+                    )
+                    .await;
+                    sent_attachments = prepared
+                        .pending_blobs
+                        .iter()
+                        .map(|b| b.to_sent_summary(AttachmentSendState::Sent, None))
+                        .collect();
+                }
+                res
+            } else {
+                let job = PendingUploadJob {
+                    task: task.clone(),
+                    grant: grant.clone(),
+                    recipient_grants: Vec::new(),
+                    delete_on_ack: true,
+                    created_at: now,
+                    endpoint: caller.endpoint.clone(),
+                    blobs: prepared.pending_blobs,
+                    target: PendingUploadTarget::Envelope {
+                        to: room.host.clone(),
+                        grant: grant.clone(),
+                        body,
+                        tainted_turn_active: false,
+                        record_guest_seen: true,
+                    },
+                    omitted_for: guest_omitted_for.clone(),
+                    cancelled: false,
+                };
+                match Box::pin(self.submit_upload_job(job, prepared.cleared)).await {
+                    Ok(UploadRunOutcome::Sent { outcome, summaries }) => {
+                        sent_attachments = summaries;
+                        Ok(outcome)
+                    }
+                    Ok(UploadRunOutcome::UploadingInBackground { summaries }) => {
+                        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                        let has_active_interest = match caller.endpoint.as_ref() {
+                            Some(ep) => self.has_active_interest(ep).await,
+                            None => false,
+                        };
+                        let participants = self
+                            .state()
+                            .guest_rooms
+                            .get(&grant)
+                            .map(|gr| super::roster_participant_labels(&gr.members))
+                            .unwrap_or_default();
+                        if !reply_expected {
+                            let guest_to = if guest_is_broadcast {
+                                Some("everyone".to_string())
+                            } else {
+                                Some(posted_to.join(", "))
+                            };
+                            return Ok((
+                                AskResult::posted(PostedAskOutcome {
+                                    ticket: task,
+                                    thread,
+                                    state: TaskState::Submitted,
+                                    wake,
+                                    has_active_interest,
+                                    guidance: Some(guidance::GROUP_POSTED_GUIDANCE.to_string()),
+                                    posted_to: Vec::new(),
+                                    room_title: Some(room.title),
+                                    to: guest_to,
+                                    participants,
+                                    sent_attachments: summaries,
+                                    attachments_omitted_for: guest_omitted_for,
+                                }),
+                                None,
+                            ));
+                        }
+                        let turns_remaining = self.turns_remaining(&thread);
+                        return Ok((
+                            AskResult {
+                                ticket: task,
+                                thread,
+                                state: TaskState::Submitted,
+                                reply_text: None,
+                                provenance: None,
+                                reason: None,
+                                wake,
+                                has_active_interest,
+                                turns_remaining,
+                                reply_source: PeerOrigin::Peer,
+                                reply_from: None,
+                                guidance: None,
+                                preamble_own: None,
+                                preamble_peer: None,
+                                posted_to: Vec::new(),
+                                room_title: Some(room.title),
+                                to: None,
+                                participants,
+                                private: false,
+                                recipient_passive_wake: false,
+                                sent_attachments: summaries,
+                                reply_attachments: Vec::new(),
+                                attachments_omitted_for: guest_omitted_for,
+                            },
+                            None,
+                        ));
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        } else {
+            self.send_body(&room.host, &grant, body, false).await
+        };
         let delivered_live = match self
             .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
             .await
@@ -1387,6 +2093,8 @@ impl Engine {
                     room_title: Some(room.title),
                     to: guest_to,
                     participants,
+                    sent_attachments,
+                    attachments_omitted_for: guest_omitted_for,
                 }),
                 None,
             ));
@@ -1434,6 +2142,12 @@ impl Engine {
         };
         let (resolved_room, to, participants) = self.room_meta_for_ticket(&ticket);
         let turns_remaining = self.turns_remaining(&thread);
+        let reply_attachments = self
+            .state()
+            .ticket_reply_attachments
+            .get(&task)
+            .cloned()
+            .unwrap_or_default();
         Ok((
             AskResult {
                 ticket: task,
@@ -1456,9 +2170,9 @@ impl Engine {
                 participants,
                 private: false,
                 recipient_passive_wake,
-                sent_attachments: Vec::new(),
-                reply_attachments: Vec::new(),
-                attachments_omitted_for: Vec::new(),
+                sent_attachments,
+                reply_attachments,
+                attachments_omitted_for: guest_omitted_for,
             },
             reply_delivery,
         ))
@@ -1521,6 +2235,7 @@ impl Engine {
         ticket: &Ticket,
         text: String,
         refs: Vec<ContentRef>,
+        attachments: Vec<AttachmentInput>,
         auto_override: Option<bool>,
     ) -> Result<ReplyResult, EngineError> {
         // `T-02`: Forbid sending a new group broadcast under an active `TaintedTurnLease`
@@ -1557,6 +2272,7 @@ impl Engine {
             .is_some_and(|r| r.active && effective_ep == Some(&r.endpoint));
 
         let mut redactions = 0u32;
+        let mut sent_attachments: Vec<SentAttachmentSummary> = Vec::new();
         if is_host_room {
             self.prune_stale_rooms_and_members().await;
             let (room_title, members) = {
@@ -1609,6 +2325,60 @@ impl Engine {
                 });
             }
 
+            let mut capable_remote_grants: Vec<GrantId> = Vec::new();
+            let mut host_omitted_for: Vec<String> = Vec::new();
+            let prepared_attachments = if attachments.is_empty() {
+                None
+            } else {
+                let (scope, repo_policy, session_record) =
+                    self.require_attach_scope(caller, None, true).await?;
+                let hr_snap = self
+                    .state()
+                    .host_rooms
+                    .get(&room_session)
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound("group chat closed".to_string()))?;
+                let roster = self.host_room_roster_members(&hr_snap);
+                let (capable_count, omitted, remotes) = {
+                    let st = self.state();
+                    let mut count = 0usize;
+                    let mut om = Vec::new();
+                    let mut rem = Vec::new();
+                    for m in &members {
+                        if member_attachments_capable(&st, m) {
+                            count += 1;
+                            if !m.local_pair {
+                                rem.push(m.grant.clone());
+                            }
+                        } else {
+                            om.push(super::format_host_member_in_roster(m, &roster));
+                        }
+                    }
+                    (count, om, rem)
+                };
+                if capable_count == 0 {
+                    return Err(EngineError::Invalid(
+                        "no recipients in this group chat support file attachments yet -- ask them to run `agentchat update`".to_string(),
+                    ));
+                }
+                host_omitted_for = omitted;
+                capable_remote_grants = remotes;
+                let all_local = capable_remote_grants.is_empty();
+                let blob_info = self.check_blob_store_available(all_local).await?;
+                Some(
+                    self.prepare_outbound_attachments(
+                        caller,
+                        &attachments,
+                        scope,
+                        repo_policy.as_ref(),
+                        session_record.as_ref(),
+                        blob_info.as_ref(),
+                        all_local,
+                    )
+                    .await?,
+                )
+            };
+
             let streak = {
                 let mut st = self.state();
                 let adv = {
@@ -1626,88 +2396,176 @@ impl Engine {
             };
             self.persist_rooms().await;
 
-            let host_author = self.own_room_author(&room_title);
-            let host_label = format_member_label(&host_author.handle, &host_author.display_name);
-            let delivery_class = if streak.tripped {
-                DeliveryClass::QuietRideAlong
-            } else {
-                DeliveryClass::Optional
-            };
-            let reply_sent_at = self.now();
-            let host_reply_report = match self
-                .hub_fanout_members(FanoutSpec {
-                    proof: RoomWide::for_public_send(),
-                    room_session: &room_session,
-                    room_title: &room_title,
-                    thread: &ticket.thread,
-                    author: None,
-                    author_label: &host_label,
-                    to_participants: &[],
-                    to_sessions: &[],
-                    to_label: "everyone",
-                    text: &text,
-                    refs: &refs,
-                    intent: Intent::Ask,
-                    delivery_class,
-                    auto,
-                    in_reply_to: Some(ticket.task.clone()),
-                    recipients: &members,
-                    exclude_grant: None,
-                    skip_legacy_recipients: false,
-                })
-                .await
+            if !capable_remote_grants.is_empty()
+                && let Some(prepared) = prepared_attachments
             {
-                Ok(report) => {
-                    // `T-23` (`AST-001`): Non-empty recipient fan-out delivering to 0 destinations
-                    // leaves the optional reply retryable instead of marking Completed!
-                    if !members.is_empty() && report.delivered_grants.is_empty() {
-                        return Err(EngineError::Unavailable(
-                            "could not deliver group reply to any member".to_string(),
-                        ));
+                let job = PendingUploadJob {
+                    task: ticket.task.clone(),
+                    grant: capable_remote_grants[0].clone(),
+                    recipient_grants: capable_remote_grants,
+                    delete_on_ack: true,
+                    created_at: self.now(),
+                    endpoint: effective_ep.cloned(),
+                    blobs: prepared.pending_blobs,
+                    target: PendingUploadTarget::HostGroupFanout {
+                        room_session: room_session.clone(),
+                        room_title: room_title.clone(),
+                        thread: ticket.thread.clone(),
+                        to_participants: Vec::new(),
+                        to_sessions: Vec::new(),
+                        to_label: "everyone".to_string(),
+                        text: text.clone(),
+                        refs: refs.clone(),
+                        intent: Intent::Ask,
+                        auto,
+                        quiet: streak.tripped,
+                        in_reply_to: Some(ticket.task.clone()),
+                    },
+                    omitted_for: host_omitted_for,
+                    cancelled: false,
+                };
+                match Box::pin(self.submit_upload_job(job, prepared.cleared)).await? {
+                    UploadRunOutcome::UploadingInBackground { summaries } => {
+                        sent_attachments = summaries;
                     }
-                    report
+                    UploadRunOutcome::Sent { outcome, summaries } => match outcome {
+                        SendOutcome::Sent { .. } => {
+                            sent_attachments = summaries;
+                            if streak.emit_notice {
+                                self.emit_breaker_pause_notice(&room_session).await;
+                            }
+                            self.record_activity(
+                                ActivityEventKind::RequestSent,
+                                format!("Posted reply to group chat {room_title}"),
+                                None,
+                                0,
+                                None,
+                                Some(&room_session),
+                            );
+                        }
+                        SendOutcome::Held { .. } => {
+                            return Err(EngineError::HeldForOwner(
+                                "reply contains a secret and was not sent".to_string(),
+                            ));
+                        }
+                        SendOutcome::Blocked(code) => {
+                            return Err(EngineError::Policy(code));
+                        }
+                    },
                 }
-                Err(code) => {
-                    return Err(if code == ReasonCode::HeldForOwner {
-                        EngineError::HeldForOwner(
-                            "reply contains a secret and was not sent".to_string(),
-                        )
-                    } else {
-                        EngineError::Policy(code)
-                    });
+            } else {
+                let (att_refs, cleared_atts, loopback_blobs) = match prepared_attachments {
+                    Some(p) => (p.refs, p.cleared, Some(p.pending_blobs)),
+                    None => (Vec::new(), Vec::new(), None),
+                };
+                let host_author = self.own_room_author(&room_title);
+                let host_label =
+                    format_member_label(&host_author.handle, &host_author.display_name);
+                let delivery_class = if streak.tripped {
+                    DeliveryClass::QuietRideAlong
+                } else {
+                    DeliveryClass::Optional
+                };
+                let reply_sent_at = self.now();
+                let host_reply_report = match self
+                    .hub_fanout_members(FanoutSpec {
+                        proof: RoomWide::for_public_send(),
+                        room_session: &room_session,
+                        room_title: &room_title,
+                        thread: &ticket.thread,
+                        author: None,
+                        author_label: &host_label,
+                        to_participants: &[],
+                        to_sessions: &[],
+                        to_label: "everyone",
+                        parts: MessageParts {
+                            text: &text,
+                            refs: &refs,
+                            attachments: &att_refs,
+                        },
+                        cleared_attachments: &cleared_atts,
+                        relay_delivery: None,
+                        intent: Intent::Ask,
+                        delivery_class,
+                        auto,
+                        in_reply_to: Some(ticket.task.clone()),
+                        recipients: &members,
+                        exclude_grant: None,
+                        skip_legacy_recipients: false,
+                    })
+                    .await
+                {
+                    Ok(report) => {
+                        // `T-23` (`AST-001`): Non-empty recipient fan-out delivering to 0 destinations
+                        // leaves the optional reply retryable instead of marking Completed!
+                        if !members.is_empty() && report.delivered_grants.is_empty() {
+                            return Err(EngineError::Unavailable(
+                                "could not deliver group reply to any member".to_string(),
+                            ));
+                        }
+                        report
+                    }
+                    Err(code) => {
+                        return Err(if code == ReasonCode::HeldForOwner {
+                            EngineError::HeldForOwner(
+                                "reply contains a secret and was not sent".to_string(),
+                            )
+                        } else {
+                            EngineError::Policy(code)
+                        });
+                    }
+                };
+                if let Some(blobs) = loopback_blobs {
+                    let primary_grant = host_reply_report
+                        .delivered_grants
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| ticket.grant.clone());
+                    self.record_loopback_sent_attachments(
+                        &ticket.task,
+                        &primary_grant,
+                        effective_ep,
+                        &blobs,
+                    )
+                    .await;
+                    sent_attachments = blobs
+                        .iter()
+                        .map(|b| b.to_sent_summary(AttachmentSendState::Sent, None))
+                        .collect();
                 }
-            };
-            let hist_env = host_reply_report
-                .delivered_envelopes
-                .first()
-                .map(|(_, e)| e.clone())
-                .unwrap_or_else(|| self.inner.ids.envelope());
-            let _ = self
-                .record_room_history_entry(RoomHistoryRecordSpec {
-                    proof: RoomWide::for_public_send(),
-                    room_session: room_session.clone(),
-                    envelope_id: hist_env,
-                    sent_at: reply_sent_at,
-                    thread: ticket.thread.clone(),
-                    author: host_author,
-                    to: Vec::new(),
-                    to_sessions: Vec::new(),
-                    reply_expected: false,
-                    text: text.clone(),
-                    member_envelopes: host_reply_report.delivered_envelopes,
-                })
-                .await;
-            if streak.emit_notice {
-                self.emit_breaker_pause_notice(&room_session).await;
+                let hist_env = host_reply_report
+                    .delivered_envelopes
+                    .first()
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_else(|| self.inner.ids.envelope());
+                let _ = self
+                    .record_room_history_entry(RoomHistoryRecordSpec {
+                        proof: RoomWide::for_public_send(),
+                        room_session: room_session.clone(),
+                        envelope_id: hist_env,
+                        sent_at: reply_sent_at,
+                        thread: ticket.thread.clone(),
+                        author: host_author,
+                        to: Vec::new(),
+                        to_sessions: Vec::new(),
+                        reply_expected: false,
+                        text: text.clone(),
+                        attachments: att_refs,
+                        member_envelopes: host_reply_report.delivered_envelopes,
+                    })
+                    .await;
+                if streak.emit_notice {
+                    self.emit_breaker_pause_notice(&room_session).await;
+                }
+                self.record_activity(
+                    ActivityEventKind::RequestSent,
+                    format!("Posted reply to group chat {room_title}"),
+                    None,
+                    0,
+                    None,
+                    Some(&room_session),
+                );
             }
-            self.record_activity(
-                ActivityEventKind::RequestSent,
-                format!("Posted reply to group chat {room_title}"),
-                None,
-                0,
-                None,
-                Some(&room_session),
-            );
         } else {
             // `T-11`: Support local-pair guests via `guest_room_key_for_grant`!
             let guest_room = {
@@ -1720,6 +2578,29 @@ impl Engine {
             let out_task = self.inner.ids.task();
             let is_local =
                 guest_room.host == self.me() && self.is_local_pair_grant(&guest_room.grant);
+
+            let prepared_attachments = if attachments.is_empty() {
+                None
+            } else {
+                let (scope, repo_policy, session_record) =
+                    self.require_attach_scope(caller, None, true).await?;
+                self.check_peer_attachments_cap(&guest_room.grant, is_local)
+                    .await?;
+                let blob_info = self.check_blob_store_available(is_local).await?;
+                Some(
+                    self.prepare_outbound_attachments(
+                        caller,
+                        &attachments,
+                        scope,
+                        repo_policy.as_ref(),
+                        session_record.as_ref(),
+                        blob_info.as_ref(),
+                        is_local,
+                    )
+                    .await?,
+                )
+            };
+
             let wire_task = self
                 .maybe_bridge_local_room_task(is_local, &out_task, &guest_room.grant, false)
                 .await;
@@ -1786,7 +2667,7 @@ impl Engine {
                 .task_set(&out_task, TaskState::Submitted, None, None)
                 .await;
 
-            let body = EnvelopeBody {
+            let mut body = EnvelopeBody {
                 thread: ticket.thread.clone(),
                 task: wire_task.clone(),
                 seq: 0,
@@ -1814,37 +2695,103 @@ impl Engine {
                     attachments: Vec::new(),
                 }),
             };
-            let send_res = self
-                .send_body(&guest_room.host, &guest_room.grant, body, false)
-                .await;
-            match self
-                .settle_outbound_send_outcome(send_res, &out_task, &wire_task, is_local)
-                .await?
-            {
-                OutboundSendSettlement::Sent {
-                    envelope,
-                    redactions: r,
-                    ..
-                } => {
-                    redactions = r;
-                    self.record_guest_room_seen_envelope(&guest_room.grant, envelope)
+            let send_res = if let Some(prepared) = prepared_attachments {
+                if is_local {
+                    let att_refs: Vec<AttachmentRef> = prepared.refs;
+                    if let BodyKind::Request(r) = &mut body.kind {
+                        r.attachments = att_refs;
+                    }
+                    let res = self
+                        .send_body_with_attachments(
+                            &guest_room.host,
+                            &guest_room.grant,
+                            body,
+                            false,
+                            &prepared.cleared,
+                            None,
+                        )
                         .await;
-                    self.record_activity(
-                        ActivityEventKind::RequestSent,
-                        format!("Posted reply to group chat {}", guest_room.title),
-                        None,
-                        r,
-                        Some(&guest_room.host),
-                        Some(&guest_room.host_session),
-                    );
+                    if matches!(res, Ok(SendOutcome::Sent { .. })) {
+                        self.record_loopback_sent_attachments(
+                            &out_task,
+                            &guest_room.grant,
+                            effective_ep,
+                            &prepared.pending_blobs,
+                        )
+                        .await;
+                        sent_attachments = prepared
+                            .pending_blobs
+                            .iter()
+                            .map(|b| b.to_sent_summary(AttachmentSendState::Sent, None))
+                            .collect();
+                    }
+                    Some(res)
+                } else {
+                    let job = PendingUploadJob {
+                        task: out_task.clone(),
+                        grant: guest_room.grant.clone(),
+                        recipient_grants: Vec::new(),
+                        delete_on_ack: true,
+                        created_at: now,
+                        endpoint: effective_ep.cloned(),
+                        blobs: prepared.pending_blobs,
+                        target: PendingUploadTarget::Envelope {
+                            to: guest_room.host.clone(),
+                            grant: guest_room.grant.clone(),
+                            body,
+                            tainted_turn_active: false,
+                            record_guest_seen: true,
+                        },
+                        omitted_for: Vec::new(),
+                        cancelled: false,
+                    };
+                    match Box::pin(self.submit_upload_job(job, prepared.cleared)).await? {
+                        UploadRunOutcome::UploadingInBackground { summaries } => {
+                            sent_attachments = summaries;
+                            None
+                        }
+                        UploadRunOutcome::Sent { outcome, summaries } => {
+                            sent_attachments = summaries;
+                            Some(Ok(outcome))
+                        }
+                    }
                 }
-                OutboundSendSettlement::Rejected(ReasonCode::HeldForOwner) => {
-                    return Err(EngineError::HeldForOwner(
-                        "reply contains a secret and was not sent".to_string(),
-                    ));
-                }
-                OutboundSendSettlement::Rejected(code) => {
-                    return Err(EngineError::Policy(code));
+            } else {
+                Some(
+                    self.send_body(&guest_room.host, &guest_room.grant, body, false)
+                        .await,
+                )
+            };
+            if let Some(send_res) = send_res {
+                match self
+                    .settle_outbound_send_outcome(send_res, &out_task, &wire_task, is_local)
+                    .await?
+                {
+                    OutboundSendSettlement::Sent {
+                        envelope,
+                        redactions: r,
+                        ..
+                    } => {
+                        redactions = r;
+                        self.record_guest_room_seen_envelope(&guest_room.grant, envelope)
+                            .await;
+                        self.record_activity(
+                            ActivityEventKind::RequestSent,
+                            format!("Posted reply to group chat {}", guest_room.title),
+                            None,
+                            r,
+                            Some(&guest_room.host),
+                            Some(&guest_room.host_session),
+                        );
+                    }
+                    OutboundSendSettlement::Rejected(ReasonCode::HeldForOwner) => {
+                        return Err(EngineError::HeldForOwner(
+                            "reply contains a secret and was not sent".to_string(),
+                        ));
+                    }
+                    OutboundSendSettlement::Rejected(code) => {
+                        return Err(EngineError::Policy(code));
+                    }
                 }
             }
         }
@@ -1877,7 +2824,7 @@ impl Engine {
             guidance: (caller.kind == ClientKind::McpShim)
                 .then(|| guidance::REPLY_GUIDANCE.to_string()),
             private: false,
-            sent_attachments: Vec::new(),
+            sent_attachments,
         })
     }
 
@@ -1887,8 +2834,8 @@ impl Engine {
         &self,
         caller: Option<&Caller>,
         ticket: &Ticket,
-        text: &str,
-        refs: &[ContentRef],
+        parts: MessageParts<'_>,
+        cleared_attachments: &[Cleared<OutboundAttachment>],
         reply_envelope: Option<agentchat_protocol::EnvelopeId>,
     ) {
         // A private ticket has no `RoomWide` proof: its answer already went to the only person who
@@ -1925,8 +2872,8 @@ impl Engine {
                 &ticket.grant,
                 &ticket.peer.participant,
                 &ticket.thread,
-                text,
-                refs,
+                parts,
+                cleared_attachments,
                 reply_envelope,
             )
             .await;
