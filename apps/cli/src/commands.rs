@@ -48,8 +48,8 @@ use crate::grokbot;
 use crate::hookwire::{HookEvent, malformed_stdin_denies, marker_denies, verified_output};
 use crate::ipc::{
     HOOK_TOTAL_DEADLINE, Target, connect, connect_hook_for, connect_or_start,
-    connect_or_start_with_json_tty, connect_with_hello, connect_with_json_tty,
-    read_validated_popup_token, require_interactive_tty, require_tty,
+    connect_or_start_with_json_tty, connect_with_hello, connect_with_hello_json_tty,
+    connect_with_json_tty, read_validated_popup_token, require_interactive_tty, require_tty,
 };
 use crate::links::share_url;
 use crate::review::{Action, ReviewMode, ReviewState};
@@ -806,7 +806,7 @@ pub async fn ask(
     wait_s: Option<u32>,
     json_out: bool,
 ) -> Result<(), CliError> {
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     ask_with_client(
         &client,
@@ -910,7 +910,7 @@ pub async fn reply(
     require_interactive_tty("agentchat reply", json_out)?;
     let ticket = TaskId::parse(ticket.trim())
         .map_err(|e| CliError::Usage(format!("invalid ticket id `{ticket}`: {e}")))?;
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     reply_with_client(
         &client,
@@ -1492,7 +1492,7 @@ pub async fn attachments_open(target: &Target, id: &str, json_out: bool) -> Resu
     require_interactive_tty("agentchat attachments open", json_out)?;
     let id = AttachmentId::parse(id.trim())
         .map_err(|e| CliError::Usage(format!("invalid attachment id `{id}`: {e}")))?;
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     attachments_open_with_client(&client, &hello, id, json_out, &mut out).await
 }
@@ -1556,7 +1556,7 @@ pub async fn attachments_save(
             .to_string_lossy()
             .into_owned()
     };
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     attachments_save_with_client(
         &client,
@@ -1648,7 +1648,7 @@ pub async fn attachments_rm(
 ) -> Result<(), CliError> {
     require_interactive_tty("agentchat attachments rm", json_out)?;
     let params = build_attachments_remove_params(id, ticket, older_than_days)?;
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     attachments_rm_with_client(&client, &hello, params, json_out, &mut out).await
 }
@@ -1694,7 +1694,7 @@ pub async fn attachments_revoke(
     require_interactive_tty("agentchat attachments revoke", json_out)?;
     let ticket = TaskId::parse(ticket.trim())
         .map_err(|e| CliError::Usage(format!("invalid ticket id `{ticket}`: {e}")))?;
-    let (client, hello) = connect_with_hello(target, None).await?;
+    let (client, hello) = connect_with_hello_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
     attachments_revoke_with_client(&client, &hello, ticket, json_out, &mut out).await
 }

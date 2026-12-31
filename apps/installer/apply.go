@@ -263,8 +263,19 @@ func (m *model) startApply() {
 			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id), detail: "disconnect"})
 		}
 	}
-	a.steps = append(a.steps, applyStep{kindAttachments, cmdline(attachmentPolicyArgs(m.attachmentsEnabled)...)})
-	a.rows = append(a.rows, applyRow{key: "attachments", label: "Attachments"})
+	if m.attachmentsBaselineSet && m.attachmentsEnabled == m.attachmentsBaselineOn {
+		label := "Attachments already enabled"
+		switch m.attachmentsBaselinePolicy {
+		case "disabled":
+			label = "Attachments already disabled"
+		case "human_turn_only":
+			label = "Attachments already configured (human-only)"
+		}
+		a.rows = append(a.rows, applyRow{key: "attachments", label: label, state: rowOK})
+	} else {
+		a.steps = append(a.steps, applyStep{kindAttachments, cmdline(attachmentPolicyArgs(m.attachmentsEnabled)...)})
+		a.rows = append(a.rows, applyRow{key: "attachments", label: "Attachments"})
+	}
 	a.steps = append(a.steps, applyStep{kindDoctor, cmdline("doctor")})
 	a.rows = append(a.rows,
 		applyRow{key: "service", label: "Background service"},
@@ -596,6 +607,13 @@ func (m *model) finishStep(res applyMsg) {
 		if res.err != nil {
 			m.failApply(res.err.Error())
 			return
+		}
+		m.attachmentsBaselineSet = true
+		m.attachmentsBaselineOn = m.attachmentsEnabled
+		if m.attachmentsEnabled {
+			m.attachmentsBaselinePolicy = "allow_own_computer_workspace"
+		} else {
+			m.attachmentsBaselinePolicy = "disabled"
 		}
 		r := a.row("attachments")
 		r.state = rowOK

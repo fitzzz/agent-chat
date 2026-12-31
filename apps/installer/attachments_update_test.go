@@ -177,6 +177,21 @@ func TestSetAttachmentPolicyRollingCompatAndRealError(t *testing.T) {
 		t.Fatalf("older CLI without settings attachments must not fail setup: %s", m.apply.failure)
 	}
 
+	// Older v0.153 daemon returning JSON-RPC -32601 Method not found / unknown method: degraded gracefully.
+	if !isUnsupportedSubcommand("agentchat: RPC error -32601: Method not found") {
+		t.Fatal("isUnsupportedSubcommand must match method not found")
+	}
+	if !isUnsupportedSubcommand("agentchat: unknown method account.set_attachment_policy") {
+		t.Fatal("isUnsupportedSubcommand must match unknown method")
+	}
+	fOldDaemon := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.AttachmentsMethodNotFound = true
+	})
+	if err := fOldDaemon.be.SetAttachmentPolicy(bg(), true); err != nil {
+		t.Fatalf("older daemon method not found should degrade gracefully, got %v", err)
+	}
+
 	// Real CLI failure (e.g. permission denied) must still surface cleanly.
 	fErr := newFake(t, func(s *fakeState) {
 		s.AttachmentsError = "permission denied writing settings"
@@ -410,6 +425,102 @@ func TestUpdateReviewBinaryFlagsAndRerunExitZero(t *testing.T) {
 	}
 	if strings.TrimSpace(string(out3)) != "" {
 		t.Fatalf("--update-review with nothing pending printed %q, want empty", string(out3))
+	}
+
+	// --demo --update-review ignores the user's real seen-features.json and still renders updates.
+	cmd4 := exec.Command(binPath, "--demo", "--update-review")
+	cmd4.Env = baseEnv
+	out4, err4 := cmd4.CombinedOutput()
+	if err4 != nil {
+		t.Fatalf("--demo --update-review failed: %v\n%s", err4, string(out4))
+	}
+	plainDemo := ansi.Strip(string(out4))
+	if !strings.Contains(plainDemo, "Updates") || !strings.Contains(plainDemo, "Attachments") {
+		t.Fatalf("--demo --update-review must ignore real seen-features.json and show Attachments:\n%s", plainDemo)
+	}
+}
+
+func TestReRunPreservesExistingAttachmentPolicyUnlessFlipped(t *testing.T) {
+	// 1. Re-run over disabled device without flipping preserves disabled.
+	fDisabled := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients[0].Configured = true
+		s.AttachmentPolicy = "disabled"
+	})
+	m1 := newTestModel(t, fDisabled.be, 120, 38, options{})
+	if !m1.attachmentsBaselineSet || m1.attachmentsBaselineOn || m1.attachmentsEnabled {
+		t.Fatalf("disabled device must initialize toggle OFF: baselineSet=%v baselineOn=%v enabled=%v",
+			m1.attachmentsBaselineSet, m1.attachmentsBaselineOn, m1.attachmentsEnabled)
+	}
+	press(m1, "enter", "enter", "enter", "enter") // Welcome -> Sign in -> Tools -> Attachments -> Apply
+	finishApply(t, m1)
+	if m1.apply.phase != applyDone {
+		t.Fatalf("re-run over disabled failed: %s", m1.apply.failure)
+	}
+	if fDisabled.called("settings attachments") {
+		t.Fatalf("re-run without flipping must not call settings attachments, calls: %v", fDisabled.calls())
+	}
+	if got := fDisabled.state().AttachmentPolicy; got != "disabled" {
+		t.Fatalf("disabled policy was mutated to %q", got)
+	}
+
+	// 2. Re-run over disabled device when user actively flips ON calls settings attachments on.
+	fDisabledFlip := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients[0].Configured = true
+		s.AttachmentPolicy = "disabled"
+	})
+	m2 := newTestModel(t, fDisabledFlip.be, 120, 38, options{})
+	press(m2, "enter", "enter", "enter") // -> Attachments
+	press(m2, "space", "enter")          // flip ON -> Apply
+	finishApply(t, m2)
+	if m2.apply.phase != applyDone {
+		t.Fatalf("flipping disabled->on failed: %s", m2.apply.failure)
+	}
+	wantCall(t, fDisabledFlip, "settings attachments on --json\tstdin=handle")
+	if got := fDisabledFlip.state().AttachmentPolicy; got != "allow_own_computer_workspace" {
+		t.Fatalf("flipped policy = %q, want allow_own_computer_workspace", got)
+	}
+
+	// 3. Re-run over human_turn_only device without flipping preserves human_turn_only (Law L8).
+	fHuman := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients[0].Configured = true
+		s.AttachmentPolicy = "human_turn_only"
+	})
+	m3 := newTestModel(t, fHuman.be, 120, 38, options{})
+	if !m3.attachmentsBaselineSet || !m3.attachmentsBaselineOn || !m3.attachmentsEnabled {
+		t.Fatalf("human_turn_only device must initialize toggle ON: baselineSet=%v baselineOn=%v enabled=%v",
+			m3.attachmentsBaselineSet, m3.attachmentsBaselineOn, m3.attachmentsEnabled)
+	}
+	press(m3, "enter", "enter", "enter", "enter")
+	finishApply(t, m3)
+	if m3.apply.phase != applyDone {
+		t.Fatalf("re-run over human_turn_only failed: %s", m3.apply.failure)
+	}
+	if fHuman.called("settings attachments") {
+		t.Fatalf("re-run over human_turn_only without flipping must NEVER silently widen policy, calls: %v", fHuman.calls())
+	}
+	if got := fHuman.state().AttachmentPolicy; got != "human_turn_only" {
+		t.Fatalf("human_turn_only policy was widened to %q", got)
+	}
+
+	// 4. Re-run over human_turn_only device when user actively flips OFF calls settings attachments off.
+	fHumanFlip := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients[0].Configured = true
+		s.AttachmentPolicy = "human_turn_only"
+	})
+	m4 := newTestModel(t, fHumanFlip.be, 120, 38, options{})
+	press(m4, "enter", "enter", "enter") // -> Attachments
+	press(m4, "space", "enter")          // flip OFF -> Apply
+	finishApply(t, m4)
+	if m4.apply.phase != applyDone {
+		t.Fatalf("flipping human_turn_only->off failed: %s", m4.apply.failure)
+	}
+	wantCall(t, fHumanFlip, "settings attachments off --json\tstdin=handle")
+	if got := fHumanFlip.state().AttachmentPolicy; got != "disabled" {
+		t.Fatalf("flipped policy = %q, want disabled", got)
 	}
 }
 

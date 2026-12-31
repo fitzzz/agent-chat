@@ -76,8 +76,14 @@ func main() {
 	var reviewFeatures []UpdateFeature
 	var seenPath string
 	if *updateReview {
-		seenPath, _ = defaultSeenFeaturesPath()
-		reviewFeatures = resolveUpdateFeatures(*featuresFlag, seenPath)
+		if *demo && strings.TrimSpace(*featuresFlag) == "" {
+			reviewFeatures = append([]UpdateFeature(nil), registeredUpdateFeatures...)
+		} else {
+			if !*demo {
+				seenPath, _ = defaultSeenFeaturesPath()
+			}
+			reviewFeatures = resolveUpdateFeatures(*featuresFlag, seenPath)
+		}
 		if len(reviewFeatures) == 0 {
 			return
 		}

@@ -142,6 +142,18 @@ func (d *demoBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error)
 	return ApplyResult{ContractVersion: contractVersion, TxID: "demo"}, nil
 }
 
+func (d *demoBackend) GetAttachmentPolicy(ctx context.Context) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.signed || !d.attachmentsSet {
+		return "", false
+	}
+	if d.attachmentsEnabled {
+		return "allow_own_computer_workspace", true
+	}
+	return "disabled", true
+}
+
 func (d *demoBackend) SetAttachmentPolicy(ctx context.Context, enabled bool) error {
 	if err := d.beat(ctx, 1); err != nil {
 		return err

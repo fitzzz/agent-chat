@@ -179,12 +179,17 @@ type model struct {
 	cur       int
 
 	// attachments & update-review
-	updateReview       bool
-	updateFeatures     []UpdateFeature
-	updateFeatureIdx   int
-	seenFeaturesPath   string
-	attachmentsEnabled bool
-	attachKnob         spring
+	updateReview              bool
+	updateFeatures            []UpdateFeature
+	updateFeatureIdx          int
+	seenFeaturesPath          string
+	attachmentsEnabled        bool
+	attachmentsBaselineSet    bool
+	attachmentsBaselineOn     bool
+	attachmentsBaselinePolicy string
+	attachmentsPolicyLoaded   bool
+	attachmentsTouched        bool
+	attachKnob                spring
 
 	// apply (per-run progress and cumulative committed receipt notes)
 	apply               applyState
@@ -340,6 +345,11 @@ type clientsMsg struct {
 	err error
 }
 
+type attachmentPolicyMsg struct {
+	policy string
+	ok     bool
+}
+
 type signEventMsg struct {
 	run int
 	ev  SetupEvent
@@ -384,6 +394,14 @@ func (m *model) loadStatus() tea.Cmd {
 func (m *model) loadClients() tea.Cmd {
 	be := m.be
 	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Clients(ctx); return clientsMsg{v, err} })
+}
+
+func (m *model) loadAttachmentPolicy() tea.Cmd {
+	be := m.be
+	return m.call(func(ctx context.Context) tea.Msg {
+		policy, ok := be.GetAttachmentPolicy(ctx)
+		return attachmentPolicyMsg{policy: policy, ok: ok}
+	})
 }
 
 // preflight looks at this PC while the Welcome screen plays. Both calls are
@@ -654,9 +672,11 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 		}
 
 	case statusMsg:
-		m.onStatus(msg)
+		cmd = m.onStatus(msg)
 	case clientsMsg:
 		m.onClients(msg)
+	case attachmentPolicyMsg:
+		m.onAttachmentPolicy(msg)
 
 	case signEventMsg:
 		if msg.run == m.signRun {
@@ -874,9 +894,9 @@ func (m *model) goTo(s step) {
 // What the CLI says about this PC
 // ─────────────────────────────────────────────────────────────────────────────
 
-func (m *model) onStatus(msg statusMsg) {
+func (m *model) onStatus(msg statusMsg) tea.Cmd {
 	if msg.seq != m.statusSeq {
-		return // ignore stale responses from an earlier status check
+		return nil // ignore stale responses from an earlier status check
 	}
 	m.statusLoading = false
 	if msg.err != nil {
@@ -885,13 +905,18 @@ func (m *model) onStatus(msg statusMsg) {
 			m.signPhase = signError
 			m.signErr = m.preErr
 		}
-		return
+		return nil
 	}
 	m.status, m.statusKnown, m.preErr = msg.v, true, ""
+	var followUp tea.Cmd
 	if !m.initialStatusSet {
 		m.initialStatusSet = true
 		m.initialSignedIn = msg.v.SignedIn()
 		m.initialServerURL = msg.v.ServerURL
+		if msg.v.SignedIn() && !m.attachmentsPolicyLoaded {
+			m.attachmentsPolicyLoaded = true
+			followUp = m.loadAttachmentPolicy()
+		}
 	}
 	if m.signPhase != signLoading {
 		// Reconcile live status after a cancelled, failed, or completed sign-in
@@ -913,7 +938,7 @@ func (m *model) onStatus(msg statusMsg) {
 				m.serverSwitched = true
 			}
 		}
-		return
+		return followUp
 	}
 	if m.status.SignedIn() {
 		m.signServer = m.status.ServerURL
@@ -928,10 +953,25 @@ func (m *model) onStatus(msg statusMsg) {
 			m.wireOpen.set(1)
 			m.wire.set(0.5)
 			m.wireFill.set(1)
-			return
+			return followUp
 		}
 	}
 	m.signPhase = signChoose
+	return followUp
+}
+
+func (m *model) onAttachmentPolicy(msg attachmentPolicyMsg) {
+	if !msg.ok {
+		return
+	}
+	on := msg.policy != "disabled"
+	m.attachmentsBaselineSet = true
+	m.attachmentsBaselineOn = on
+	m.attachmentsBaselinePolicy = msg.policy
+	if !m.attachmentsTouched {
+		m.attachmentsEnabled = on
+		m.attachKnob.set(b2f(on))
+	}
 }
 
 func (m *model) onClients(msg clientsMsg) {
@@ -1466,6 +1506,7 @@ func (m *model) keyTools(k string) tea.Cmd {
 }
 
 func (m *model) setAttachments(on bool) {
+	m.attachmentsTouched = true
 	m.attachmentsEnabled = on
 	m.attachKnob.target = b2f(on)
 	m.pops["attach"] = 1

@@ -251,7 +251,7 @@ func TestQuitBeforeApplyChangesNothing(t *testing.T) {
 		t.Fatalf("the receipt would be wrong: mutated=%v completed=%v signedNow=%v", m.mutated, m.completed, m.signedNow)
 	}
 	for _, c := range f.calls() {
-		if !strings.HasPrefix(c, "status ") && !strings.HasPrefix(c, "clients list ") {
+		if !strings.HasPrefix(c, "status ") && !strings.HasPrefix(c, "clients list ") && !strings.HasPrefix(c, "settings show ") {
 			t.Errorf("only read-only commands may run before Apply, saw %q", c)
 		}
 	}
@@ -273,7 +273,10 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 	if f.called("clients plan") || f.called("clients apply") {
 		t.Fatal("with no harness switched there is nothing to plan or apply")
 	}
-	wantCall(t, f, "settings attachments on --json\tstdin=handle")
+	wantCall(t, f, "settings show --json\tstdin=null")
+	if f.called("settings attachments") {
+		t.Fatalf("unchanged re-run must not rewrite attachment policy, calls: %v", f.calls())
+	}
 	if s := screen(m); !strings.Contains(s, "✓ Coding harnesses already up to date") || !strings.Contains(s, "Setup complete") {
 		t.Fatalf("expected the up-to-date line:\n%s", s)
 	}

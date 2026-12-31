@@ -362,7 +362,8 @@ func attachmentPolicyArgs(enabled bool) []string {
 }
 
 // isUnsupportedSubcommand reports whether stderr indicates an older agentchat
-// CLI binary that does not recognize the `settings attachments` subcommand.
+// CLI binary or daemon that does not recognize the `settings attachments`
+// subcommand or `account.set_attachment_policy` RPC method.
 func isUnsupportedSubcommand(stderr string) bool {
 	low := strings.ToLower(stderr)
 	for _, needle := range []string{
@@ -372,6 +373,8 @@ func isUnsupportedSubcommand(stderr string) bool {
 		"invalid subcommand",
 		"unexpected argument 'settings'",
 		"unexpected argument 'attachments'",
+		"method not found",
+		"unknown method",
 		"not supported",
 		"unsupported",
 	} {
@@ -380,6 +383,34 @@ func isUnsupportedSubcommand(stderr string) bool {
 		}
 	}
 	return false
+}
+
+type settingsShowDoc struct {
+	ContractVersion          int    `json:"contract_version"`
+	DaemonRunning            bool   `json:"daemon_running"`
+	AttachmentOutboundPolicy string `json:"attachment_outbound_policy"`
+}
+
+// GetAttachmentPolicy runs `agentchat settings show --json` to read the
+// current outbound attachment policy when the daemon is running. Older CLIs
+// or stopped daemons degrade gracefully by returning ("", false).
+func (b *cliBackend) GetAttachmentPolicy(ctx context.Context) (string, bool) {
+	out, err := b.run(ctx, readTimeout, false, nil, "settings", "show", "--json")
+	if err != nil {
+		return "", false
+	}
+	var doc settingsShowDoc
+	if err := decode(brandCLI+" settings show", out, &doc, &doc.ContractVersion); err != nil {
+		return "", false
+	}
+	if !doc.DaemonRunning {
+		return "", false
+	}
+	policy := strings.TrimSpace(doc.AttachmentOutboundPolicy)
+	if policy == "" {
+		return "", false
+	}
+	return policy, true
 }
 
 // SetAttachmentPolicy runs `agentchat settings attachments on|off --json` with

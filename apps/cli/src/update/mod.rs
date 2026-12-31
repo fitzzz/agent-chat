@@ -349,8 +349,25 @@ const UPDATE_REVIEW_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns `true` when `agentchat update` should probe for pending update-review features (`T-169`).
 #[must_use]
-pub(crate) fn should_check_update_review(opts: &UpdateOptions) -> bool {
-    !opts.json && !opts.check && !opts.rollback
+pub(crate) fn should_check_update_review(opts: &UpdateOptions, report: &UpdateReport) -> bool {
+    !opts.json
+        && !opts.check
+        && !opts.rollback
+        && !opts.no_restart
+        && opts.bin_dir.is_none()
+        && matches!(report.status.as_str(), "updated" | "up_to_date")
+}
+
+/// Returns `true` when `agentchat update` may launch the interactive `--update-review` TUI.
+/// `--yes` runs always emit the calm non-blocking hint instead of blocking on a TUI.
+#[must_use]
+pub(crate) fn update_review_interactive_tty(
+    opts: &UpdateOptions,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> bool {
+    !opts.yes && stdin_tty && stdout_tty && stderr_tty
 }
 
 /// Locates `agentchat-install` next to `bin_dir` / the current executable, or in `PATH`.
@@ -493,10 +510,11 @@ pub async fn run_update(target: &Target, opts: UpdateOptions) -> Result<(), CliE
         print_human_report(&report, opts.check, color, header_printed, streamed_core);
     }
 
-    if should_check_update_review(&opts) {
-        let installer_bin =
-            resolve_installer_bin(opts.bin_dir.as_deref(), platform, &Brand::CURRENT);
-        let interactive_tty = stdin_tty && stdout_tty && stderr_tty;
+    if should_check_update_review(&opts, &report) {
+        let report_bin_dir = (!report.bin_dir.is_empty()).then(|| Path::new(&report.bin_dir));
+        let installer_bin = resolve_installer_bin(report_bin_dir, platform, &Brand::CURRENT);
+        let interactive_tty =
+            update_review_interactive_tty(&opts, stdin_tty, stdout_tty, stderr_tty);
         let mut stdout = std::io::stdout();
         let _ =
             maybe_run_update_review(installer_bin.as_deref(), interactive_tty, &mut stdout).await;

@@ -14,8 +14,8 @@ use agentchat_ipc_contract::{
     CloseSessionParams, CloseSessionResult, ConnectParams, ConnectResult, FindPeerParams,
     GuidanceBundle, InboxItem, InboxParams, InboxResult, ListenParams, ListenerKind,
     ReadAttachmentParams, ReadAttachmentResult, ReadSharedParams, ReplyParams, ReplyResult,
-    SearchSharedParams, ShareSessionParams, ShareSessionResult, TicketStatusParams,
-    TicketStatusResult, WaitParams, WaitResult, WakeNotice, WakePath,
+    SearchSharedParams, SentAttachmentSummary, ShareSessionParams, ShareSessionResult,
+    TicketStatusParams, TicketStatusResult, WaitParams, WaitResult, WakeNotice, WakePath,
 };
 use agentchat_policy::attach::{
     AttachmentFrame, AttachmentLine, SafeFileName, frame_attachment_list, frame_peer_attachment,
@@ -105,6 +105,28 @@ fn default_visibility() -> Option<RoomVisibility> {
     Some(RoomVisibility::default())
 }
 
+/// Shim-only MCP attachment input accepting either a local file path string or an
+/// `{ "path": ..., "caption": ... }` object (ICR ATTACH-001), without altering frozen
+/// `ipc-contract` schemas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum AttachmentToolInput {
+    Path(String),
+    Object(AttachmentInput),
+}
+
+impl From<AttachmentToolInput> for AttachmentInput {
+    fn from(input: AttachmentToolInput) -> Self {
+        match input {
+            AttachmentToolInput::Path(path) => Self {
+                path: path.trim().to_string(),
+                caption: None,
+            },
+            AttachmentToolInput::Object(obj) => obj,
+        }
+    }
+}
+
 /// LLM-facing MCP parameter schema for `ask` (ICR MSG-UNIFY-001).
 ///
 /// Omits the retired `intent` enum so the model sends one unified waking message (question,
@@ -124,7 +146,7 @@ struct AskToolParams {
     /// Optional end-to-end encrypted file attachments sent alongside this message. Accepts local
     /// file path strings or `{ "path": ..., "caption": ... }` objects (ICR ATTACH-001).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<AttachmentInput>,
+    pub attachments: Vec<AttachmentToolInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_s: Option<u32>,
     /// Optional shared turn budget for this conversation ("up to 15 turns between the two of
@@ -151,7 +173,7 @@ struct ReplyToolParams {
     /// Optional end-to-end encrypted file attachments sent alongside this reply. Accepts local
     /// file path strings or `{ "path": ..., "caption": ... }` objects (ICR ATTACH-001).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<AttachmentInput>,
+    pub attachments: Vec<AttachmentToolInput>,
 }
 
 // Variants stay undocumented so the JSON Schema is one flat string `enum` with the default
@@ -1232,15 +1254,18 @@ fn reject_guessed_attachment_args(map: &JsonObject, known: &[&str]) -> Result<()
     Ok(())
 }
 
-/// Coerces shorthand path strings inside `attachments` into `{ "path": ... }` objects and allows
-/// omitting `text` (defaulting to `""`) when `attachments` is non-empty (ICR ATTACH-001).
+/// Coerces shorthand path strings inside `attachments` into `{ "path": ... }` objects via
+/// [`AttachmentToolInput`] -> [`AttachmentInput`] and allows omitting `text` (defaulting to `""`)
+/// when `attachments` is non-empty (ICR ATTACH-001).
 fn normalize_attachments_in_map(map: &mut JsonObject) {
     let mut non_empty = false;
     if let Some(Value::Array(items)) = map.get_mut("attachments") {
         non_empty = !items.is_empty();
         for item in items.iter_mut() {
-            if let Value::String(raw) = item {
-                *item = json!({ "path": raw.trim() });
+            if let Ok(parsed) = serde_json::from_value::<AttachmentToolInput>(item.clone())
+                && let Ok(val) = serde_json::to_value(AttachmentInput::from(parsed))
+            {
+                *item = val;
             }
         }
     }
@@ -1569,6 +1594,45 @@ fn stamp_private_outcome(value: &mut Value) -> Option<String> {
     Some(format!("private {noun}{to}{room}"))
 }
 
+/// Renders outbound attachment statuses for `ask` and `status` text output:
+/// `Attachments: <safe_name> (<state>)` (with `: <reason>` when present).
+fn format_sent_attachments_line(sent: &[SentAttachmentSummary]) -> Option<String> {
+    if sent.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = sent
+        .iter()
+        .map(|att| {
+            let name = SafeFileName::new(&att.name);
+            let state = enum_name(&att.state);
+            match &att.reason {
+                Some(reason) => format!("{} ({state}: {})", name.as_str(), enum_name(reason)),
+                None => format!("{} ({state})", name.as_str()),
+            }
+        })
+        .collect();
+    Some(format!("Attachments: {}", items.join(", ")))
+}
+
+/// Renders legacy group members for whom outbound attachments were omitted.
+fn format_attachments_omitted_line(omitted_for: &[String]) -> Option<String> {
+    if omitted_for.is_empty() {
+        return None;
+    }
+    let omitted: Vec<String> = omitted_for
+        .iter()
+        .map(|label| SafeLabel::new(label).as_str().to_string())
+        .filter(|label| !label.is_empty())
+        .collect();
+    if omitted.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Attachments omitted for older clients (run `agentchat update`): {}.",
+        omitted.join(", ")
+    ))
+}
+
 fn format_ask_complete(
     result: &AskResult,
     peer_query: &str,
@@ -1764,16 +1828,13 @@ fn format_ask_complete(
         text.push('\n');
         text.push_str(&manifest);
     }
-    if !result.attachments_omitted_for.is_empty() {
-        let omitted: Vec<String> = result
-            .attachments_omitted_for
-            .iter()
-            .map(|label| SafeLabel::new(label).as_str().to_string())
-            .collect();
-        text.push_str(&format!(
-            "\nAttachments omitted for older clients (run `agentchat update`): {}.",
-            omitted.join(", ")
-        ));
+    if let Some(sent_line) = format_sent_attachments_line(&result.sent_attachments) {
+        text.push('\n');
+        text.push_str(&sent_line);
+    }
+    if let Some(omitted_line) = format_attachments_omitted_line(&result.attachments_omitted_for) {
+        text.push('\n');
+        text.push_str(&omitted_line);
     }
     if suppress_redundant_posted_guidance {
         if let Some(g) = trimmed_guidance
@@ -1810,7 +1871,7 @@ fn render_ticket_status(
         Some(note) => format!("{state} ({note})"),
         None => state,
     };
-    match &status.reply_text {
+    let mut text = match &status.reply_text {
         Some(reply) => {
             let framed = framed_reply.unwrap_or_else(|| {
                 let mut f = format_reply_frame(
@@ -1851,7 +1912,16 @@ fn render_ticket_status(
             }
             base
         }
+    };
+    if let Some(sent_line) = format_sent_attachments_line(&status.sent_attachments) {
+        text.push('\n');
+        text.push_str(&sent_line);
     }
+    if let Some(omitted_line) = format_attachments_omitted_line(&status.attachments_omitted_for) {
+        text.push('\n');
+        text.push_str(&omitted_line);
+    }
+    text
 }
 
 /// Stamps the resolved preambles onto `structuredContent`, replacing the daemon's batch-level ones,
@@ -7006,7 +7076,7 @@ private: false, recipient_passive_wake: false, })),
         assert_eq!(agentchat_brand::SHIM_EPOCH, 8);
         assert_eq!(digest.len(), 64);
         assert_eq!(
-            digest, "770f82c0da15f3af8535aa58646ad5e1e836b16d12bc54fe1e63189e8c793386",
+            digest, "22a22f78e7e7a74f8015f52697f0ca267d0182530bad79c5b10f4526b354b1fc",
             "MCP shim surface ABI changed; bump agentchat_brand::SHIM_EPOCH and update this pinned hash"
         );
     }
@@ -9986,5 +10056,219 @@ private: false, recipient_passive_wake: false, })),
         );
         daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_and_reply_input_schema_accepts_string_paths_and_object_inputs() {
+        let tools = AgentChatMcp::tools_for_park(ParkMode::Inline);
+        for tool_name in ["ask", "reply"] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+            let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
+            let items = &schema["properties"]["attachments"]["items"];
+            let variants = if let Some(any_of) = items.get("anyOf").and_then(Value::as_array) {
+                any_of.clone()
+            } else if let Some(ref_path) = items.get("$ref").and_then(Value::as_str) {
+                let def_name = ref_path.rsplit('/').next().unwrap();
+                schema["$defs"][def_name]["anyOf"]
+                    .as_array()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{tool_name} attachment item def `{def_name}` must declare anyOf: {schema}"
+                        )
+                    })
+                    .clone()
+            } else {
+                panic!("{tool_name} attachments.items missing anyOf/$ref: {schema}");
+            };
+            let accepts_string = variants
+                .iter()
+                .any(|v| v.get("type").and_then(Value::as_str) == Some("string"));
+            let accepts_object = variants.iter().any(|v| {
+                v.get("$ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.ends_with("/AttachmentInput"))
+                    || v.get("type").and_then(Value::as_str) == Some("object")
+            });
+            assert!(
+                accepts_string && accepts_object,
+                "{tool_name} attachments schema must accept both string and AttachmentInput object: {variants:?}"
+            );
+        }
+
+        // Verify both AskToolParams/ReplyToolParams and parse_{ask,reply}_args accept mixed inputs.
+        let tk = TaskId::from_timestamp_and_random(40, [11; 10]);
+        let ask_args = json!({
+            "peer": "Lum",
+            "attachments": [
+                " /tmp/shot.png ",
+                { "path": "/tmp/patch.diff", "caption": "minimal fix" }
+            ]
+        })
+        .as_object()
+        .cloned();
+        let parsed_ask = parse_ask_args(ask_args).expect("parse_ask_args accepts mixed inputs");
+        assert_eq!(parsed_ask.text, "");
+        assert_eq!(
+            parsed_ask.attachments,
+            vec![
+                AttachmentInput {
+                    path: "/tmp/shot.png".into(),
+                    caption: None,
+                },
+                AttachmentInput {
+                    path: "/tmp/patch.diff".into(),
+                    caption: Some("minimal fix".into()),
+                },
+            ]
+        );
+
+        let reply_args = json!({
+            "ticket": tk,
+            "attachments": [
+                "/tmp/a.png",
+                { "path": "/tmp/b.txt", "caption": "notes" }
+            ]
+        })
+        .as_object()
+        .cloned();
+        let parsed_reply =
+            parse_reply_args(reply_args).expect("parse_reply_args accepts mixed inputs");
+        assert_eq!(parsed_reply.text, "");
+        assert_eq!(
+            parsed_reply.attachments,
+            vec![
+                AttachmentInput {
+                    path: "/tmp/a.png".into(),
+                    caption: None,
+                },
+                AttachmentInput {
+                    path: "/tmp/b.txt".into(),
+                    caption: Some("notes".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn format_ask_complete_and_render_ticket_status_include_sent_attachments_and_omitted_for() {
+        let tk = TaskId::from_timestamp_and_random(41, [12; 10]);
+        let th = ThreadId::from_timestamp_and_random(42, [13; 10]);
+        let at_up = agentchat_ipc_contract::AttachmentId::from_timestamp_and_random(43, [14; 10]);
+        let at_fail = agentchat_ipc_contract::AttachmentId::from_timestamp_and_random(44, [15; 10]);
+        let sent = vec![
+            SentAttachmentSummary {
+                id: at_up,
+                name: "report\n⟦evil⟧.pdf".into(),
+                kind: AttachmentKind::Pdf,
+                size_bytes: 1_500_000,
+                state: agentchat_ipc_contract::AttachmentSendState::Uploading,
+                reason: None,
+            },
+            SentAttachmentSummary {
+                id: at_fail,
+                name: "secret.env".into(),
+                kind: AttachmentKind::Text,
+                size_bytes: 128,
+                state: agentchat_ipc_contract::AttachmentSendState::Blocked,
+                reason: Some(agentchat_protocol::ReasonCode::PolicyDenied),
+            },
+        ];
+        let omitted = vec!["@old (Legacy)".to_string()];
+
+        let ask_res = AskResult {
+            ticket: tk.clone(),
+            thread: th.clone(),
+            state: TaskState::Working,
+            reply_text: None,
+            provenance: None,
+            reason: None,
+            wake: WakePath::NextTurn,
+            has_active_interest: true,
+            turns_remaining: None,
+            reply_source: PeerOrigin::Peer,
+            reply_from: None,
+            guidance: None,
+            preamble_own: None,
+            preamble_peer: None,
+            posted_to: Vec::new(),
+            room_title: None,
+            to: None,
+            participants: Vec::new(),
+            private: false,
+            recipient_passive_wake: false,
+            sent_attachments: sent.clone(),
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: omitted.clone(),
+        };
+        let ask_val = serde_json::to_value(&ask_res).unwrap();
+        let ask_tool = format_ask_complete(&ask_res, "Lum", ParkMode::Inline, ask_val, None);
+        let ask_text = ask_tool.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            ask_text.contains("Attachments: "),
+            "ask text must render sent_attachments: {ask_text}"
+        );
+        assert!(
+            ask_text.contains("(uploading)"),
+            "ask text must include uploading state: {ask_text}"
+        );
+        assert!(
+            ask_text.contains("secret.env (blocked: policy_denied)"),
+            "ask text must include blocked state and reason: {ask_text}"
+        );
+        assert!(
+            !ask_text.contains("⟦evil⟧"),
+            "sent attachment filename must be sanitized: {ask_text}"
+        );
+        assert!(
+            ask_text.contains(
+                "Attachments omitted for older clients (run `agentchat update`): @old (Legacy)."
+            ),
+            "ask text must include attachments_omitted_for: {ask_text}"
+        );
+
+        let status_res = TicketStatusResult {
+            ticket: tk,
+            thread: th,
+            state: TaskState::Working,
+            reply_text: None,
+            provenance: None,
+            reason: None,
+            reply_source: PeerOrigin::Peer,
+            reply_from: None,
+            guidance: None,
+            preamble_own: None,
+            preamble_peer: None,
+            room: None,
+            to: None,
+            participants: Vec::new(),
+            private: false,
+            recipient_passive_wake: false,
+            sent_attachments: sent,
+            reply_attachments: Vec::new(),
+            attachments_omitted_for: omitted,
+        };
+        let mut status_val = serde_json::to_value(&status_res).unwrap();
+        let status_text = render_ticket_status(&status_res, &mut status_val, None, None, None);
+        assert!(
+            status_text.contains("Attachments: "),
+            "status text must render sent_attachments: {status_text}"
+        );
+        assert!(
+            status_text.contains("(uploading)"),
+            "status text must include uploading state: {status_text}"
+        );
+        assert!(
+            status_text.contains("secret.env (blocked: policy_denied)"),
+            "status text must include blocked state and reason: {status_text}"
+        );
+        assert!(
+            status_text.contains(
+                "Attachments omitted for older clients (run `agentchat update`): @old (Legacy)."
+            ),
+            "status text must include attachments_omitted_for: {status_text}"
+        );
     }
 }

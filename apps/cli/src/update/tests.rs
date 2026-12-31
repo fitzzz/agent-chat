@@ -3774,25 +3774,102 @@ async fn update_and_up_to_date_ensure_stopped_non_systemd_daemon_is_started() {
 
 #[tokio::test]
 async fn update_review_trigger_respects_flags_pending_status_and_tty_mode() {
+    use crate::update::report::UpdateReport;
     use crate::update::{
         UPDATE_REVIEW_HINT, make_executable, maybe_run_update_review, resolve_installer_bin,
-        should_check_update_review,
+        should_check_update_review, update_review_interactive_tty,
     };
 
-    // Flag gating: normal update checks; --check, --rollback, --json skip.
-    assert!(should_check_update_review(&UpdateOptions::default()));
-    assert!(!should_check_update_review(&UpdateOptions {
-        check: true,
+    let updated_report = UpdateReport::new(
+        "updated",
+        "0.153.0",
+        Some("0.154.0".into()),
+        "https://example.test",
+        "/tmp/new-bin",
+    );
+    let up_to_date_report = UpdateReport::new(
+        "up_to_date",
+        "0.154.0",
+        Some("0.154.0".into()),
+        "https://example.test",
+        "/tmp/new-bin",
+    );
+    let restart_pending_report = UpdateReport::new(
+        "restart_pending",
+        "0.153.0",
+        Some("0.154.0".into()),
+        "https://example.test",
+        "/tmp/new-bin",
+    );
+
+    // Flag & status gating: normal updated / up_to_date checks; --check, --rollback, --json,
+    // --no-restart, --bin-dir, and non-(updated|up_to_date) statuses skip.
+    assert!(should_check_update_review(
+        &UpdateOptions::default(),
+        &updated_report
+    ));
+    assert!(should_check_update_review(
+        &UpdateOptions::default(),
+        &up_to_date_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions::default(),
+        &restart_pending_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions {
+            check: true,
+            ..UpdateOptions::default()
+        },
+        &updated_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions {
+            rollback: true,
+            ..UpdateOptions::default()
+        },
+        &updated_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions {
+            json: true,
+            ..UpdateOptions::default()
+        },
+        &updated_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions {
+            no_restart: true,
+            ..UpdateOptions::default()
+        },
+        &updated_report
+    ));
+    assert!(!should_check_update_review(
+        &UpdateOptions {
+            bin_dir: Some(PathBuf::from("/tmp/rehearsal-bin")),
+            ..UpdateOptions::default()
+        },
+        &updated_report
+    ));
+    // --yes is still allowed to emit the calm non-blocking hint, but must NEVER open a TUI.
+    let yes_opts = UpdateOptions {
+        yes: true,
         ..UpdateOptions::default()
-    }));
-    assert!(!should_check_update_review(&UpdateOptions {
-        rollback: true,
-        ..UpdateOptions::default()
-    }));
-    assert!(!should_check_update_review(&UpdateOptions {
-        json: true,
-        ..UpdateOptions::default()
-    }));
+    };
+    assert!(should_check_update_review(&yes_opts, &updated_report));
+    assert!(!update_review_interactive_tty(&yes_opts, true, true, true));
+    assert!(update_review_interactive_tty(
+        &UpdateOptions::default(),
+        true,
+        true,
+        true
+    ));
+    assert!(!update_review_interactive_tty(
+        &UpdateOptions::default(),
+        true,
+        false,
+        true
+    ));
 
     // Missing installer binary is a quiet no-op.
     let mut buf = Vec::new();
@@ -3801,8 +3878,12 @@ async fn update_review_trigger_respects_flags_pending_status_and_tty_mode() {
 
     // Fake installer scripts in tempdir (Rule A6 clean: uses make_executable).
     let tmp = tempfile::tempdir().unwrap();
+    let dest_bin_dir = tmp.path().join("bin");
+    let quarantine_dir = dest_bin_dir.join(".agentchat-old").join("tx-123");
+    fs::create_dir_all(&quarantine_dir).unwrap();
     let marker = tmp.path().join("review-ran.txt");
-    let fake_pending = tmp.path().join("agentchat-install");
+    let fake_pending = dest_bin_dir.join("agentchat-install");
+    let old_quarantined = quarantine_dir.join("agentchat-install");
     let script_pending = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--has-pending-update-review\" ]; then\n  echo attachments_v1\n  exit 0\nfi\nif [ \"$1\" = \"--update-review\" ]; then\n  echo ran > \"{}\"\n  exit 0\nfi\nexit 2\n",
         marker.display()
@@ -3810,19 +3891,39 @@ async fn update_review_trigger_respects_flags_pending_status_and_tty_mode() {
     let platform = PlatformTarget::current().unwrap();
     fs::write(&fake_pending, script_pending).unwrap();
     make_executable(&fake_pending, platform, &RealFsOps).unwrap();
+    fs::write(
+        &old_quarantined,
+        "#!/bin/sh\n# old pre-update binary inside .agentchat-old\nexit 1\n",
+    )
+    .unwrap();
+    make_executable(&old_quarantined, platform, &RealFsOps).unwrap();
 
-    // resolve_installer_bin finds the sibling inside bin_dir.
-    let resolved = resolve_installer_bin(Some(tmp.path()), platform, &Brand::CURRENT);
+    // Passing Some(Path::new(&report.bin_dir)) resolves the newly installed binary in report.bin_dir
+    // rather than falling back to current_exe() (which lives inside .agentchat-old/<tx_id>/ after swap).
+    let swapped_report = UpdateReport::new(
+        "updated",
+        "0.153.0",
+        Some("0.154.0".into()),
+        "https://example.test",
+        dest_bin_dir.display().to_string(),
+    );
+    let resolved = resolve_installer_bin(
+        Some(Path::new(&swapped_report.bin_dir)),
+        platform,
+        &Brand::CURRENT,
+    );
     assert_eq!(resolved.as_deref(), Some(fake_pending.as_path()));
+    assert_ne!(resolved.as_deref(), Some(old_quarantined.as_path()));
 
-    // Non-TTY + pending -> prints calm hint and does NOT spawn --update-review.
+    // Non-TTY / --yes + pending -> prints calm hint and does NOT spawn --update-review.
     buf.clear();
-    assert!(maybe_run_update_review(Some(&fake_pending), false, &mut buf).await);
+    let yes_interactive = update_review_interactive_tty(&yes_opts, true, true, true);
+    assert!(maybe_run_update_review(Some(&fake_pending), yes_interactive, &mut buf).await);
     assert_eq!(
         String::from_utf8(buf.clone()).unwrap().trim(),
         UPDATE_REVIEW_HINT
     );
-    assert!(!marker.exists(), "non-TTY must not spawn --update-review");
+    assert!(!marker.exists(), "--yes must not spawn --update-review TUI");
 
     // Interactive TTY + pending -> spawns --update-review.
     buf.clear();

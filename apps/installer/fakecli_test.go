@@ -29,30 +29,32 @@ func TestMain(m *testing.M) {
 
 // fakeState is everything the fake remembers between calls.
 type fakeState struct {
-	Contract               int                 `json:"contract"`
-	SignedIn               bool                `json:"signed_in"`
-	Running                bool                `json:"running"`
-	Server                 string              `json:"server"`
-	Default                string              `json:"default"`
-	Clients                []fakeClient        `json:"clients"`
-	Setup                  string              `json:"setup"`        // ok, error, hang, manual
-	Blocked                []string            `json:"blocked"`      // harnesses whose files are read-only
-	BlockedPaired          bool                `json:"blocked_pair"` // emit a companion hooks edit alongside blocked MCP
-	StaleOnce              bool                `json:"stale_once"`   // the first apply reports a stale plan
-	ApplyError             string              `json:"apply_error,omitempty"`
-	ApplyBadJSON           bool                `json:"apply_bad_json,omitempty"`
-	PlanPadBytes           int                 `json:"plan_pad_bytes,omitempty"`
-	DoctorFail             bool                `json:"doctor_fail"` // doctor reports a failed check
-	DoctorFailures         []Finding           `json:"doctor_failures,omitempty"`
-	DoctorWarnings         []Finding           `json:"doctor_warnings,omitempty"`
-	PlanNotes              map[string][]string `json:"plan_notes,omitempty"`
-	PlanWarnings           map[string][]string `json:"plan_warnings,omitempty"`
-	PlanFixes              map[string]string   `json:"plan_fixes,omitempty"`
-	RestartNote            string              `json:"restart_note,omitempty"`
-	LastPlan               string              `json:"last_plan"`
-	Attachments            *bool               `json:"attachments,omitempty"`
-	AttachmentsUnsupported bool                `json:"attachments_unsupported,omitempty"`
-	AttachmentsError       string              `json:"attachments_error,omitempty"`
+	Contract                  int                 `json:"contract"`
+	SignedIn                  bool                `json:"signed_in"`
+	Running                   bool                `json:"running"`
+	Server                    string              `json:"server"`
+	Default                   string              `json:"default"`
+	Clients                   []fakeClient        `json:"clients"`
+	Setup                     string              `json:"setup"`        // ok, error, hang, manual
+	Blocked                   []string            `json:"blocked"`      // harnesses whose files are read-only
+	BlockedPaired             bool                `json:"blocked_pair"` // emit a companion hooks edit alongside blocked MCP
+	StaleOnce                 bool                `json:"stale_once"`   // the first apply reports a stale plan
+	ApplyError                string              `json:"apply_error,omitempty"`
+	ApplyBadJSON              bool                `json:"apply_bad_json,omitempty"`
+	PlanPadBytes              int                 `json:"plan_pad_bytes,omitempty"`
+	DoctorFail                bool                `json:"doctor_fail"` // doctor reports a failed check
+	DoctorFailures            []Finding           `json:"doctor_failures,omitempty"`
+	DoctorWarnings            []Finding           `json:"doctor_warnings,omitempty"`
+	PlanNotes                 map[string][]string `json:"plan_notes,omitempty"`
+	PlanWarnings              map[string][]string `json:"plan_warnings,omitempty"`
+	PlanFixes                 map[string]string   `json:"plan_fixes,omitempty"`
+	RestartNote               string              `json:"restart_note,omitempty"`
+	LastPlan                  string              `json:"last_plan"`
+	Attachments               *bool               `json:"attachments,omitempty"`
+	AttachmentPolicy          string              `json:"attachment_policy,omitempty"`
+	AttachmentsUnsupported    bool                `json:"attachments_unsupported,omitempty"`
+	AttachmentsMethodNotFound bool                `json:"attachments_method_not_found,omitempty"`
+	AttachmentsError          string              `json:"attachments_error,omitempty"`
 }
 
 type fakeClient struct {
@@ -165,6 +167,31 @@ func fakeCLI(dir string, args []string) int {
 	cmd := strings.Join(args, " ")
 
 	switch {
+	case cmd == "settings show --json":
+		if s.AttachmentsUnsupported {
+			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'settings'")
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, "Usage: agentchat <COMMAND>")
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, "For more information, try '--help'.")
+			return 2
+		}
+		policy := s.AttachmentPolicy
+		if policy == "" {
+			if s.Attachments != nil && !*s.Attachments {
+				policy = "disabled"
+			} else {
+				policy = "allow_own_computer_workspace"
+			}
+		}
+		return out(map[string]interface{}{
+			"contract_version":            s.Contract,
+			"daemon_running":              s.Running,
+			"allow_own_computer_actions":  false,
+			"restrict_reads_to_workspace": false,
+			"attachment_outbound_policy":  policy,
+		})
+
 	case isSettingsAttachments:
 		if s.AttachmentsUnsupported {
 			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'settings'")
@@ -174,11 +201,19 @@ func fakeCLI(dir string, args []string) int {
 			fmt.Fprintln(os.Stderr, "For more information, try '--help'.")
 			return 2
 		}
+		if s.AttachmentsMethodNotFound {
+			return fail(1, "RPC error -32601: Method not found")
+		}
 		if s.AttachmentsError != "" {
 			return fail(1, s.AttachmentsError)
 		}
 		on := args[2] == "on"
 		s.Attachments = &on
+		if on {
+			s.AttachmentPolicy = "allow_own_computer_workspace"
+		} else {
+			s.AttachmentPolicy = "disabled"
+		}
 		saveFake(dir, s)
 		return 0
 

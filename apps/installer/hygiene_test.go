@@ -115,6 +115,7 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 		regexp.MustCompile(`^clients list --json$`),
 		regexp.MustCompile(`^clients plan( --enable [a-z,]+)?( --disable [a-z,]+)?( --claude-channel)? --json$`),
 		regexp.MustCompile(`^clients apply --plan-stdin --yes --json$`),
+		regexp.MustCompile(`^settings show --json$`),
 		regexp.MustCompile(`^settings attachments (on|off) --json$`),
 		regexp.MustCompile(`^doctor --json$`),
 	}

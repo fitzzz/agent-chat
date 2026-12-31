@@ -192,6 +192,12 @@ pub fn cli_client_build() -> ClientBuildInfo {
     }
 }
 
+/// Computes the `HelloParams.tty` handshake bit from terminal attachment and `--json` mode.
+#[must_use]
+pub(crate) fn hello_tty_flag(stdin_tty: bool, stdout_tty: bool, json_stdout: bool) -> bool {
+    (stdin_tty && stdout_tty) || (json_stdout && stdin_tty)
+}
+
 async fn connect_attempt_with_json_tty(
     target: &Target,
     popup_token: Option<String>,
@@ -212,7 +218,7 @@ async fn connect_attempt_with_json_tty(
             view_contract: Some(VIEW_CONTRACT_VERSION),
             cookie,
             popup_token,
-            tty: is_tty() || (json_stdout && is_stdin_tty()),
+            tty: hello_tty_flag(is_stdin_tty(), std::io::stdout().is_terminal(), json_stdout),
             shim: (client_kind == ClientKind::Cli).then(process_shim_context),
             client_build: Some(cli_client_build()),
         })
@@ -260,6 +266,19 @@ pub async fn connect_with_hello(
     popup_token: Option<String>,
 ) -> Result<(DaemonClient, HelloResult), CliError> {
     connect_with(target, popup_token, false, &resolve_daemon_bin()).await
+}
+
+/// Like [`connect_with_hello`], treating stdin-only TTY as interactive when `json_stdout` is
+/// `true` so piped `--json` attachment commands satisfy Law L9 TTY handshake checks.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_with_hello_json_tty(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+) -> Result<(DaemonClient, HelloResult), CliError> {
+    connect_with(target, popup_token, json_stdout, &resolve_daemon_bin()).await
 }
 
 /// Like [`connect`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
@@ -1201,6 +1220,82 @@ mod tests {
         assert_eq!(
             hello["params"]["client_build"]["shim_epoch"],
             agentchat_brand::SHIM_EPOCH
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_with_hello_json_tty_exposes_handshake_and_piped_json_tty_semantics() {
+        use agentchat_platform_api::LocalIpc as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        assert!(!hello_tty_flag(false, false, false));
+        assert!(!hello_tty_flag(false, false, true));
+        assert!(!hello_tty_flag(false, true, true));
+        assert!(!hello_tty_flag(true, false, false));
+        assert!(hello_tty_flag(true, false, true));
+        assert!(hello_tty_flag(true, true, false));
+        assert!(hello_tty_flag(true, true, true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir
+            .path()
+            .join("hello-json-tty.sock")
+            .to_string_lossy()
+            .into_owned();
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "ipc_version": 1,
+                    "view_contract": 1,
+                    "daemon_build": {
+                        "release": agentchat_brand::RELEASE_VERSION,
+                        "boot_id": "boot-json-tty",
+                        "shim_epoch": 8,
+                        "min_recommended_shim_epoch": 1,
+                        "min_required_shim_epoch": 0,
+                        "guidance_rev": "rev"
+                    }
+                }
+            });
+            w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            req
+        });
+
+        let target = Target {
+            paths: PortablePaths::rooted(dir.path()),
+            endpoint,
+            cookie: Some("bb".repeat(32)),
+            explicit_endpoint: true,
+        };
+        let (_client, result) = connect_with_hello_json_tty(&target, None, true)
+            .await
+            .unwrap();
+        assert_eq!(result.daemon_build.map(|b| b.shim_epoch), Some(8));
+        let hello = server.await.unwrap();
+        assert_eq!(hello["method"], "daemon.hello");
+        assert_eq!(
+            hello["params"]["tty"],
+            serde_json::Value::Bool(hello_tty_flag(
+                is_stdin_tty(),
+                std::io::stdout().is_terminal(),
+                true
+            ))
+        );
+        let caps = hello["params"]["client_build"]["capabilities"]
+            .as_array()
+            .expect("client_build.capabilities");
+        assert!(
+            caps.iter().any(|c| c == CAP_ATTACHMENTS_V1),
+            "CLI handshake must advertise CAP_ATTACHMENTS_V1: {caps:?}"
         );
     }
 }
