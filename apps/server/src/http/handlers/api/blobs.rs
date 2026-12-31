@@ -26,7 +26,8 @@ use crate::domain::now_ms;
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
 use crate::store::blobs::{
-    self, AckOutcome, BlobRow, BlobStorage, CreateBlobOutcome, NewBlob, RecordPartOutcome,
+    self, AckOutcome, BlobRow, BlobStorage, CreateBlobOutcome, MarkCompletedOutcome, NewBlob,
+    RecordPartOutcome,
 };
 use crate::store::{devices, shares};
 
@@ -75,6 +76,47 @@ fn token_matches(verifier_hex: &str, presented: &[u8; 32]) -> bool {
     verify_blob_fetch_token(&verifier, presented)
 }
 
+/// Enforces device-bound grants (`grant.grantee_device_id`): when set, the caller's device must
+/// match the bound device AND that bound device must not be revoked. Legacy user-level grants
+/// (`grantee_device_id IS NULL`) continue matching at user level.
+async fn grantee_device_matches(
+    grant: &shares::GrantRow,
+    caller_device_public: &str,
+) -> laravel::Result<bool> {
+    match grant.grantee_device_id.as_deref() {
+        Some(bound_dev) => Ok(bound_dev == caller_device_public
+            && devices::find_by_public_id(bound_dev)
+                .await?
+                .is_some_and(|d| d.revoked_at.is_none())),
+        None => Ok(true),
+    }
+}
+
+/// Deletes a losing or errored per-request part object, recording a durable single-key tombstone
+/// if the disk delete fails transiently so `mailbox:prune` guarantees cleanup.
+async fn cleanup_losing_part_object(disk: &laravel::storage::Disk, public_id: &str, key: &str) {
+    match disk.delete(key).await {
+        Ok(()) => {}
+        Err(error) if error.is::<laravel::storage::NotFound>() => {}
+        Err(error) => {
+            tracing::error!(
+                %error,
+                blob = %public_id,
+                key = %key,
+                "failed deleting losing/errored blob part object; enqueueing durable tombstone"
+            );
+            if let Err(db_err) = blobs::enqueue_orphan_key_deletion(public_id, key).await {
+                tracing::error!(
+                    error = %db_err,
+                    blob = %public_id,
+                    key = %key,
+                    "failed recording orphan blob part tombstone"
+                );
+            }
+        }
+    }
+}
+
 struct CohortAuth {
     caller_is_session_host: bool,
     recipient_grant_pks: Vec<i64>,
@@ -100,6 +142,7 @@ async fn verify_live_cohort(
         return Ok(None);
     }
     let caller_is_session_host = me.device_pk() == session.device_id;
+    let device_public = me.device_id()?.to_string();
 
     if !blob.group_cohort {
         let Some(grant_pk) = blob.grant_id else {
@@ -112,7 +155,9 @@ async fn verify_live_cohort(
             return Ok(None);
         }
         let is_owner = caller_is_session_host && me.user_pk() == owner_device.user_id;
-        let is_grantee = me.user_pk() == grant.grantee_user_id && !caller_is_session_host;
+        let is_grantee = me.user_pk() == grant.grantee_user_id
+            && !caller_is_session_host
+            && grantee_device_matches(&grant, &device_public).await?;
         if !is_owner && !is_grantee {
             return Ok(None);
         }
@@ -126,19 +171,34 @@ async fn verify_live_cohort(
     if !session.group_chat {
         return Ok(None);
     }
-    let device_public = me.device_id()?.to_string();
     let recipient_grant_pks =
         blobs::caller_recipient_grant_ids(blob.id, me.user_pk(), &device_public, now).await?;
 
-    let is_active_host_recipient = caller_is_session_host && blob.expect_host_ack;
+    let guest_anchor_active = if blob.uploader_device_id != session.device_id {
+        match blob.grant_id {
+            Some(grant_pk) => shares::find_grant(grant_pk)
+                .await?
+                .is_some_and(|g| g.is_active(now)),
+            None => false,
+        }
+    } else {
+        true
+    };
+
+    let is_active_host_recipient =
+        caller_is_session_host && blob.expect_host_ack && guest_anchor_active;
     let is_active_recipient = !recipient_grant_pks.is_empty();
     let is_active_uploader = if me.device_pk() == blob.uploader_device_id {
         if caller_is_session_host {
             true
         } else if let Some(grant_pk) = blob.grant_id {
-            shares::find_grant(grant_pk)
-                .await?
-                .is_some_and(|g| g.is_active(now) && g.grantee_user_id == me.user_pk())
+            if let Some(grant) = shares::find_grant(grant_pk).await? {
+                grant.is_active(now)
+                    && grant.grantee_user_id == me.user_pk()
+                    && grantee_device_matches(&grant, &device_public).await?
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -234,9 +294,6 @@ pub async fn create(
     let grant = shares::find_grant_by_public_id(req.grant.as_str())
         .await?
         .ok_or_else(|| laravel::abort_with(403, "not authorized for this grant"))?;
-    if !grant.is_active(now) {
-        return Err(laravel::abort_with(403, "grant is revoked or expired"));
-    }
     let session = shares::find_session(grant.shared_session_id)
         .await?
         .filter(|s| s.stopped_at.is_none())
@@ -246,14 +303,6 @@ pub async fn create(
         .filter(|d| d.revoked_at.is_none())
         .ok_or_else(|| laravel::abort_with(403, "session owner device is revoked"))?;
 
-    let is_host = me.device_pk() == session.device_id && me.user_pk() == owner_device.user_id;
-    let is_grantee = me.user_pk() == grant.grantee_user_id
-        && me.device_pk() != session.device_id
-        && !grant.muted;
-    if !is_host && !is_grantee {
-        return Err(laravel::abort_with(403, "not authorized for this grant"));
-    }
-
     let share_is_group = match grant.share_id {
         Some(share_id) => shares::find_share(share_id)
             .await?
@@ -262,7 +311,26 @@ pub async fn create(
     };
     let group_cohort = session.group_chat && share_is_group;
 
+    let device_public = me.device_id()?.to_string();
+    let is_host = me.device_pk() == session.device_id && me.user_pk() == owner_device.user_id;
+    let is_grantee = grant.is_active(now)
+        && me.user_pk() == grant.grantee_user_id
+        && me.device_pk() != session.device_id
+        && !grant.muted
+        && grantee_device_matches(&grant, &device_public).await?;
+    if !is_host && !is_grantee {
+        return Err(laravel::abort_with(403, "not authorized for this grant"));
+    }
+    // 1:1 grants must always be active; a group host may still upload to surviving active members
+    // even if the anchor grant it passed was revoked concurrently.
+    if !group_cohort && !grant.is_active(now) {
+        return Err(laravel::abort_with(403, "grant is revoked or expired"));
+    }
+
     // Resolve intended recipients (`blob_recipients` + `expect_host_ack`).
+    // For group blobs with explicit `recipient_grants`, verify each grant belongs to this group
+    // session (rejecting foreign grants) and prune any concurrently revoked/expired grants rather
+    // than failing the entire upload; `create_blob` re-validates atomically inside its transaction.
     let (recipient_grant_ids, expect_host_ack) = if !req.recipient_grants.is_empty() {
         let mut unique_grants = Vec::with_capacity(req.recipient_grants.len());
         for gid in &req.recipient_grants {
@@ -285,16 +353,18 @@ pub async fn create(
                 let Some(row) = shares::find_grant_by_public_id(gid.as_str()).await? else {
                     return Err(laravel::abort_with(
                         403,
-                        "recipient grant is not in the active group cohort",
+                        "recipient grant does not belong to this group session",
                     ));
                 };
-                if row.shared_session_id != session.id || !active_cohort.contains(&row.id) {
+                if row.shared_session_id != session.id {
                     return Err(laravel::abort_with(
                         403,
-                        "recipient grant is not in the active group cohort",
+                        "recipient grant does not belong to this group session",
                     ));
                 }
-                validated_pks.push(row.id);
+                if active_cohort.contains(&row.id) {
+                    validated_pks.push(row.id);
+                }
             }
             if is_host {
                 (validated_pks, false)
@@ -331,22 +401,31 @@ pub async fn create(
         ));
     }
 
+    let anchor_grant_id = if group_cohort && is_host && !grant.is_active(now) {
+        recipient_grant_ids[0]
+    } else {
+        grant.id
+    };
+
     let verifier_hex = hex::encode(req.fetch_verifier.as_bytes());
     let sealed_sha256_hex = hex::encode(req.sealed_sha256.as_bytes());
     let ttl_ms = i64::from(BLOB_TTL_S) * 1_000;
     let new_blob = NewBlob {
         public_id: req.id.as_str(),
         uploader_device_id: me.device_pk(),
-        grant_id: grant.id,
+        grant_id: anchor_grant_id,
         shared_session_id: session.id,
         group_cohort,
+        is_host,
         expect_host_ack,
         fetch_verifier_hex: &verifier_hex,
         sealed_bytes: sealed_bytes_i64,
         part_bytes: part_bytes_i32,
         part_count,
         sealed_sha256_hex: &sealed_sha256_hex,
-        delete_on_ack: req.delete_on_ack,
+        // Locked retention policy (Fitz #889): always hard-delete once all intended recipients ack,
+        // ignoring any `false`/omitted value on `req.delete_on_ack`.
+        delete_on_ack: true,
         recipient_grant_ids: &recipient_grant_ids,
         expires_at: now + ttl_ms,
     };
@@ -361,9 +440,10 @@ pub async fn create(
                 409,
                 "blob id already exists with conflicting parameters",
             )),
-            CreateBlobOutcome::Created(_) | CreateBlobOutcome::QuotaExceeded => {
-                Err(laravel::abort(500))
-            }
+            CreateBlobOutcome::Created(_)
+            | CreateBlobOutcome::QuotaExceeded
+            | CreateBlobOutcome::NoActiveRecipients
+            | CreateBlobOutcome::Unauthorized => Err(laravel::abort(500)),
         };
     }
 
@@ -393,6 +473,14 @@ pub async fn create(
         CreateBlobOutcome::QuotaExceeded => {
             Err(laravel::abort_with(429, "blob storage quota exceeded"))
         }
+        CreateBlobOutcome::NoActiveRecipients => Err(laravel::abort_with(
+            422,
+            "no active recipients available for this blob",
+        )),
+        CreateBlobOutcome::Unauthorized => Err(laravel::abort_with(
+            403,
+            "grant or session is no longer active",
+        )),
     }
 }
 
@@ -485,7 +573,10 @@ pub async fn put_part(
         };
     }
 
-    let key = blobs::part_key(blob_id.as_str(), part_index);
+    // Write to an immutable request-unique storage key so concurrent or late PUTs can never
+    // overwrite a winning part or corrupt a completed blob across replicas or on S3/R2.
+    let part_nonce = blobs::generate_part_nonce()?;
+    let key = blobs::part_key(blob_id.as_str(), part_index, &part_nonce);
     disk.put(&key, bytes).await?;
 
     match blobs::record_part(
@@ -494,17 +585,29 @@ pub async fn put_part(
         part_index_i32,
         sealed_len_i32,
         &actual_sha_hex,
+        &part_nonce,
     )
-    .await?
+    .await
     {
-        RecordPartOutcome::Recorded | RecordPartOutcome::AlreadyMatches => Ok(NoContent),
-        RecordPartOutcome::Conflict => Err(laravel::abort_with(
-            409,
-            "blob part conflict or blob already completed",
-        )),
-        RecordPartOutcome::NotFound => {
-            let _ = disk.delete(&key).await;
+        Ok(RecordPartOutcome::Recorded) => Ok(NoContent),
+        Ok(RecordPartOutcome::AlreadyMatches) => {
+            cleanup_losing_part_object(disk, &blob.public_id, &key).await;
+            Ok(NoContent)
+        }
+        Ok(RecordPartOutcome::Conflict) => {
+            cleanup_losing_part_object(disk, &blob.public_id, &key).await;
+            Err(laravel::abort_with(
+                409,
+                "blob part conflict or blob already completed",
+            ))
+        }
+        Ok(RecordPartOutcome::NotFound) => {
+            cleanup_losing_part_object(disk, &blob.public_id, &key).await;
             Err(laravel::abort(404))
+        }
+        Err(error) => {
+            cleanup_losing_part_object(disk, &blob.public_id, &key).await;
+            Err(error)
         }
     }
 }
@@ -547,11 +650,14 @@ pub async fn complete(
         }
     }
 
-    // Stream all parts in order from storage and verify total byte length + `sealed_sha256_hex`.
-    let mut hasher = Sha256::new();
+    // Stream each winning part (identified by its immutable `part_nonce`) in order from storage
+    // and verify both per-part digests and the concatenated `sealed_sha256_hex`.
+    let mut full_hasher = Sha256::new();
     let mut total_bytes = 0u64;
-    for part_index in 0..expected_parts {
-        let key = blobs::part_key(blob_id.as_str(), part_index);
+    let mut verified_parts = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.iter().enumerate() {
+        let part_index = u32::try_from(idx).unwrap_or(u32::MAX);
+        let key = blobs::part_key(blob_id.as_str(), part_index, &part.part_nonce);
         let mut read = match disk.read_stream(&key).await {
             Ok(read) => read,
             Err(error) if error.is::<laravel::storage::NotFound>() => {
@@ -562,14 +668,28 @@ pub async fn complete(
             }
             Err(error) => return Err(error),
         };
+        let mut part_hasher = Sha256::new();
+        let mut part_bytes_read = 0u64;
         while let Some(chunk) = read.stream.next().await {
             let chunk = chunk?;
-            total_bytes = total_bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-            hasher.update(&chunk);
+            let chunk_len = u64::try_from(chunk.len()).unwrap_or(0);
+            part_bytes_read = part_bytes_read.saturating_add(chunk_len);
+            total_bytes = total_bytes.saturating_add(chunk_len);
+            part_hasher.update(&chunk);
+            full_hasher.update(&chunk);
         }
+        let expected_part_len = u64::try_from(part.sealed_bytes).unwrap_or(u64::MAX);
+        let part_hex = hex::encode(part_hasher.finalize());
+        if part_bytes_read != expected_part_len || part_hex != part.part_sha256_hex {
+            return Err(laravel::abort_with(
+                409,
+                "stored blob part does not match recorded digest",
+            ));
+        }
+        verified_parts.push((part.part_index, part.part_nonce.clone()));
     }
 
-    let actual_hex = hex::encode(hasher.finalize());
+    let actual_hex = hex::encode(full_hasher.finalize());
     if total_bytes != blob.sealed_bytes_u64() || actual_hex != blob.sealed_sha256_hex {
         return Err(laravel::abort_with(
             409,
@@ -577,9 +697,16 @@ pub async fn complete(
         ));
     }
 
-    let updated = blobs::mark_completed(blob.id, me.device_pk())
-        .await?
-        .ok_or_else(|| laravel::abort(404))?;
+    let updated = match blobs::mark_completed(blob.id, me.device_pk(), &verified_parts).await? {
+        MarkCompletedOutcome::Completed(row) => row,
+        MarkCompletedOutcome::Incomplete => {
+            return Err(laravel::abort_with(
+                409,
+                "not all blob parts have been uploaded",
+            ));
+        }
+        MarkCompletedOutcome::NotFound => return Err(laravel::abort(404)),
+    };
     let uploaded: Vec<u32> = (0..expected_parts).collect();
     Ok(Json(updated.status(uploaded)?).with_headers(PRIVATE_NO_STORE))
 }
@@ -640,8 +767,12 @@ pub async fn get_part(
     if part_index >= blob.part_count_u32() {
         return Err(laravel::abort(404));
     }
+    let part_index_i32 = i32::try_from(part_index).map_err(|_| laravel::abort(404))?;
+    let Some(part) = blobs::find_part(blob.id, part_index_i32).await? else {
+        return Err(laravel::abort(404));
+    };
 
-    let key = blobs::part_key(&blob.public_id, part_index);
+    let key = blobs::part_key(&blob.public_id, part_index, &part.part_nonce);
     let read = match disk.read_stream(&key).await {
         Ok(read) => read,
         Err(error) if error.is::<laravel::storage::NotFound>() => {
@@ -684,8 +815,9 @@ pub async fn ack(
     .await?
     {
         AckOutcome::Retained => Ok(NoContent),
-        AckOutcome::Deleted(public_id) => {
-            blobs::delete_storage_on_disk(disk, std::slice::from_ref(&public_id)).await;
+        AckOutcome::Deleted(pending) => {
+            let _ =
+                blobs::process_blob_deletions_on_disk(disk, std::slice::from_ref(&pending)).await;
             Ok(NoContent)
         }
         AckOutcome::NotFound => Err(laravel::abort(404)),
@@ -701,12 +833,10 @@ pub async fn delete(
 ) -> laravel::Result<NoContent> {
     let disk = require_disk(&storage)?;
     let blob_id = BlobId::parse(&raw_id).map_err(|_| laravel::abort(404))?;
-    let Some(deleted_public_id) =
-        blobs::delete_by_uploader(blob_id.as_str(), me.device_pk()).await?
-    else {
+    let Some(pending) = blobs::delete_by_uploader(blob_id.as_str(), me.device_pk()).await? else {
         return Err(laravel::abort(404));
     };
-    blobs::delete_storage_on_disk(disk, std::slice::from_ref(&deleted_public_id)).await;
+    let _ = blobs::process_blob_deletions_on_disk(disk, std::slice::from_ref(&pending)).await;
     Ok(NoContent)
 }
 

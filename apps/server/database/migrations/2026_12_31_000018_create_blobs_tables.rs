@@ -50,6 +50,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.integer("part_index");
             table.integer("sealed_bytes");
             table.string("part_sha256_hex").length(64);
+            table.string("part_nonce").length(32);
             table.big_integer("created_at");
 
             table.primary(["blob_id", "part_index"]);
@@ -70,6 +71,18 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
             table.primary(["blob_id", "grant_id"]);
             table.index(["grant_id"]);
+        })
+        .await?;
+
+    tx.schema()
+        .create("blob_deletions", |table| {
+            table.id();
+            table.string("public_id").length(40).index();
+            table.text("part_keys");
+            table.boolean("delete_dir").default(true);
+            table.big_integer("created_at");
+            table.integer("attempts").default(0);
+            table.big_integer("last_error_at").nullable();
         })
         .await
 }

@@ -489,7 +489,7 @@ pub async fn revoke_with_cleanup(
         Ok((changed > 0, stopped, deleted_blobs))
     })
     .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok((revoked, stopped))
 }
 

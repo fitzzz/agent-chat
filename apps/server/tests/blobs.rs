@@ -34,7 +34,8 @@ use agentchat_protocol::{
     Timestamp,
 };
 use app::domain::limits::{BLOB_MAX_SEALED_BYTES, BLOB_PART_MAX_BYTES, BLOB_TTL_S};
-use app::store::blobs::{BlobStorage, part_key};
+use app::store::blobs::{self, BlobStorage, blob_dir, part_key};
+use futures_util::StreamExt as _;
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -186,12 +187,26 @@ async fn fetch_part_bytes(
     (status, headers, bytes)
 }
 
-async fn blob_part_exists_on_disk(blob_id: &BlobId, part_index: u32) -> bool {
+async fn blob_files_on_disk(blob_id: &BlobId) -> Vec<String> {
     let storage = laravel::resolve::<BlobStorage>().await.unwrap();
     let disk = storage.disk().expect("blob storage enabled");
-    disk.exists(&part_key(blob_id.as_str(), part_index))
+    let dir = blob_dir(blob_id.as_str());
+    let mut files = Vec::new();
+    let mut stream = disk.all_files(&dir);
+    while let Some(entry) = stream.next().await {
+        if let Ok(path) = entry {
+            files.push(path);
+        }
+    }
+    files
+}
+
+async fn blob_part_exists_on_disk(blob_id: &BlobId, part_index: u32) -> bool {
+    let prefix = format!("{}/{part_index:06}_", blob_dir(blob_id.as_str()));
+    blob_files_on_disk(blob_id)
         .await
-        .unwrap()
+        .iter()
+        .any(|path| path.starts_with(&prefix))
 }
 
 struct GroupTrio {
@@ -1007,4 +1022,489 @@ async fn mailbox_prune_sweeps_expired_and_stale_incomplete_blobs_from_db_and_dis
     app.assert_database_empty("blobs").await;
     app.assert_database_empty("blob_parts").await;
     app.assert_database_empty("blob_recipients").await;
+    app.assert_database_empty("blob_deletions").await;
+}
+
+#[laravel::test]
+async fn concurrent_part_put_race_preserves_winning_digest_and_completes_cleanly(app: Application) {
+    let p = pair(&app).await;
+
+    // 1. Live concurrent race: two PUTs to the same part with DIFFERENT digests.
+    //    Exactly one must win (204), the other must get 409, the losing object must be cleaned
+    //    up (only 1 file on disk), and the winning object's bytes MUST match `blob_parts`.
+    let race_fixture = SealedBlobFixture::build(b"concurrent race payload A".to_vec(), 256, 101);
+    app.post("/api/v1/blobs")
+        .token(&p.alice.token)
+        .json(race_fixture.create_payload(&p.grant, &[], true))
+        .await
+        .assert_created();
+
+    let mut tampered = race_fixture.parts[0].clone();
+    tampered[0] ^= 0xFF;
+    let tampered_sha: [u8; 32] = Sha256::digest(&tampered).into();
+
+    let path = format!("/api/v1/blobs/{}/parts/0", race_fixture.id);
+    let req_valid = app
+        .put(&path)
+        .token(&p.alice.token)
+        .header(
+            "x-agentchat-part-sha256",
+            hex::encode(race_fixture.part_hashes[0]),
+        )
+        .body(race_fixture.parts[0].clone());
+    let req_tampered = app
+        .put(&path)
+        .token(&p.alice.token)
+        .header("x-agentchat-part-sha256", hex::encode(tampered_sha))
+        .body(tampered.clone());
+
+    let (res_valid, res_tampered) = tokio::join!(req_valid, req_tampered);
+    let statuses = (res_valid.status(), res_tampered.status());
+    assert!(
+        statuses == (StatusCode::NO_CONTENT, StatusCode::CONFLICT)
+            || statuses == (StatusCode::CONFLICT, StatusCode::NO_CONTENT),
+        "expected exactly one 204 and one 409, got {statuses:?}"
+    );
+
+    // Exactly one winning file must exist on disk (no orphaned losing object).
+    let files = blob_files_on_disk(&race_fixture.id).await;
+    assert_eq!(
+        files.len(),
+        1,
+        "expected exactly 1 winning part object on disk, found {files:?}"
+    );
+    let blob_row = blobs::find_by_public_id(race_fixture.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let winning_part = blobs::find_part(blob_row.id, 0).await.unwrap().unwrap();
+    let winning_key = part_key(race_fixture.id.as_str(), 0, &winning_part.part_nonce);
+    assert_eq!(files[0], winning_key);
+
+    let storage = laravel::resolve::<BlobStorage>().await.unwrap();
+    let disk = storage.disk().unwrap();
+    let stored_bytes = disk
+        .get_with_limit(&winning_key, u64::try_from(BLOB_PART_MAX_BYTES).unwrap())
+        .await
+        .unwrap();
+    let stored_sha_hex = hex::encode(Sha256::digest(&stored_bytes));
+    assert_eq!(
+        stored_sha_hex, winning_part.part_sha256_hex,
+        "stored object bytes MUST match the winning blob_parts digest (zero overwrite corruption)"
+    );
+    if statuses.0 == StatusCode::NO_CONTENT {
+        app.post(format!("/api/v1/blobs/{}/complete", race_fixture.id))
+            .token(&p.alice.token)
+            .await
+            .assert_ok()
+            .assert_json_path("complete", true);
+    }
+
+    // 2. Deterministic winning-digest preservation + complete + decrypt:
+    //    Upload valid part 0, simulate a late conflicting PUT writing its own unique nonce key
+    //    and hitting `record_part` (Conflict), verify winning part stays intact & `complete` +
+    //    recipient decrypt succeed 100%.
+    let plain = b"deterministic winning part survives late conflicting PUT".to_vec();
+    let fixture = SealedBlobFixture::build(plain.clone(), 256, 102);
+    app.post("/api/v1/blobs")
+        .token(&p.alice.token)
+        .json(fixture.create_payload(&p.grant, &[], true))
+        .await
+        .assert_created();
+
+    let part_path = format!("/api/v1/blobs/{}/parts/0", fixture.id);
+    // Two concurrent identical PUTs both succeed idempotently with only 1 object kept on disk.
+    let (r1, r2) = tokio::join!(
+        app.put(&part_path)
+            .token(&p.alice.token)
+            .header(
+                "x-agentchat-part-sha256",
+                hex::encode(fixture.part_hashes[0]),
+            )
+            .body(fixture.parts[0].clone()),
+        app.put(&part_path)
+            .token(&p.alice.token)
+            .header(
+                "x-agentchat-part-sha256",
+                hex::encode(fixture.part_hashes[0]),
+            )
+            .body(fixture.parts[0].clone()),
+    );
+    r1.assert_no_content();
+    r2.assert_no_content();
+    assert_eq!(blob_files_on_disk(&fixture.id).await.len(), 1);
+
+    // Late conflicting PUT returns 409 and cannot overwrite the winning object.
+    let mut conflicting = fixture.parts[0].clone();
+    conflicting[0] ^= 0xAA;
+    let conflicting_sha: [u8; 32] = Sha256::digest(&conflicting).into();
+    app.put(&part_path)
+        .token(&p.alice.token)
+        .header("x-agentchat-part-sha256", hex::encode(conflicting_sha))
+        .body(conflicting)
+        .await
+        .assert_conflict();
+    assert_eq!(blob_files_on_disk(&fixture.id).await.len(), 1);
+
+    app.post(format!("/api/v1/blobs/{}/complete", fixture.id))
+        .token(&p.alice.token)
+        .await
+        .assert_ok()
+        .assert_json_path("complete", true);
+
+    let tok = fixture.fetch_token_b64();
+    let (status, _, ct) = fetch_part_bytes(&app, &p.bob, &fixture.id, 0, &tok).await;
+    assert_eq!(status, StatusCode::OK);
+    let pt = open_blob_part(&fixture.keys, &fixture.layout, 0, &ct).unwrap();
+    assert_eq!(&pt[..plain.len()], plain.as_slice());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_blob_deletions_tombstone_retries_via_mailbox_prune_after_storage_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let blob_root = tmp_dir.path().to_path_buf();
+
+    let app = app::testing::configure()
+        .with_env("AGENTCHAT_BLOB_DIR", blob_root.to_str().unwrap())
+        .create();
+    app.boot().await.unwrap();
+
+    app.scope(async || {
+        let p = pair(&app).await;
+        let fixture = SealedBlobFixture::build(b"tombstone retry payload".to_vec(), 256, 105);
+        fixture
+            .upload_all(&app, &p.alice, &p.grant, &[], true)
+            .await;
+
+        let files_before = blob_files_on_disk(&fixture.id).await;
+        assert_eq!(files_before.len(), 1);
+        let blob_subdir = blob_root.join(blob_dir(fixture.id.as_str()));
+        assert!(blob_subdir.is_dir());
+
+        // Simulate transient storage deletion failure by removing write permission on the
+        // blob's directory so `unlink` returns EACCES.
+        std::fs::set_permissions(&blob_subdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let tok = fixture.fetch_token_b64();
+        let ack_result = app
+            .post(format!("/api/v1/blobs/{}/ack", fixture.id))
+            .token(&p.bob.token)
+            .header("x-agentchat-blob-token", &tok)
+            .await;
+        ack_result.assert_no_content();
+
+        // DB row is deleted immediately (so recipient can no longer fetch), while a durable
+        // `blob_deletions` tombstone is retained with attempts = 1 because storage failed!
+        app.assert_database_empty("blobs").await;
+        app.assert_database_count("blob_deletions", 1).await;
+        app.assert_database_has(
+            "blob_deletions",
+            json!({ "public_id": fixture.id.as_str(), "attempts": 1 }),
+        )
+        .await;
+        app.get(format!("/api/v1/blobs/{}/parts/0", fixture.id))
+            .token(&p.bob.token)
+            .header("x-agentchat-blob-token", &tok)
+            .await
+            .assert_not_found();
+
+        // Running `mailbox:prune` while storage is still failing increments attempts and keeps
+        // the tombstone.
+        app.command("mailbox:prune").await.assert_successful();
+        app.assert_database_has(
+            "blob_deletions",
+            json!({ "public_id": fixture.id.as_str(), "attempts": 2 }),
+        )
+        .await;
+
+        // Restore storage permissions (simulating recovery) and run `mailbox:prune`.
+        std::fs::set_permissions(&blob_subdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.command("mailbox:prune").await.assert_successful();
+
+        // Tombstone and ciphertext object are now both confirmed deleted!
+        app.assert_database_empty("blob_deletions").await;
+        assert!(
+            blob_files_on_disk(&fixture.id).await.is_empty(),
+            "ciphertext object must be deleted after tombstone retry succeeds"
+        );
+        assert!(
+            !blob_subdir.exists(),
+            "blob directory must be removed after tombstone retry succeeds"
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn device_bound_one_to_one_grant_rejects_second_device_of_same_user_with_404(
+    app: Application,
+) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "alice-host", 110).await;
+    let bob_bound = enroll(&app, &bob_user, "bob-laptop", 111).await;
+    let bob_other = enroll(&app, &bob_user, "bob-desktop", 112).await;
+
+    let share = support::create_share(&app, &alice, support::ShareOptions::default(), 113).await;
+    let grant = redeem(&app, &bob_bound, &share).await;
+
+    // Bind `grant.grantee_device_id` to `bob_bound` via `POST /api/v1/grants/{grant}/connect`.
+    let mut r = rng(114);
+    let grantee_session = SharedSessionId::from_timestamp_and_random(now_ms(), random10(&mut r));
+    app.post(format!("/api/v1/grants/{grant}/connect"))
+        .token(&bob_bound.token)
+        .json(json!({
+            "grantee_shared_session": grantee_session,
+            "title": "Bob paired session",
+            "runs_in": "claude-code",
+            "answering_mode": AnsweringMode::SharedContextOnly,
+            "wakes_by_itself": false,
+        }))
+        .await
+        .assert_no_content();
+
+    let plain = b"device-bound 1:1 attachment payload".to_vec();
+    let fixture = SealedBlobFixture::build(plain.clone(), 256, 115);
+    fixture.upload_all(&app, &alice, &grant, &[], true).await;
+    let tok = fixture.fetch_token_b64();
+
+    // Bob's second device (same user, valid bearer + real fetch token!) gets uniform 404 on
+    // show, get_part, and ack, and 403 on create.
+    app.get(format!("/api/v1/blobs/{}", fixture.id))
+        .token(&bob_other.token)
+        .header("x-agentchat-blob-token", &tok)
+        .await
+        .assert_not_found();
+    app.get(format!("/api/v1/blobs/{}/parts/0", fixture.id))
+        .token(&bob_other.token)
+        .header("x-agentchat-blob-token", &tok)
+        .await
+        .assert_not_found();
+    app.post(format!("/api/v1/blobs/{}/ack", fixture.id))
+        .token(&bob_other.token)
+        .header("x-agentchat-blob-token", &tok)
+        .await
+        .assert_not_found();
+
+    let unauthorized_upload = SealedBlobFixture::build(b"from wrong device".to_vec(), 256, 116);
+    app.post("/api/v1/blobs")
+        .token(&bob_other.token)
+        .json(unauthorized_upload.create_payload(&grant, &[], true))
+        .await
+        .assert_forbidden();
+
+    // Bound device (`bob_bound`) fetches, decrypts, and acks cleanly!
+    let (status, _, ct) = fetch_part_bytes(&app, &bob_bound, &fixture.id, 0, &tok).await;
+    assert_eq!(status, StatusCode::OK);
+    let pt = open_blob_part(&fixture.keys, &fixture.layout, 0, &ct).unwrap();
+    assert_eq!(&pt[..plain.len()], plain.as_slice());
+
+    app.post(format!("/api/v1/blobs/{}/ack", fixture.id))
+        .token(&bob_bound.token)
+        .header("x-agentchat-blob-token", &tok)
+        .await
+        .assert_no_content();
+    app.assert_database_empty("blobs").await;
+    assert!(!blob_part_exists_on_disk(&fixture.id, 0).await);
+}
+
+#[laravel::test]
+async fn revoking_guest_uploader_anchor_grant_cleans_up_orphaned_group_blob(app: Application) {
+    let g = create_group_trio(&app).await;
+
+    // 1. Guest Bob uploads a group broadcast (recipients = Carol + Host via expect_host_ack).
+    let broadcast = SealedBlobFixture::build(b"guest broadcast before kick".to_vec(), 256, 120);
+    broadcast
+        .upload_all(&app, &g.bob, &g.grant_bob, &[], true)
+        .await;
+    let tok_broadcast = broadcast.fetch_token_b64();
+
+    // Carol acks, leaving ONLY `expect_host_ack = true` pending on `broadcast`.
+    app.post(format!("/api/v1/blobs/{}/ack", broadcast.id))
+        .token(&g.carol.token)
+        .header("x-agentchat-blob-token", &tok_broadcast)
+        .await
+        .assert_no_content();
+    assert!(blob_part_exists_on_disk(&broadcast.id, 0).await);
+
+    // 2. Guest Bob ALSO uploads a host-only group DM (`recipient_grants = [grant_bob]` ->
+    //    `blob_recipients` is empty, only `expect_host_ack = true`).
+    let host_dm = SealedBlobFixture::build(b"guest dm to host before kick".to_vec(), 256, 121);
+    host_dm
+        .upload_all(
+            &app,
+            &g.bob,
+            &g.grant_bob,
+            std::slice::from_ref(&g.grant_bob),
+            true,
+        )
+        .await;
+    let tok_dm = host_dm.fetch_token_b64();
+    assert!(blob_part_exists_on_disk(&host_dm.id, 0).await);
+
+    // Revoke Bob's anchor grant (`DELETE /api/v1/grants/{grant_bob}`).
+    app.delete(format!("/api/v1/grants/{}", g.grant_bob))
+        .token(&g.host.token)
+        .await
+        .assert_no_content();
+
+    // Both orphaned group blobs must be IMMEDIATELY deleted from DB AND storage!
+    assert!(
+        !blob_part_exists_on_disk(&broadcast.id, 0).await,
+        "broadcast with only expect_host_ack left must be deleted when guest uploader grant is revoked"
+    );
+    assert!(
+        !blob_part_exists_on_disk(&host_dm.id, 0).await,
+        "host-only guest group DM must be deleted when guest uploader grant is revoked"
+    );
+    app.assert_database_empty("blobs").await;
+    app.assert_database_empty("blob_parts").await;
+    app.assert_database_empty("blob_recipients").await;
+    app.assert_database_empty("blob_deletions").await;
+
+    // Host gets uniform 404 on both.
+    app.get(format!("/api/v1/blobs/{}/parts/0", broadcast.id))
+        .token(&g.host.token)
+        .header("x-agentchat-blob-token", &tok_broadcast)
+        .await
+        .assert_not_found();
+    app.get(format!("/api/v1/blobs/{}/parts/0", host_dm.id))
+        .token(&g.host.token)
+        .header("x-agentchat-blob-token", &tok_dm)
+        .await
+        .assert_not_found();
+}
+
+#[laravel::test]
+async fn delete_on_ack_false_in_request_still_hard_deletes_on_ack(app: Application) {
+    let p = pair(&app).await;
+
+    // Case 1: Explicit `"delete_on_ack": false`.
+    let b1 = SealedBlobFixture::build(b"explicit false delete_on_ack".to_vec(), 256, 130);
+    b1.upload_all(&app, &p.alice, &p.grant, &[], false).await;
+    let tok1 = b1.fetch_token_b64();
+    app.post(format!("/api/v1/blobs/{}/ack", b1.id))
+        .token(&p.bob.token)
+        .header("x-agentchat-blob-token", &tok1)
+        .await
+        .assert_no_content();
+    assert!(!blob_part_exists_on_disk(&b1.id, 0).await);
+    app.assert_database_empty("blobs").await;
+    app.assert_database_empty("blob_deletions").await;
+
+    // Case 2: Omitted `delete_on_ack` field in JSON (deserializes as `false` via serde default).
+    let b2 = SealedBlobFixture::build(b"omitted delete_on_ack".to_vec(), 256, 131);
+    app.post("/api/v1/blobs")
+        .token(&p.alice.token)
+        .json(json!({
+            "id": b2.id,
+            "grant": p.grant,
+            "fetch_verifier": B64(b2.keys.fetch_verifier.to_vec()),
+            "sealed_bytes": b2.sealed_bytes,
+            "part_bytes": b2.part_bytes,
+            "sealed_sha256": B64(b2.sealed_sha256.to_vec()),
+        }))
+        .await
+        .assert_created();
+    app.put(format!("/api/v1/blobs/{}/parts/0", b2.id))
+        .token(&p.alice.token)
+        .header("x-agentchat-part-sha256", hex::encode(b2.part_hashes[0]))
+        .body(b2.parts[0].clone())
+        .await
+        .assert_no_content();
+    app.post(format!("/api/v1/blobs/{}/complete", b2.id))
+        .token(&p.alice.token)
+        .await
+        .assert_ok();
+
+    let tok2 = b2.fetch_token_b64();
+    app.post(format!("/api/v1/blobs/{}/ack", b2.id))
+        .token(&p.bob.token)
+        .header("x-agentchat-blob-token", &tok2)
+        .await
+        .assert_no_content();
+    assert!(!blob_part_exists_on_disk(&b2.id, 0).await);
+    app.assert_database_empty("blobs").await;
+    app.assert_database_empty("blob_deletions").await;
+}
+
+#[laravel::test]
+async fn group_create_prunes_revoked_recipient_grants_and_succeeds_for_active_members(
+    app: Application,
+) {
+    let g = create_group_trio(&app).await;
+
+    // Revoke Carol concurrently before Host uploads.
+    app.delete(format!("/api/v1/grants/{}", g.grant_carol))
+        .token(&g.host.token)
+        .await
+        .assert_no_content();
+
+    // 1. Host sends `recipient_grants: [grant_bob, grant_carol]` -> Carol is pruned, succeeds for Bob!
+    let b1 = SealedBlobFixture::build(b"resilient cohort upload 1".to_vec(), 256, 140);
+    b1.upload_all(
+        &app,
+        &g.host,
+        &g.grant_bob,
+        &[g.grant_bob.clone(), g.grant_carol.clone()],
+        true,
+    )
+    .await;
+    let tok1 = b1.fetch_token_b64();
+
+    // Carol gets 404; Bob's single ack hard-deletes immediately (proving Carol wasn't registered).
+    app.get(format!("/api/v1/blobs/{}/parts/0", b1.id))
+        .token(&g.carol.token)
+        .header("x-agentchat-blob-token", &tok1)
+        .await
+        .assert_not_found();
+    app.post(format!("/api/v1/blobs/{}/ack", b1.id))
+        .token(&g.bob.token)
+        .header("x-agentchat-blob-token", &tok1)
+        .await
+        .assert_no_content();
+    assert!(!blob_part_exists_on_disk(&b1.id, 0).await);
+    app.assert_database_empty("blobs").await;
+
+    // 2. Even if the host's anchor `grant` was the revoked `grant_carol`, re-anchoring onto
+    //    surviving `grant_bob` succeeds!
+    let b2 = SealedBlobFixture::build(b"resilient cohort re-anchor".to_vec(), 256, 141);
+    b2.upload_all(
+        &app,
+        &g.host,
+        &g.grant_carol,
+        &[g.grant_carol.clone(), g.grant_bob.clone()],
+        true,
+    )
+    .await;
+    let tok2 = b2.fetch_token_b64();
+    app.post(format!("/api/v1/blobs/{}/ack", b2.id))
+        .token(&g.bob.token)
+        .header("x-agentchat-blob-token", &tok2)
+        .await
+        .assert_no_content();
+    assert!(!blob_part_exists_on_disk(&b2.id, 0).await);
+    app.assert_database_empty("blobs").await;
+
+    // 3. If ZERO active recipients remain after pruning (`recipient_grants: [grant_carol]`), reject with 422.
+    let b3 = SealedBlobFixture::build(b"no active recipients".to_vec(), 256, 142);
+    app.post("/api/v1/blobs")
+        .token(&g.host.token)
+        .json(b3.create_payload(&g.grant_bob, std::slice::from_ref(&g.grant_carol), true))
+        .await
+        .assert_unprocessable();
+
+    // 4. A foreign grant from another session in `recipient_grants` is still rejected with 403!
+    let other_share =
+        support::create_share(&app, &g.host, support::ShareOptions::default(), 143).await;
+    let foreign_grant = redeem(&app, &g.bob, &other_share).await;
+    let b4 = SealedBlobFixture::build(b"foreign grant attempt".to_vec(), 256, 144);
+    app.post("/api/v1/blobs")
+        .token(&g.host.token)
+        .json(b4.create_payload(&g.grant_bob, &[g.grant_bob.clone(), foreign_grant], true))
+        .await
+        .assert_forbidden();
 }
