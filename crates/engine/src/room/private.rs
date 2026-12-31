@@ -848,8 +848,14 @@ impl Engine {
             } else {
                 let recipient_grants = if room.is_host || target.host {
                     vec![route.grant.clone()]
+                } else if let Some(ref tg) = target.member_grant {
+                    vec![tg.clone()]
                 } else {
-                    Vec::new()
+                    // Guest-to-guest private send (Astra P1-2 / Opus P2-4): pass the uploader's
+                    // host-grant so the server registers ONLY the host (`expect_host_ack = true`,
+                    // zero bystanders!). The host hub downloads & acks this hop and re-uploads
+                    // strictly for `target.grant` before relaying.
+                    vec![route.grant.clone()]
                 };
                 let job = PendingUploadJob {
                     task: task.clone(),
@@ -1539,20 +1545,62 @@ impl Engine {
             .maybe_bridge_local_room_task(target.local_pair, &hub_task, &send_grant, true)
             .await;
         body.task = wire_task.clone();
-        if !req.attachments.is_empty()
-            && let BodyKind::Request(r) = &mut body.kind
-        {
-            r.attachments = req.attachments.clone();
-        }
 
-        let relay_delivery = (!req.attachments.is_empty()).then_some(delivery);
+        // Astra P1-2 / Opus P2-4: re-seal & re-upload private guest-to-guest attachments strictly
+        // for `target.grant` (and ack sender's host-targeted blob) so ZERO bystanders are ever
+        // registered in `blob_recipients`.
+        let (relayed_cleared, relay_delivery) = if !req.attachments.is_empty() {
+            match self
+                .relay_private_attachments_to_member(
+                    &req.attachments,
+                    sender.local_pair,
+                    &send_grant,
+                    target.local_pair,
+                )
+                .await
+            {
+                Ok(Some((new_refs, new_cleared))) => {
+                    if let BodyKind::Request(r) = &mut body.kind {
+                        r.attachments = new_refs;
+                    }
+                    (new_cleared, None)
+                }
+                Ok(None) => {
+                    if let BodyKind::Request(r) = &mut body.kind {
+                        r.attachments = req.attachments.clone();
+                    }
+                    (Vec::new(), Some(delivery))
+                }
+                Err(EngineError::Forbidden(_) | EngineError::Invalid(_)) => {
+                    if target.local_pair {
+                        self.remove_local_task_bridge(&wire_task).await;
+                    }
+                    let closed = self.state().mark_relay_terminal(
+                        &hub_task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                    );
+                    if let Some(bridge) = closed {
+                        self.settle_closed_relay(&bridge).await;
+                    }
+                    return true;
+                }
+                Err(_) => {
+                    // Transient blob store error: keep relay bridge open and retry on next delivery!
+                    return false;
+                }
+            }
+        } else {
+            (Vec::new(), None)
+        };
+
         let reason = match self
             .send_body_with_attachments(
                 &target_device,
                 &send_grant,
                 body,
                 false,
-                &[],
+                &relayed_cleared,
                 relay_delivery,
             )
             .await

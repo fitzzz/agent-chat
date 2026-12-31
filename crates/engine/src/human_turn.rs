@@ -426,13 +426,25 @@ impl Engine {
                 st.turn_origins.get(endpoint),
                 Some(EndpointTurnOrigin::Human(l)) if l.expires_at > now
             );
+            let mut cleared_peer_influenced = false;
             if !already_human {
                 if from_us && (first || new_prompt) {
                     st.enter_peer_turn(endpoint, now);
                 } else if new_prompt && !from_us && class != PromptClass::MachineNotification {
                     st.enter_human_turn(endpoint, human());
+                    if class == PromptClass::Human {
+                        cleared_peer_influenced = st.peer_influenced_endpoints.remove(endpoint);
+                    }
                 }
+            } else if new_prompt && !from_us && class == PromptClass::Human {
+                cleared_peer_influenced = st.peer_influenced_endpoints.remove(endpoint);
             }
+            self.renew_human_turn(&mut st, endpoint, now, busy_tool.then_some(harness));
+            drop(st);
+            if cleared_peer_influenced {
+                self.spawn_persist_peer_influenced();
+            }
+            return false;
         }
         self.renew_human_turn(&mut st, endpoint, now, busy_tool.then_some(harness));
         false

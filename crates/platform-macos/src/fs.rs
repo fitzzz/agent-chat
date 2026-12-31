@@ -119,6 +119,18 @@ impl PrivateFs for MacosPrivateFs {
                 path.display()
             )));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(lmeta) = std::fs::symlink_metadata(path)
+                && (lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino())
+            {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} changed concurrently during open",
+                    path.display()
+                )));
+            }
+        }
         if let Ok(canon) = std::fs::canonicalize(path)
             && is_pseudo_fs(&canon)
         {
@@ -206,6 +218,38 @@ impl PrivateFs for MacosPrivateFs {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io("remove", path, &e)),
+        }
+    }
+
+    fn opened_file_identity(
+        &self,
+        file: &File,
+    ) -> (Option<std::path::PathBuf>, Option<(u64, u64)>) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let dev_ino = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+            (None, dev_ino)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            (None, None)
+        }
+    }
+
+    fn path_file_identity(&self, path: &Path) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
         }
     }
 

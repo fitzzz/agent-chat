@@ -2063,6 +2063,7 @@ impl Engine {
                 }
                 if let Some(turn) = cooling {
                     self.save_confined_turn(&turn).await;
+                    self.mark_peer_influenced(&turn.endpoint);
                 }
                 let _ = self
                     .inner

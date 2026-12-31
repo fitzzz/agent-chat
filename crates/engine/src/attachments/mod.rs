@@ -32,8 +32,23 @@ use crate::engine::{Caller, Engine, EngineError};
 /// `SecretStore` key persisting the local human's outbound attachment policy setting.
 pub const ATTACHMENT_POLICY_SECRET_KEY: &str = "agentchat/attachment-policy";
 
-/// Upper bound (8 MiB) on full-file UTF-8 validation & line-count scanning for text attachments.
-pub(crate) const TEXT_UTF8_SCAN_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Strips the Windows verbatim drive prefix (`\\?\`) ONLY when immediately followed by an ASCII
+/// drive letter and `:\` (e.g. `\\?\C:\Users\Alice\photo.png` -> `C:\Users\Alice\photo.png`).
+/// NEVER strips `\\?\UNC\...`, `\\.\...`, or `\\server\share\...` (Opus P0-4 / Neon P0-1).
+#[must_use]
+pub fn strip_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return rest;
+        }
+    }
+    path
+}
 
 /// Static notice appended to text for legacy group members lacking `CAP_ATTACHMENTS_V1`.
 #[must_use]
@@ -56,12 +71,14 @@ pub(crate) fn append_legacy_omitted_notice(text: &str, count: usize) -> String {
 }
 
 /// Canonicalizes a materialized view path when it exists on the real OS filesystem, falling back
-/// cleanly to the virtual path for in-memory `MemVault` test doubles.
+/// cleanly to the virtual path for in-memory `MemVault` test doubles. Strips Windows verbatim
+/// drive prefixes (`\\?\C:\...` -> `C:\...`) while preserving `\\?\UNC\` / `\\.\` rejection.
 pub(crate) fn canonicalize_view_path(path: &Path) -> String {
-    std::fs::canonicalize(path)
+    let raw = std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    strip_windows_verbatim_drive(&raw).to_string()
 }
 
 impl Engine {
@@ -204,6 +221,12 @@ impl Engine {
                 "attachment was rejected by receiver verification and cannot be read".to_string(),
             ));
         }
+        if initial.outbound && !initial.local_loopback {
+            return Err(EngineError::Invalid(
+                "Sent attachments are not cached locally after upload; open the original source file instead."
+                    .to_string(),
+            ));
+        }
 
         let entry = if initial.state == AttachmentState::Ready {
             initial
@@ -290,14 +313,13 @@ impl Engine {
                 (None, None, true, Some(canonical))
             };
 
-        // Arm `peer_widening_fences` and update `last_peer_content_at` whenever an MCP shim reads
-        // any received attachment so same-turn re-attachment is blocked until `UserPromptSubmit`.
-        if caller.kind == ClientKind::McpShim
-            && !entry.outbound
+        // Arm `peer_widening_fences` and persistent `peer_influenced_endpoints` whenever ANY
+        // endpoint-bound caller reads a received attachment (NOT only `McpShim`, Opus P0-1) so
+        // outbound attachments stay blocked until a verified human prompt arrives.
+        if !entry.outbound
             && let Some(ep) = caller.endpoint.as_ref()
         {
             self.arm_peer_widening_fence(ep);
-            self.state().last_peer_content_at.insert(ep.clone(), now);
         }
 
         Ok(ReadAttachmentResult {
@@ -325,11 +347,19 @@ impl Engine {
             ));
         }
         let st = self.state();
+        // Opus P2-9: when called by a non-TTY endpoint-bound CLI, restrict listing to that
+        // session's own attachments so an agent cannot enumerate other sessions' metadata.
+        let endpoint_filter = if !caller.tty {
+            caller.endpoint.as_ref()
+        } else {
+            None
+        };
         let mut items: Vec<_> = st
             .attachments_index
             .entries
             .values()
             .filter(|e| e.outbound == params.sent)
+            .filter(|e| endpoint_filter.is_none_or(|ep| e.endpoint.as_ref() == Some(ep)))
             .filter(|e| params.ticket.as_ref().is_none_or(|tk| &e.ticket == tk))
             .map(index::StoredAttachment::to_list_entry)
             .collect();
@@ -348,6 +378,15 @@ impl Engine {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
                 "attachments.open requires a local human surface".to_string(),
+            ));
+        }
+        if let Some(existing) = self.state().attachments_index.entries.get(&params.id)
+            && existing.outbound
+            && !existing.local_loopback
+        {
+            return Err(EngineError::Invalid(
+                "Sent attachments are not cached locally after upload; open the original source file instead."
+                    .to_string(),
             ));
         }
         let entry = self.fetch_and_verify_attachment(&params.id).await?;
@@ -410,6 +449,15 @@ impl Engine {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
                 "attachments.export requires a local human surface".to_string(),
+            ));
+        }
+        if let Some(existing) = self.state().attachments_index.entries.get(&params.id)
+            && existing.outbound
+            && !existing.local_loopback
+        {
+            return Err(EngineError::Invalid(
+                "Sent attachments are not cached locally after upload; open the original source file instead."
+                    .to_string(),
             ));
         }
         let entry = self.fetch_and_verify_attachment(&params.id).await?;

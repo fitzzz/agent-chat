@@ -40,6 +40,28 @@ fn severe(card: &ApprovalCard) -> bool {
     !card.from_verified || card.risk_chips.iter().any(|c| c.severe)
 }
 
+fn attachment_summary(card: &ApprovalCard) -> Option<String> {
+    let n = card.attachments.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        let name = copy::truncate_chars(&card.attachments[0].name.replace('\n', " "), 60);
+        Some(format!("1 file ({name})"))
+    } else {
+        Some(format!("{n} files"))
+    }
+}
+
+fn notification_body(card: &ApprovalCard) -> String {
+    let text = excerpt(&card.text);
+    match (text.trim().is_empty(), attachment_summary(card)) {
+        (true, Some(summary)) => summary,
+        (false, Some(summary)) => copy::truncate_chars(&format!("{text} ({summary})"), BODY_CHARS),
+        (_, None) => text,
+    }
+}
+
 fn notification(card: &ApprovalCard) -> Notification {
     let mut actions = vec![NotificationAction {
         id: ACTION_REVIEW.to_string(),
@@ -66,7 +88,7 @@ fn notification(card: &ApprovalCard) -> Notification {
     Notification {
         key: card.hold.to_string(),
         title: copy::notification_title(&card.from_display, card.intent),
-        body: excerpt(&card.text),
+        body: notification_body(card),
         urgent: severe(card),
         actions,
     }
@@ -138,5 +160,80 @@ impl AlertTracker {
             ACTION_REVIEW | "default" => Some(MenuTarget::Review(Box::new(card.clone()))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentchat_policy::HoldReason;
+    use agentchat_protocol::{AttachmentKind, HoldId, Intent, Timestamp};
+    use agentchat_viewmodel::AttachmentSummaryView;
+
+    use super::*;
+
+    fn sample_card(text: &str, attachments: Vec<AttachmentSummaryView>) -> ApprovalCard {
+        ApprovalCard {
+            hold: HoldId::from_timestamp_and_random(1_700_000_000_000, [1; 10]),
+            from_display: "Alice".into(),
+            from_verified: true,
+            peer_device: None,
+            session_title: "Work".into(),
+            intent: Intent::Ask,
+            why_held: HoldReason::AskMeFirstMode,
+            text: text.into(),
+            risk_chips: Vec::new(),
+            attachments,
+            choices: Vec::new(),
+            action_request: None,
+            draft: None,
+            received_at: Timestamp(1_700_000_000_000),
+        }
+    }
+
+    #[test]
+    fn attachment_only_held_notification_includes_attachment_summary() {
+        let one = sample_card(
+            "",
+            vec![AttachmentSummaryView {
+                id: "at_01J00000000000000000000001".into(),
+                name: "mockup.png".into(),
+                kind: AttachmentKind::Image,
+                mime: "image/png".into(),
+                size_bytes: 2048,
+                dims: Some((800, 600)),
+                caption: None,
+                chips: Vec::new(),
+            }],
+        );
+        let n1 = notification(&one);
+        assert_eq!(n1.body, "1 file (mockup.png)");
+
+        let two = sample_card(
+            "",
+            vec![
+                AttachmentSummaryView {
+                    id: "at_01J00000000000000000000001".into(),
+                    name: "a.png".into(),
+                    kind: AttachmentKind::Image,
+                    mime: "image/png".into(),
+                    size_bytes: 100,
+                    dims: Some((10, 10)),
+                    caption: None,
+                    chips: Vec::new(),
+                },
+                AttachmentSummaryView {
+                    id: "at_01J00000000000000000000002".into(),
+                    name: "b.pdf".into(),
+                    kind: AttachmentKind::Pdf,
+                    mime: "application/pdf".into(),
+                    size_bytes: 200,
+                    dims: None,
+                    caption: None,
+                    chips: Vec::new(),
+                },
+            ],
+        );
+        let n2 = notification(&two);
+        assert_eq!(n2.body, "2 files");
     }
 }

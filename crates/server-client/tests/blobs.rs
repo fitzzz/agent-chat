@@ -324,17 +324,22 @@ async fn http_blob_store_full_roundtrip_and_error_mappings() {
     blobs.delete(&blob2).await.unwrap();
     assert_eq!(blobs.delete(&blob2).await.unwrap_err(), BlobError::NotFound);
 
-    // 4. Verify exact HTTP status mappings: 413, 429, 401, 403, 503.
+    // 4. Verify exact HTTP status mappings: 413, 429, 401, 403, 501, and transient 503.
     for (http_status, expected) in [
         (StatusCode::PAYLOAD_TOO_LARGE, BlobError::TooLarge),
         (StatusCode::TOO_MANY_REQUESTS, BlobError::Quota),
         (StatusCode::UNAUTHORIZED, BlobError::Unauthorized),
         (StatusCode::FORBIDDEN, BlobError::Unauthorized),
-        (StatusCode::SERVICE_UNAVAILABLE, BlobError::Unsupported),
+        (StatusCode::NOT_IMPLEMENTED, BlobError::Unsupported),
     ] {
         *mock.forced_status.lock().unwrap() = Some(http_status);
         assert_eq!(blobs.create(&req2).await.unwrap_err(), expected);
     }
+    *mock.forced_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+    assert!(matches!(
+        blobs.create(&req2).await.unwrap_err(),
+        BlobError::Network(ref m) if m.contains("503")
+    ));
     *mock.forced_status.lock().unwrap() = None;
 
     // 5. Timestamp sanity on server info update after reconfigure.

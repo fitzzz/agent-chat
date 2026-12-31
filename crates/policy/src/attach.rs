@@ -7,7 +7,7 @@
 
 use core::fmt;
 
-use agentchat_crypto::{BlobLayout, expected_sealed_len, padded_len};
+use agentchat_crypto::{BlobLayout, blob_part_count, expected_sealed_len, padded_len};
 use agentchat_protocol::{
     ActionPolicy, AttachmentId, AttachmentKind, AttachmentOutboundPolicy, AttachmentRef,
     EnvelopeId, ReasonCode, RepoPolicy, Timestamp,
@@ -24,11 +24,14 @@ use crate::{
     sanitize_header_token,
 };
 
-/// Maximum length of a sanitized [`SafeFileName`] in Unicode scalar values.
+/// Maximum length of a sanitized [`SafeFileName`] in UTF-8 bytes (and Unicode scalar values).
 pub const SAFE_FILE_NAME_MAX_CHARS: usize = 80;
 
-/// Maximum length of an attachment caption in Unicode scalar values.
+/// Maximum length of an attachment caption in UTF-8 bytes (and Unicode scalar values).
 pub const MAX_ATTACHMENT_CAPTION_CHARS: usize = 200;
+
+/// Maximum encrypted parts allowed per attachment blob (matches server `BLOB_MAX_PARTS`, Opus P1-2).
+pub const MAX_BLOB_PARTS: u32 = 1_024;
 
 /// Exact plain-English agent-facing error for raw archives (Fitz Override `T-167`).
 pub const ARCHIVE_BLOCKED_MESSAGE: &str = "Archive files (.zip, .tar, .tar.gz, .7z, .rar) are not allowed due to security issues. Send the individual files directly instead (up to 32 files per message).";
@@ -63,6 +66,10 @@ pub const FILE_TOO_LARGE_MESSAGE: &str = "File exceeds the maximum attachment si
 pub const IMAGE_DIMS_EXCEEDED_MESSAGE: &str =
     "Image dimensions exceed the safety limit (16,384 px max side or 64 megapixels).";
 
+/// Plain-English error when an image's header dimensions cannot be parsed.
+pub const IMAGE_DIMS_UNREADABLE_MESSAGE: &str =
+    "Image dimensions could not be verified from the file header.";
+
 /// Plain-English error when a path hits an immutable secret or Agent Chat path fence.
 pub const DENIED_PATH_MESSAGE: &str = "That file path is protected by Agent Chat's secret or self-protection fences and cannot be attached.";
 
@@ -74,6 +81,17 @@ const RESERVED_WINDOWS_STEMS: &[&str] = &[
     "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
     "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 fn is_safe_filename_char(ch: char) -> bool {
     if ch.is_ascii() {
@@ -175,26 +193,23 @@ impl SafeFileName {
             trimmed.to_string()
         };
 
-        // Cap at SAFE_FILE_NAME_MAX_CHARS while preserving a short extension if present.
-        let total_chars = owned.chars().count();
-        if total_chars <= SAFE_FILE_NAME_MAX_CHARS {
+        // Cap at SAFE_FILE_NAME_MAX_CHARS UTF-8 bytes (Opus P2-3) while preserving a short
+        // extension if present so multibyte CJK/emoji names never exceed wire byte limits.
+        if owned.len() <= SAFE_FILE_NAME_MAX_CHARS {
             return owned;
         }
-        if let Some((base, ext)) = owned.rsplit_once('.') {
-            let ext_chars = ext.chars().count();
-            if !ext.is_empty() && ext_chars <= 12 && ext_chars + 2 < SAFE_FILE_NAME_MAX_CHARS {
-                let keep = SAFE_FILE_NAME_MAX_CHARS - ext_chars - 1;
-                let prefix: String = base.chars().take(keep).collect();
-                let prefix = prefix.trim_end_matches(['.', ' ']);
-                if !prefix.is_empty() {
-                    return format!("{prefix}.{ext}");
-                }
+        if let Some((base, ext)) = owned.rsplit_once('.')
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext.len() + 2 < SAFE_FILE_NAME_MAX_CHARS
+        {
+            let keep_bytes = SAFE_FILE_NAME_MAX_CHARS - ext.len() - 1;
+            let prefix = truncate_utf8_bytes(base, keep_bytes).trim_end_matches(['.', ' ']);
+            if !prefix.is_empty() {
+                return format!("{prefix}.{ext}");
             }
         }
-        owned
-            .chars()
-            .take(SAFE_FILE_NAME_MAX_CHARS)
-            .collect::<String>()
+        truncate_utf8_bytes(&owned, SAFE_FILE_NAME_MAX_CHARS)
             .trim_end_matches(['.', ' '])
             .to_string()
     }
@@ -263,6 +278,7 @@ pub struct AttachFacts {
     pub in_confined_turn: bool,
     pub in_tainted_turn: bool,
     pub peer_widening_fence_armed: bool,
+    pub peer_influenced_since_human_prompt: bool,
     pub has_active_delegated_turn: bool,
     pub is_group_room_turn: bool,
     pub turn_origin: Option<PeerOrigin>,
@@ -310,6 +326,7 @@ pub fn attach_scope(facts: &AttachFacts) -> AttachScope {
                 || facts.in_confined_turn
                 || facts.in_tainted_turn
                 || facts.peer_widening_fence_armed
+                || facts.peer_influenced_since_human_prompt
             {
                 AttachScope::None
             } else {
@@ -323,6 +340,7 @@ pub fn attach_scope(facts: &AttachFacts) -> AttachScope {
             let peer_influenced = facts.in_confined_turn
                 || facts.in_tainted_turn
                 || facts.peer_widening_fence_armed
+                || facts.peer_influenced_since_human_prompt
                 || facts.has_active_delegated_turn;
             if !peer_influenced {
                 return match facts.guard {
@@ -553,19 +571,31 @@ pub fn clear_outbound_attachment(input: &OutboundAttachmentInput<'_>) -> AttachV
     }
 
     if input.sniffed.kind == AttachmentKind::Image {
-        let dims_ok = input.dims.is_some_and(|(w, h)| {
-            w > 0
-                && h > 0
-                && w <= input.limits.attach_image_max_dim
-                && h <= input.limits.attach_image_max_dim
-                && u64::from(w).saturating_mul(u64::from(h)) <= input.limits.attach_image_max_pixels
-        });
-        if !dims_ok {
-            return AttachVerdict::Block {
-                code: ReasonCode::TooLarge,
-                note: "attach:image_dims_exceeded",
-                message: IMAGE_DIMS_EXCEEDED_MESSAGE,
-            };
+        let dims_required = !matches!(input.sniffed.view_ext.as_str(), "heic" | "avif");
+        match input.dims {
+            Some((w, h)) => {
+                let dims_ok = w > 0
+                    && h > 0
+                    && w <= input.limits.attach_image_max_dim
+                    && h <= input.limits.attach_image_max_dim
+                    && u64::from(w).saturating_mul(u64::from(h))
+                        <= input.limits.attach_image_max_pixels;
+                if !dims_ok {
+                    return AttachVerdict::Block {
+                        code: ReasonCode::TooLarge,
+                        note: "attach:image_dims_exceeded",
+                        message: IMAGE_DIMS_EXCEEDED_MESSAGE,
+                    };
+                }
+            }
+            None if dims_required => {
+                return AttachVerdict::Block {
+                    code: ReasonCode::PolicyDenied,
+                    note: "attach:image_dims_unreadable",
+                    message: IMAGE_DIMS_UNREADABLE_MESSAGE,
+                };
+            }
+            None => {}
         }
     }
 
@@ -576,12 +606,8 @@ pub fn clear_outbound_attachment(input: &OutboundAttachmentInput<'_>) -> AttachV
         if trimmed.is_empty() {
             None
         } else {
-            Some(
-                trimmed
-                    .chars()
-                    .take(MAX_ATTACHMENT_CAPTION_CHARS)
-                    .collect::<String>(),
-            )
+            let truncated = truncate_utf8_bytes(trimmed, MAX_ATTACHMENT_CAPTION_CHARS).trim();
+            (!truncated.is_empty()).then(|| truncated.to_string())
         }
     });
     let chips = risk_chips(core::iter::once(name.as_str()).chain(caption.as_deref()));
@@ -649,7 +675,8 @@ pub(crate) fn validate_inbound_attachments(
             padded_size: att.padded_size,
             part_size: att.part_size,
         };
-        if expected_sealed_len(&layout).is_none() {
+        let parts = blob_part_count(&layout);
+        if parts == 0 || parts > MAX_BLOB_PARTS || expected_sealed_len(&layout).is_none() {
             return Err((ReasonCode::PolicyDenied, "g7:attachment_layout_overflow"));
         }
         if att.sha256.as_bytes().len() != 32 || att.sealed_sha256.as_bytes().len() != 32 {
@@ -836,6 +863,57 @@ pub fn is_attachment_view_path(path: &str) -> bool {
     ViewExt::parse_ext(ext).is_some()
 }
 
+/// Extracts the 16-lowercase-hex endpoint hash from a strict [`is_attachment_view_path`] path.
+#[must_use]
+pub fn attachment_view_endpoint_hash(path: &str) -> Option<String> {
+    if !is_attachment_view_path(path) {
+        return None;
+    }
+    let unified = path.replace('\\', "/");
+    let comps: Vec<&str> = unified
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if comps.len() < 5 {
+        return None;
+    }
+    let tail = &comps[comps.len() - 5..];
+    Some(tail[2].to_ascii_lowercase())
+}
+
+/// `true` when `path` references the `attachments/view` directory tree (including via `..`
+/// traversal, directory-level `Grep`/`Glob` targets, or mixed Windows/POSIX separators and
+/// case-insensitive segments — Neon P1-1 / Opus P2-5).
+#[must_use]
+pub fn path_touches_attachment_views(path: &str) -> bool {
+    if is_attachment_view_path(path) {
+        return true;
+    }
+    let unified = path.replace('\\', "/");
+    let raw_comps: Vec<&str> = unified
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if raw_comps
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("attachments") && w[1].eq_ignore_ascii_case("view"))
+    {
+        return true;
+    }
+    let mut resolved: Vec<&str> = Vec::with_capacity(raw_comps.len());
+    for seg in raw_comps {
+        if seg == ".." {
+            resolved.pop();
+        } else {
+            resolved.push(seg);
+        }
+    }
+    resolved
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("attachments") && w[1].eq_ignore_ascii_case("view"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,6 +929,7 @@ mod tests {
             in_confined_turn: false,
             in_tainted_turn: false,
             peer_widening_fence_armed: false,
+            peer_influenced_since_human_prompt: false,
             has_active_delegated_turn: false,
             is_group_room_turn: false,
             turn_origin: None,
@@ -918,6 +997,7 @@ mod tests {
                 in_confined_turn: (next() % 2) == 0,
                 in_tainted_turn: (next() % 3) == 0,
                 peer_widening_fence_armed: (next() % 2) == 0,
+                peer_influenced_since_human_prompt: (next() % 2) == 0,
                 has_active_delegated_turn: (next() % 4) == 0,
                 is_group_room_turn: (next() % 3) == 0,
                 turn_origin: origins[next() % origins.len()],
@@ -951,6 +1031,7 @@ mod tests {
                 let peer_influenced = facts.in_confined_turn
                     || facts.in_tainted_turn
                     || facts.peer_widening_fence_armed
+                    || facts.peer_influenced_since_human_prompt
                     || facts.has_active_delegated_turn;
                 if peer_influenced {
                     // Never UserFiles in any peer-influenced turn!
@@ -1092,12 +1173,52 @@ mod tests {
             } if message == ARCHIVE_BLOCKED_MESSAGE
         ));
 
-        // Office .docx -> Cleared!
-        let docx_sniff = agentchat_scanner::sniff_bytes(
-            b"PK\x03\x04\x14\x00....[Content_Types].xml...word/document.xml",
-            "docx",
-            false,
-        );
+        // Office .docx (real ZIP with Central Directory) -> Cleared!
+        let docx_bytes = {
+            let entries: &[(&str, &[u8])] = &[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("_rels/.rels", b"<Relationships/>"),
+                ("word/document.xml", b"<w:document/>"),
+            ];
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for &(name, data) in entries {
+                let off = out.len() as u32;
+                let nb = name.as_bytes();
+                let sz = data.len() as u32;
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&[0u8; 12]);
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+                central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&[0u8; 12]);
+                central.extend_from_slice(&sz.to_le_bytes());
+                central.extend_from_slice(&sz.to_le_bytes());
+                central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                central.extend_from_slice(&[0u8; 12]);
+                central.extend_from_slice(&off.to_le_bytes());
+                central.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = central.len() as u32;
+            out.extend_from_slice(&central);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+        let docx_sniff = agentchat_scanner::sniff_bytes(&docx_bytes, "docx", false);
         let verdict = clear_outbound_attachment(&OutboundAttachmentInput {
             envelope_id: &env_id,
             now: Timestamp(1_700_000_000_000),
@@ -1233,5 +1354,128 @@ mod tests {
         ] {
             assert!(!is_attachment_view_path(&bad), "must reject: {bad}");
         }
+    }
+
+    #[test]
+    fn validate_inbound_rejects_part_size_1_dos_and_accepts_cjk_truncated_captions() {
+        use agentchat_protocol::{B64, BlobId, BlobSecret};
+        let limits = Limits::default();
+        let at_id = AttachmentId::from_timestamp_and_random(1_700_000_000_000, [1; 10]);
+        let blob_id = BlobId::from_timestamp_and_random(1_700_000_000_000, [2; 10]);
+
+        // Opus P1-2: `part_size = 1` on a 32 MiB blob would schedule > 33M requests -> rejected!
+        let dos_ref = AttachmentRef {
+            id: at_id.clone(),
+            blob: blob_id.clone(),
+            secret: BlobSecret::from_bytes([7; 32]),
+            name: "flood.bin".into(),
+            mime: "text/plain".into(),
+            kind: AttachmentKind::Text,
+            size: 32 * 1024 * 1024,
+            padded_size: padded_len(32 * 1024 * 1024),
+            part_size: 1,
+            sha256: B64(vec![1; 32]),
+            sealed_sha256: B64(vec![2; 32]),
+            expires_at: Timestamp(1_700_000_000_000),
+            dims: None,
+            line_count: None,
+            caption: None,
+        };
+        assert_eq!(
+            validate_inbound_attachments(&[dos_ref], &limits),
+            Err((ReasonCode::PolicyDenied, "g7:attachment_layout_overflow"))
+        );
+
+        // Opus P2-3: 180 CJK characters (540 UTF-8 bytes) and 70-emoji filenames truncate cleanly
+        // by UTF-8 bytes so inbound G7 byte validation never rejects them as `TooLarge`.
+        let env_id = EnvelopeId::from_timestamp_and_random(1_700_000_000_000, [3; 10]);
+        let long_cjk_caption = "漢".repeat(180);
+        let long_emoji_name = format!("{}.txt", "🚀".repeat(70));
+        let txt_sniff = agentchat_scanner::sniff_bytes(b"hello", "txt", true);
+        let verdict = clear_outbound_attachment(&OutboundAttachmentInput {
+            envelope_id: &env_id,
+            now: Timestamp(1_700_000_000_000),
+            scope: AttachScope::UserFiles,
+            outbound_policy: AttachmentOutboundPolicy::AllowOwnComputerWorkspace,
+            raw_name: &long_emoji_name,
+            caption: Some(&long_cjk_caption),
+            size: 5,
+            sha256: [1; 32],
+            sniffed: txt_sniff,
+            dims: None,
+            line_count: Some(1),
+            limits: &limits,
+            repo_policy: None,
+            path_is_denied: false,
+        });
+        let AttachVerdict::Clear(cleared) = verdict else {
+            panic!("expected CJK/emoji attachment to clear");
+        };
+        assert!(cleared.get().name().as_str().len() <= SAFE_FILE_NAME_MAX_CHARS);
+        assert!(cleared.get().caption().unwrap().len() <= MAX_ATTACHMENT_CAPTION_CHARS);
+        let ok_ref = AttachmentRef {
+            id: at_id,
+            blob: blob_id,
+            secret: BlobSecret::from_bytes([7; 32]),
+            name: cleared.get().name().as_str().to_string(),
+            mime: "text/plain".into(),
+            kind: AttachmentKind::Text,
+            size: 5,
+            padded_size: padded_len(5),
+            part_size: limits.attach_part_plain_bytes,
+            sha256: B64(vec![1; 32]),
+            sealed_sha256: B64(vec![2; 32]),
+            expires_at: Timestamp(1_700_000_000_000),
+            dims: None,
+            line_count: Some(1),
+            caption: cleared.get().caption().map(str::to_string),
+        };
+        assert_eq!(validate_inbound_attachments(&[ok_ref], &limits), Ok(()));
+
+        // Opus P1-5: unreadable image dimensions return distinct message from exceeded limits.
+        let png_sniff = agentchat_scanner::sniff_bytes(
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            "png",
+            false,
+        );
+        let unreadable = clear_outbound_attachment(&OutboundAttachmentInput {
+            envelope_id: &env_id,
+            now: Timestamp(1_700_000_000_000),
+            scope: AttachScope::UserFiles,
+            outbound_policy: AttachmentOutboundPolicy::AllowOwnComputerWorkspace,
+            raw_name: "corrupt.png",
+            caption: None,
+            size: 16,
+            sha256: [4; 32],
+            sniffed: png_sniff,
+            dims: None,
+            line_count: None,
+            limits: &limits,
+            repo_policy: None,
+            path_is_denied: false,
+        });
+        assert!(matches!(
+            unreadable,
+            AttachVerdict::Block {
+                code: ReasonCode::PolicyDenied,
+                message,
+                ..
+            } if message == IMAGE_DIMS_UNREADABLE_MESSAGE
+        ));
+    }
+
+    #[test]
+    fn path_touches_attachment_views_catches_traversal_and_extracts_hash() {
+        let at_id = AttachmentId::from_timestamp_and_random(1_700_000_000_000, [9; 10]);
+        let traversal =
+            format!("/data/attachments/view/0000000000000000/../0123456789abcdef/{at_id}/00.png");
+        assert!(!is_attachment_view_path(&traversal));
+        assert!(path_touches_attachment_views(&traversal));
+        assert!(path_touches_attachment_views(r"C:\data\attachments\VIEW"));
+        let mixed = format!(r"C:/data/attachments/VIEW\0123456789ABCDEF\{at_id}\00.png");
+        assert_eq!(
+            attachment_view_endpoint_hash(&mixed).as_deref(),
+            Some("0123456789abcdef")
+        );
     }
 }

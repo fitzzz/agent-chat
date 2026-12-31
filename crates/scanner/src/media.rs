@@ -37,6 +37,8 @@ pub enum ViewExt {
     Jpg,
     Webp,
     Gif,
+    Heic,
+    Avif,
     Pdf,
     Docx,
     Xlsx,
@@ -69,6 +71,8 @@ impl ViewExt {
         Self::Jpg,
         Self::Webp,
         Self::Gif,
+        Self::Heic,
+        Self::Avif,
         Self::Pdf,
         Self::Docx,
         Self::Xlsx,
@@ -102,6 +106,8 @@ impl ViewExt {
             Self::Jpg => "jpg",
             Self::Webp => "webp",
             Self::Gif => "gif",
+            Self::Heic => "heic",
+            Self::Avif => "avif",
             Self::Pdf => "pdf",
             Self::Docx => "docx",
             Self::Xlsx => "xlsx",
@@ -136,6 +142,8 @@ impl ViewExt {
             "jpg" => Some(Self::Jpg),
             "webp" => Some(Self::Webp),
             "gif" => Some(Self::Gif),
+            "heic" => Some(Self::Heic),
+            "avif" => Some(Self::Avif),
             "pdf" => Some(Self::Pdf),
             "docx" => Some(Self::Docx),
             "xlsx" => Some(Self::Xlsx),
@@ -253,22 +261,13 @@ const ACTIVE_MARKUP_OR_SCRIPT_EXTS: &[&str] = &[
     "applescript",
 ];
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn contains_subslice_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    haystack.windows(needle_lower.len()).any(|w| {
-        w.iter()
-            .zip(needle_lower.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
 }
 
 fn is_pdf_delim_or_ws(b: u8) -> bool {
@@ -279,46 +278,117 @@ fn is_pdf_delim_or_ws(b: u8) -> bool {
         )
 }
 
-fn contains_pdf_name_token(bytes: &[u8], token: &[u8]) -> bool {
-    if token.is_empty() || bytes.len() < token.len() {
-        return false;
-    }
-    for (idx, w) in bytes.windows(token.len()).enumerate() {
-        if w == token {
-            let after_ok = bytes
-                .get(idx + token.len())
-                .is_none_or(|&b| is_pdf_delim_or_ws(b));
-            if after_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Scans PDF bytes for `/Encrypt` and active execution tokens (`/JS`, `/JavaScript`, `/Launch`,
-/// `/OpenAction`, `/AA`, `/RichMedia`, `/SubmitForm`, `/ImportData`, `/EmbeddedFile`).
+/// `/OpenAction`, `/AA`, `/RichMedia`, `/SubmitForm`, `/ImportData`, `/EmbeddedFile`):
+/// - Decodes PDF `#xx` hex escapes inside `/Name` tokens (Opus P1-4, e.g. `/J#53`, `/Open#41ction`).
+/// - Skips raw binary `stream`..`endstream` payloads so large compressed PDFs do not randomly
+///   false-positive on binary bytes (Opus P2-7).
 #[must_use]
 pub fn scan_pdf_flags(bytes: &[u8]) -> PdfFlags {
-    const ACTIVE_TOKENS: &[&[u8]] = &[
-        b"/JS",
-        b"/JavaScript",
-        b"/Launch",
-        b"/OpenAction",
-        b"/AA",
-        b"/RichMedia",
-        b"/SubmitForm",
-        b"/ImportData",
-        b"/EmbeddedFile",
+    const ACTIVE_NAMES: &[&[u8]] = &[
+        b"JS",
+        b"JavaScript",
+        b"Launch",
+        b"OpenAction",
+        b"AA",
+        b"RichMedia",
+        b"SubmitForm",
+        b"ImportData",
+        b"EmbeddedFile",
     ];
-    let encrypted = contains_pdf_name_token(bytes, b"/Encrypt");
-    let active_content = ACTIVE_TOKENS
-        .iter()
-        .any(|tok| contains_pdf_name_token(bytes, tok));
-    PdfFlags {
-        active_content,
-        encrypted,
+    let mut flags = PdfFlags::default();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut name_buf = Vec::with_capacity(32);
+
+    while i < len {
+        let b = bytes[i];
+
+        // Skip PDF line comments (`% ... \r|\n`) outside streams.
+        if b == b'%' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip raw binary `stream` .. `endstream` blocks per PDF 1.7 §7.3.8.1.
+        if b == b's'
+            && i + 6 < len
+            && &bytes[i..i + 6] == b"stream"
+            && (i == 0 || is_pdf_delim_or_ws(bytes[i - 1]))
+        {
+            let after = i + 6;
+            let stream_start =
+                if bytes.get(after) == Some(&b'\r') && bytes.get(after + 1) == Some(&b'\n') {
+                    Some(after + 2)
+                } else if bytes.get(after) == Some(&b'\n') {
+                    Some(after + 1)
+                } else {
+                    None
+                };
+            if let Some(stream_body_start) = stream_start {
+                let mut s_idx = stream_body_start;
+                let mut found_end = false;
+                while s_idx + 9 <= len {
+                    if &bytes[s_idx..s_idx + 9] == b"endstream" {
+                        let before_ok =
+                            s_idx == stream_body_start || is_pdf_delim_or_ws(bytes[s_idx - 1]);
+                        let after_ok = bytes
+                            .get(s_idx + 9)
+                            .is_none_or(|&next| is_pdf_delim_or_ws(next));
+                        if before_ok && after_ok {
+                            i = s_idx + 9;
+                            found_end = true;
+                            break;
+                        }
+                    }
+                    s_idx += 1;
+                }
+                if found_end {
+                    continue;
+                }
+                // Unterminated stream at EOF: stop scanning binary tail.
+                break;
+            }
+        }
+
+        // Parse PDF `/Name` token with `#xx` hex-escape decoding.
+        if b == b'/' {
+            i += 1;
+            name_buf.clear();
+            while i < len && !is_pdf_delim_or_ws(bytes[i]) {
+                if bytes[i] == b'#'
+                    && i + 2 < len
+                    && let (Some(hi), Some(lo)) =
+                        (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+                {
+                    if name_buf.len() < 64 {
+                        name_buf.push((hi << 4) | lo);
+                    }
+                    i += 3;
+                } else {
+                    if name_buf.len() < 64 {
+                        name_buf.push(bytes[i]);
+                    }
+                    i += 1;
+                }
+            }
+            if name_buf.as_slice() == b"Encrypt" {
+                flags.encrypted = true;
+            } else if ACTIVE_NAMES.contains(&name_buf.as_slice()) {
+                flags.active_content = true;
+            }
+            if flags.encrypted && flags.active_content {
+                break;
+            }
+            continue;
+        }
+
+        i += 1;
     }
+
+    flags
 }
 
 fn is_pe_executable(head: &[u8], ext: &str, is_valid_utf8: bool) -> bool {
@@ -369,26 +439,170 @@ fn is_executable_magic(head: &[u8], ext: &str, is_valid_utf8: bool) -> bool {
     false
 }
 
-fn classify_ooxml_or_zip(head: &[u8], ext: &str, block_office_macros: bool) -> Sniffed {
+/// Nested executable/script extensions forbidden inside an OOXML ZIP container (Opus P1-3).
+const OOXML_NESTED_EXEC_EXTS: &[&str] = &[
+    "exe", "dll", "so", "dylib", "sh", "bat", "ps1", "cmd", "com", "msi", "vbs", "wasm", "jar",
+    "war", "ear", "apk",
+];
+
+/// Nested archive extensions forbidden inside an OOXML ZIP container (Opus P1-3).
+const OOXML_NESTED_ARCHIVE_EXTS: &[&str] =
+    &["zip", "tar", "7z", "rar", "tgz", "gz", "xz", "zst", "bz2"];
+
+/// Parses the ZIP End-of-Central-Directory (EOCD) and Central Directory entries over `bytes`
+/// without inflating any file payloads (entry filenames in the Central Directory are uncompressed).
+/// Returns `None` if `bytes` is not a valid ZIP with an intact Central Directory.
+fn parse_zip_central_directory_names(bytes: &[u8]) -> Option<Vec<String>> {
+    const EOCD_SIG: &[u8; 4] = b"PK\x05\x06";
+    const CD_SIG: &[u8; 4] = b"PK\x01\x02";
+    const MAX_EOCD_SEARCH: usize = 65_535 + 22;
+
+    if bytes.len() < 22 {
+        return None;
+    }
+    let search_start = bytes.len().saturating_sub(MAX_EOCD_SEARCH);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if &bytes[pos..pos + 4] == EOCD_SIG {
+            let comment_len = usize::from(u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]));
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos?;
+    let entry_count = usize::from(u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]));
+    let cd_size = u32::from_le_bytes([
+        bytes[eocd + 12],
+        bytes[eocd + 13],
+        bytes[eocd + 14],
+        bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    // Reject ZIP64 sentinel values or out-of-bounds Central Directory spans.
+    if entry_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        return None;
+    }
+    let cd_end = cd_offset.checked_add(cd_size)?;
+    if cd_end > eocd || entry_count == 0 {
+        return None;
+    }
+
+    let mut names = Vec::with_capacity(entry_count.min(4_096));
+    let mut cur = cd_offset;
+    for _ in 0..entry_count {
+        if cur + 46 > cd_end || &bytes[cur..cur + 4] != CD_SIG {
+            return None;
+        }
+        let name_len = usize::from(u16::from_le_bytes([bytes[cur + 28], bytes[cur + 29]]));
+        let extra_len = usize::from(u16::from_le_bytes([bytes[cur + 30], bytes[cur + 31]]));
+        let comment_len = usize::from(u16::from_le_bytes([bytes[cur + 32], bytes[cur + 33]]));
+        let name_start = cur + 46;
+        let name_end = name_start.checked_add(name_len)?;
+        let next = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+        if next > cd_end {
+            return None;
+        }
+        let raw_name = core::str::from_utf8(&bytes[name_start..name_end]).ok()?;
+        names.push(raw_name.replace('\\', "/"));
+        cur = next;
+    }
+    if cur != cd_end {
+        return None;
+    }
+    Some(names)
+}
+
+fn validate_ooxml_central_directory(
+    bytes: &[u8],
+    family_prefix: &str,
+    block_office_macros: bool,
+) -> Result<(), BlockedMediaReason> {
+    let Some(entries) = parse_zip_central_directory_names(bytes) else {
+        return Err(BlockedMediaReason::Archive);
+    };
+
+    let mut has_content_types = false;
+    let mut has_rels = false;
+    let mut has_family_dir = false;
+
+    for raw_name in &entries {
+        let trimmed = raw_name.trim_start_matches('/');
+        let lower = trimmed.to_ascii_lowercase();
+
+        if block_office_macros && lower.ends_with("vbaproject.bin") {
+            return Err(BlockedMediaReason::OfficeMacro);
+        }
+
+        if trimmed == "[Content_Types].xml" {
+            has_content_types = true;
+        }
+        if trimmed == "_rels/.rels" {
+            has_rels = true;
+        }
+        if trimmed.starts_with(family_prefix) {
+            has_family_dir = true;
+        }
+
+        // Reject nested executable/script/archive entries inside the OOXML container.
+        if !lower.ends_with('/') {
+            let basename = lower.rsplit('/').next().unwrap_or(&lower);
+            if let Some((_, entry_ext)) = basename.rsplit_once('.') {
+                if OOXML_NESTED_EXEC_EXTS.contains(&entry_ext) {
+                    return Err(BlockedMediaReason::ExecutableOrInstaller);
+                }
+                if OOXML_NESTED_ARCHIVE_EXTS.contains(&entry_ext) {
+                    return Err(BlockedMediaReason::Archive);
+                }
+            }
+        }
+    }
+
+    if has_content_types && has_rels && has_family_dir {
+        Ok(())
+    } else {
+        Err(BlockedMediaReason::Archive)
+    }
+}
+
+fn classify_ooxml_or_zip(bytes: &[u8], ext: &str, block_office_macros: bool) -> Sniffed {
     // Check macro-enabled Office extensions first.
     if MACRO_OFFICE_EXTS.contains(&ext) {
         if block_office_macros {
             return blocked(BlockedMediaReason::OfficeMacro, false);
         }
-        let (mime, view_ext) = match ext {
+        let (family_prefix, mime, view_ext) = match ext {
             "docm" | "dotm" => (
+                "word/",
                 "application/vnd.ms-word.document.macroEnabled.12",
                 ViewExt::Docx,
             ),
             "xlsm" | "xltm" | "xlam" => (
+                "xl/",
                 "application/vnd.ms-excel.sheet.macroEnabled.12",
                 ViewExt::Xlsx,
             ),
             _ => (
+                "ppt/",
                 "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
                 ViewExt::Pptx,
             ),
         };
+        if let Err(reason) = validate_ooxml_central_directory(bytes, family_prefix, false) {
+            return blocked(reason, true);
+        }
         return Sniffed {
             kind: AttachmentKind::Office,
             mime,
@@ -402,49 +616,44 @@ fn classify_ooxml_or_zip(head: &[u8], ext: &str, block_office_macros: bool) -> S
         };
     }
 
-    // OOXML Office formats start with PK\x03\x04; require an OOXML extension AND genuine OOXML
-    // ZIP entry markers so raw `.zip` archives renamed to `.docx` are still hard-blocked!
+    // OOXML Office formats start with PK\x03\x04; strictly validate ZIP Central Directory
+    // entries (`[Content_Types].xml` AND `_rels/.rels` AND exact family dir, zero `vbaProject.bin`,
+    // zero nested executables/archives — Opus P1-3) so raw `.zip` archives renamed to `.docx` are
+    // ALWAYS hard-blocked!
     if matches!(ext, "docx" | "xlsx" | "pptx") {
-        if block_office_macros && contains_subslice_ascii_icase(head, b"vbaproject.bin") {
-            return blocked(BlockedMediaReason::OfficeMacro, true);
-        }
-        let has_content_types = contains_subslice(head, b"[Content_Types].xml");
-        let has_rels = contains_subslice(head, b"_rels/.rels");
-        let has_family_dir = match ext {
-            "docx" => contains_subslice(head, b"word/"),
-            "xlsx" => contains_subslice(head, b"xl/"),
-            "pptx" => contains_subslice(head, b"ppt/"),
-            _ => false,
+        let (family_prefix, mime, view_ext) = match ext {
+            "docx" => (
+                "word/",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ViewExt::Docx,
+            ),
+            "xlsx" => (
+                "xl/",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ViewExt::Xlsx,
+            ),
+            _ => (
+                "ppt/",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                ViewExt::Pptx,
+            ),
         };
-        if has_content_types || has_family_dir || has_rels {
-            let (mime, view_ext) = match ext {
-                "docx" => (
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    ViewExt::Docx,
-                ),
-                "xlsx" => (
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    ViewExt::Xlsx,
-                ),
-                _ => (
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                    ViewExt::Pptx,
-                ),
-            };
-            return Sniffed {
-                kind: AttachmentKind::Office,
-                mime,
-                view_ext,
-                forbidden: false,
-                block_reason: None,
-                mismatch: false,
-                active_markup: false,
-                pdf_active_content: false,
-                pdf_encrypted: false,
-            };
+        match validate_ooxml_central_directory(bytes, family_prefix, block_office_macros) {
+            Ok(()) => {
+                return Sniffed {
+                    kind: AttachmentKind::Office,
+                    mime,
+                    view_ext,
+                    forbidden: false,
+                    block_reason: None,
+                    mismatch: false,
+                    active_markup: false,
+                    pdf_active_content: false,
+                    pdf_encrypted: false,
+                };
+            }
+            Err(reason) => return blocked(reason, true),
         }
-        // ZIP renamed to .docx/.xlsx/.pptx without OOXML markers -> hard-block as Archive!
-        return blocked(BlockedMediaReason::Archive, true);
     }
 
     // Raw .zip or renamed zip -> hard-block as Archive.
@@ -765,8 +974,53 @@ pub fn sniff_bytes_with_policy(
         };
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        let brand = &head[8..12];
-        if ext == "m4a" || matches!(brand, b"M4A " | b"M4B " | b"M4P ") {
+        let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let ftyp_end = if box_size >= 12 {
+            box_size.min(head.len()).min(256)
+        } else {
+            head.len().min(64)
+        };
+        let major = &head[8..12];
+        let mut brands: Vec<&[u8]> = vec![major];
+        if ftyp_end >= 20 {
+            let mut off = 16;
+            while off + 4 <= ftyp_end {
+                brands.push(&head[off..off + 4]);
+                off += 4;
+            }
+        }
+        let has_brand = |list: &[&[u8; 4]]| {
+            brands
+                .iter()
+                .any(|b| list.iter().any(|candidate| *b == candidate.as_slice()))
+        };
+        if has_brand(&[b"avif", b"avis"]) {
+            return Sniffed {
+                kind: AttachmentKind::Image,
+                mime: "image/avif",
+                view_ext: ViewExt::Avif,
+                forbidden: false,
+                block_reason: None,
+                mismatch: ext != "avif",
+                active_markup: false,
+                pdf_active_content: false,
+                pdf_encrypted: false,
+            };
+        }
+        if has_brand(&[b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"]) {
+            return Sniffed {
+                kind: AttachmentKind::Image,
+                mime: "image/heic",
+                view_ext: ViewExt::Heic,
+                forbidden: false,
+                block_reason: None,
+                mismatch: !matches!(ext, "heic" | "heif"),
+                active_markup: false,
+                pdf_active_content: false,
+                pdf_encrypted: false,
+            };
+        }
+        if ext == "m4a" || has_brand(&[b"M4A ", b"M4B ", b"M4P "]) {
             return Sniffed {
                 kind: AttachmentKind::Audio,
                 mime: "audio/mp4",
@@ -842,8 +1096,9 @@ pub fn sniff_bytes_with_policy(
     blocked(BlockedMediaReason::UnsupportedBinary, false)
 }
 
-/// Header-only image dimension parser (PNG, JPEG, WebP, GIF) — zero pixel decoding, zero file
-/// mutation (`T-161`). Returns `None` for non-images, truncated headers, or zero dimensions.
+/// Header-only image dimension parser (PNG, JPEG, WebP, GIF, and ISOBMFF `ispe` for HEIC/AVIF)
+/// — zero pixel decoding, zero file mutation (`T-161`). Pass the full staged image bytes so
+/// JPEGs with > 64 KiB EXIF/ICC/XMP metadata parse cleanly (Opus P1-5).
 #[must_use]
 pub fn image_dims(head: &[u8]) -> Option<(u32, u32)> {
     let dims = if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -854,10 +1109,48 @@ pub fn image_dims(head: &[u8]) -> Option<(u32, u32)> {
         webp_dims(head)
     } else if head.starts_with(&[0xFF, 0xD8]) {
         jpeg_dims(head)
+    } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        isobmff_ispe_dims(head)
     } else {
         None
     }?;
     (dims.0 > 0 && dims.1 > 0).then_some(dims)
+}
+
+/// Parses the maximum `(width, height)` across `ispe` (Image Spatial Extents) boxes inside an
+/// ISOBMFF HEIC/AVIF container (`meta` -> `iprp` -> `ipco` -> `ispe`).
+fn isobmff_ispe_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    let mut i = 0usize;
+    while i + 20 <= bytes.len() {
+        if &bytes[i + 4..i + 8] == b"ispe" {
+            let box_size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            if box_size == 20 {
+                let w = u32::from_be_bytes([
+                    bytes[i + 12],
+                    bytes[i + 13],
+                    bytes[i + 14],
+                    bytes[i + 15],
+                ]);
+                let h = u32::from_be_bytes([
+                    bytes[i + 16],
+                    bytes[i + 17],
+                    bytes[i + 18],
+                    bytes[i + 19],
+                ]);
+                if w > 0 && h > 0 {
+                    let area = u64::from(w).saturating_mul(u64::from(h));
+                    let prev_area =
+                        best.map_or(0, |(pw, ph)| u64::from(pw).saturating_mul(u64::from(ph)));
+                    if area > prev_area {
+                        best = Some((w, h));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    best
 }
 
 fn png_dims(head: &[u8]) -> Option<(u32, u32)> {
@@ -967,53 +1260,222 @@ fn jpeg_dims(head: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        let count = entries.len() as u16;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[test]
     fn ooxml_office_docs_allowed_while_raw_and_renamed_zips_blocked() {
-        let docx = b"PK\x03\x04\x14\x00\x00\x00\x08\x00....[Content_Types].xml...word/document.xml";
-        let s = sniff_bytes(docx, "docx", false);
+        let docx = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("word/document.xml", b"<w:document/>"),
+        ]);
+        let s = sniff_bytes(&docx, "docx", false);
         assert!(!s.forbidden);
         assert_eq!(s.kind, AttachmentKind::Office);
         assert_eq!(s.view_ext, ViewExt::Docx);
 
-        let xlsx = b"PK\x03\x04\x14\x00....xl/workbook.xml";
-        let s = sniff_bytes(xlsx, "xlsx", false);
+        let xlsx = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("xl/workbook.xml", b"<workbook/>"),
+        ]);
+        let s = sniff_bytes(&xlsx, "xlsx", false);
         assert!(!s.forbidden);
         assert_eq!(s.kind, AttachmentKind::Office);
         assert_eq!(s.view_ext, ViewExt::Xlsx);
 
-        let pptx = b"PK\x03\x04\x14\x00....ppt/presentation.xml";
-        let s = sniff_bytes(pptx, "pptx", false);
+        let pptx = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("ppt/presentation.xml", b"<p:presentation/>"),
+        ]);
+        let s = sniff_bytes(&pptx, "pptx", false);
         assert!(!s.forbidden);
         assert_eq!(s.kind, AttachmentKind::Office);
         assert_eq!(s.view_ext, ViewExt::Pptx);
 
         // Raw zip -> blocked as Archive.
-        let raw_zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00hello.txt";
-        let s = sniff_bytes(raw_zip, "zip", false);
+        let raw_zip = build_zip(&[("hello.txt", b"world")]);
+        let s = sniff_bytes(&raw_zip, "zip", false);
         assert!(s.forbidden);
         assert_eq!(s.block_reason, Some(BlockedMediaReason::Archive));
 
         // Raw zip renamed to .docx (no OOXML markers) -> blocked as Archive!
-        let renamed_zip = sniff_bytes(raw_zip, "docx", false);
+        let renamed_zip = sniff_bytes(&raw_zip, "docx", false);
         assert!(renamed_zip.forbidden);
         assert_eq!(renamed_zip.block_reason, Some(BlockedMediaReason::Archive));
         assert!(renamed_zip.mismatch);
 
-        // Macro-enabled Office (.docm / .xlsm / .pptm or vbaProject.bin) -> blocked by default.
-        let docm = b"PK\x03\x04\x14\x00....word/vbaProject.bin";
-        let s = sniff_bytes(docm, "docm", false);
+        // Opus P1-3: ZIP holding `word/payload.exe` + SQL dump renamed `.docx` MUST be blocked!
+        let sneaky_docx = build_zip(&[("word/payload.exe", b"MZ"), ("dump.sql", b"SELECT 1;")]);
+        let s = sniff_bytes(&sneaky_docx, "docx", false);
         assert!(s.forbidden);
-        assert_eq!(s.block_reason, Some(BlockedMediaReason::OfficeMacro));
-        let hidden_macro = sniff_bytes(docm, "docx", false);
+        assert_eq!(
+            s.block_reason,
+            Some(BlockedMediaReason::ExecutableOrInstaller)
+        );
+
+        // Opus P1-3: ZIP holding `crates/pixl/readme` renamed `.xlsx` MUST be blocked!
+        let pixl_xlsx = build_zip(&[("crates/pixl/readme", b"not an excel file")]);
+        let s = sniff_bytes(&pixl_xlsx, "xlsx", false);
+        assert!(s.forbidden);
+        assert_eq!(s.block_reason, Some(BlockedMediaReason::Archive));
+
+        // Opus P1-3: valid OOXML with nested `.zip` or `.sh` MUST be blocked!
+        let nested_zip = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("word/document.xml", b"<w:document/>"),
+            ("word/embeddings/payload.zip", b"PK\x03\x04"),
+        ]);
+        assert!(sniff_bytes(&nested_zip, "docx", false).forbidden);
+
+        // Opus P1-3: `.docx` with `word/vbaProject.bin` AFTER a 70 KiB image MUST be blocked!
+        let big_img = vec![0x42u8; 72 * 1024];
+        let hidden_macro_zip = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("word/media/image1.png", &big_img),
+            ("word/document.xml", b"<w:document/>"),
+            ("word/vbaProject.bin", b"macro-bytes"),
+        ]);
+        let hidden_macro = sniff_bytes(&hidden_macro_zip, "docx", false);
         assert!(hidden_macro.forbidden);
         assert_eq!(
             hidden_macro.block_reason,
             Some(BlockedMediaReason::OfficeMacro)
         );
-        // Flipping toggle allows macro-enabled Office cleanly.
-        let allowed_macro = sniff_bytes_with_policy(docm, "docm", false, false);
+
+        // Macro-enabled Office (.docm) -> blocked by default, allowed when toggle flipped.
+        let s = sniff_bytes(&hidden_macro_zip, "docm", false);
+        assert!(s.forbidden);
+        assert_eq!(s.block_reason, Some(BlockedMediaReason::OfficeMacro));
+        let allowed_macro = sniff_bytes_with_policy(&hidden_macro_zip, "docm", false, false);
         assert!(!allowed_macro.forbidden);
         assert_eq!(allowed_macro.kind, AttachmentKind::Office);
+    }
+
+    #[test]
+    fn pdf_hex_escapes_detected_and_binary_streams_skipped() {
+        // Opus P1-4: hex-escaped PDF names MUST be caught.
+        for payload in [
+            b"%PDF-1.7\n1 0 obj << /Open#41ction << /J#53 (alert(1)) >> >>".as_slice(),
+            b"%PDF-1.7\n1 0 obj << /J#61vaScript (x) >>",
+            b"%PDF-1.7\n1 0 obj << /L#61unch << /F (cmd) >> >>",
+            b"%PDF-1.7\n1 0 obj << /A#41 << /S /JavaScript >> >>",
+        ] {
+            let flags = scan_pdf_flags(payload);
+            assert!(flags.active_content, "must detect hex-escaped PDF token");
+        }
+        let enc = scan_pdf_flags(b"%PDF-1.7\ntrailer << /Encr#79pt 5 0 R >>");
+        assert!(enc.encrypted);
+
+        // Opus P2-7: `/JS`, `/AA`, `/Encrypt` inside binary `stream..endstream` MUST NOT trigger.
+        let mut benign = b"%PDF-1.7\n1 0 obj\n<< /Length 64 >>\nstream\n".to_vec();
+        benign.extend_from_slice(b"binary /JS /AA /OpenAction /Encrypt /Launch data");
+        benign.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let flags = scan_pdf_flags(&benign);
+        assert!(!flags.active_content, "stream bytes must be skipped");
+        assert!(!flags.encrypted, "stream bytes must be skipped");
+    }
+
+    #[test]
+    fn full_file_jpeg_with_over_64k_exif_and_heic_avif_sniff_cleanly() {
+        // Opus P1-5: 4000x3000 JPEG with two 40 KiB APP1 EXIF/XMP segments (> 64 KiB before SOF0).
+        let mut big_jpeg = vec![0xFF, 0xD8];
+        for _ in 0..2 {
+            big_jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+            big_jpeg.extend_from_slice(&40_002u16.to_be_bytes());
+            big_jpeg.resize(big_jpeg.len() + 40_000, 0xAA);
+        }
+        big_jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0
+            0x0B, 0xB8, // height = 3000
+            0x0F, 0xA0, // width = 4000
+            0x01, 0x01, 0x11, 0x00,
+        ]);
+        assert!(big_jpeg.len() > 65_536);
+        assert_eq!(image_dims(&big_jpeg), Some((4000, 3000)));
+
+        // Opus P2-1: HEIC and AVIF photos classified as Image, NOT video/mp4!
+        let mut heic = Vec::new();
+        heic.extend_from_slice(&24u32.to_be_bytes());
+        heic.extend_from_slice(b"ftypheic\x00\x00\x00\x00mif1heic");
+        // Append an ISOBMFF `ispe` box (20 bytes) declaring 4032x3024.
+        heic.extend_from_slice(&20u32.to_be_bytes());
+        heic.extend_from_slice(b"ispe\x00\x00\x00\x00");
+        heic.extend_from_slice(&4032u32.to_be_bytes());
+        heic.extend_from_slice(&3024u32.to_be_bytes());
+        let s_heic = sniff_bytes(&heic, "heic", false);
+        assert!(!s_heic.forbidden);
+        assert_eq!(s_heic.kind, AttachmentKind::Image);
+        assert_eq!(s_heic.mime, "image/heic");
+        assert_eq!(s_heic.view_ext, ViewExt::Heic);
+        assert!(!s_heic.mismatch);
+        assert_eq!(image_dims(&heic), Some((4032, 3024)));
+
+        let mut avif = Vec::new();
+        avif.extend_from_slice(&24u32.to_be_bytes());
+        avif.extend_from_slice(b"ftypmif1\x00\x00\x00\x00mif1avif");
+        let s_avif = sniff_bytes(&avif, "avif", false);
+        assert!(!s_avif.forbidden);
+        assert_eq!(s_avif.kind, AttachmentKind::Image);
+        assert_eq!(s_avif.mime, "image/avif");
+        assert_eq!(s_avif.view_ext, ViewExt::Avif);
+        assert!(!s_avif.mismatch);
     }
 
     #[test]

@@ -78,11 +78,51 @@ fn outbound_blocks_uncleared_attachments_and_accepts_cleared_or_hub_relay() {
     ));
 
     // 2. Mint `Cleared<OutboundAttachment>` via `clear_outbound_attachment` -> Send!
-    let docx_sniff = sniff_bytes(
-        b"PK\x03\x04\x14\x00....[Content_Types].xml...word/document.xml",
-        "docx",
-        false,
-    );
+    let docx_bytes = {
+        let entries: &[(&str, &[u8])] = &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("word/document.xml", b"<w:document/>"),
+        ];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let off = out.len() as u32;
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&[0u8; 12]);
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0u8; 12]);
+            central.extend_from_slice(&off.to_le_bytes());
+            central.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_sz = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+    let docx_sniff = sniff_bytes(&docx_bytes, "docx", false);
     let AttachVerdict::Clear(cleared_att) = clear_outbound_attachment(&OutboundAttachmentInput {
         envelope_id: &env_id,
         now: NOW,

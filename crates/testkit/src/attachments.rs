@@ -899,6 +899,57 @@ impl AttachmentVault for MemVault {
         Ok(())
     }
 
+    async fn copy_received_sealed(
+        &self,
+        from: &AttachmentId,
+        to: &AttachmentId,
+    ) -> Result<(), VaultError> {
+        if from == to {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = guard
+            .received
+            .get(from)
+            .map(|e| e.bytes.clone())
+            .ok_or_else(|| VaultError::NotFound(from.to_string()))?;
+        let now = guard.now;
+        guard.received.insert(
+            to.clone(),
+            MemVaultEntry {
+                bytes,
+                created_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    async fn read_received_plaintext(
+        &self,
+        id: &AttachmentId,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+    ) -> Result<Vec<u8>, VaultError> {
+        let sealed = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .received
+                .get(id)
+                .map(|e| e.bytes.clone())
+                .ok_or_else(|| VaultError::NotFound(id.to_string()))?
+        };
+        if plain_size == 0 || plain_size > layout.padded_size {
+            return Err(VaultError::Integrity("invalid plain_size".into()));
+        }
+        let expected = expected_sealed_len(layout)
+            .ok_or_else(|| VaultError::Integrity("invalid layout".into()))?;
+        if sealed.len() as u64 != expected {
+            return Err(VaultError::Integrity("sealed len mismatch".into()));
+        }
+        Self::decrypt_window_from_slice(&sealed, keys, layout, 0, plain_size).map(|z| z.to_vec())
+    }
+
     async fn read_text_page(
         &self,
         id: &AttachmentId,

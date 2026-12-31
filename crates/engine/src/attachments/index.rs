@@ -20,6 +20,10 @@ use crate::engine::Engine;
 pub const ATTACHMENTS_INDEX_KEY: &str = "agentchat/attachments-v1";
 pub(crate) const ATTACHMENTS_INDEX_AAD: &[u8] = b"agentchat/v1/attachments-v1";
 
+/// Encrypted `SecretStore` key persisting per-endpoint peer-influenced anti-exfiltration markers.
+pub const PEER_INFLUENCED_KEY: &str = "agentchat/peer-influenced-v1";
+pub(crate) const PEER_INFLUENCED_AAD: &[u8] = b"agentchat/v1/peer-influenced-v1";
+
 /// Ephemeral plaintext view TTL (24 hours, wiped sooner on session close / sign-out / boot).
 pub const VIEW_TTL_S: u64 = 86_400;
 
@@ -41,6 +45,10 @@ pub const CLI_VIEW_HASH: &str = "0000000000000001";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAttachment {
     pub id: AttachmentId,
+    /// Sender's original wire `AttachmentId` (non-key metadata only; local index, vault filename,
+    /// and view paths are always keyed by the receiver-minted `id` — Opus P0-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_id: Option<AttachmentId>,
     pub blob: BlobId,
     pub secret: BlobSecret,
     pub ticket: TaskId,
@@ -272,6 +280,7 @@ impl Engine {
             st.ticket_sent_attachments.clear();
             st.ticket_reply_attachments.clear();
             st.ticket_attachments_omitted_for.clear();
+            st.peer_influenced_endpoints.clear();
             (ids, blobs)
         };
         for id in &local_ids {
@@ -293,6 +302,12 @@ impl Engine {
             .platform
             .secrets
             .delete(super::jobs::ATTACHMENT_JOBS_KEY)
+            .await;
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .delete(PEER_INFLUENCED_KEY)
             .await;
     }
 }
