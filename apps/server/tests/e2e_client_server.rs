@@ -1363,6 +1363,18 @@ mod e2e_t05 {
             let mut c = Caller::mcp(self.endpoint.clone());
             c.capabilities.insert(CAP_DAEMON_GUIDANCE_V1.to_string());
             c.capabilities.insert(CAP_ROOM_V1.to_string());
+            c.capabilities
+                .insert(agentchat_protocol::CAP_ATTACHMENTS_V1.to_string());
+            c
+        }
+
+        pub(super) fn dir_path(&self) -> &std::path::Path {
+            self._dir.path()
+        }
+
+        pub(super) fn cli_tty_caller(&self) -> Caller {
+            let mut c = Caller::human(agentchat_ipc_contract::ClientKind::Cli);
+            c.tty = true;
             c
         }
 
@@ -1458,8 +1470,20 @@ mod e2e_t05 {
 
         let cfg = DaemonConfig {
             server_url: Some(base_url.to_string()),
+            write_private_file: Some(Arc::new(|path, bytes| {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(path, bytes).map_err(|e| e.to_string())
+            })),
             ..DaemonConfig::default()
         };
+        let blobs = Arc::new(client.clone());
+        let vault = Arc::new(agentchat_store::FsAttachmentVault::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&platform.fs),
+            Arc::clone(&platform.files),
+        ));
         let engine = Engine::new(
             DaemonParts {
                 platform,
@@ -1470,8 +1494,8 @@ mod e2e_t05 {
                 directory: Arc::new(client.clone()),
                 endpoints,
                 answerers: Vec::new(),
-                blobs: Arc::new(agentchat_ports::NoBlobStore),
-                vault: Arc::new(agentchat_testkit::MemVault::new()),
+                blobs,
+                vault,
             },
             cfg,
             identity,
@@ -1710,5 +1734,310 @@ async fn t05_bidirectional_grant_revocation_web_and_local_e2e(app: Application) 
     kris_a.stop();
     kris_b.stop();
     lum.stop();
+    server_task.abort();
+}
+
+#[laravel::test]
+async fn t06_live_http_encrypted_attachments_and_delete_on_ack_e2e(app: Application) {
+    let fitz_user = support::user("fitz").await;
+    let andres_user = support::user("andres").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_router = app.clone().into_router();
+    let server_task = laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, server_router.into_make_service()).await;
+    });
+
+    let fitz =
+        e2e_t05::spawn_e2e_daemon(&base_url, &fitz_user, "fitz-box", "Nexus Orgs", 201).await;
+    let andres =
+        e2e_t05::spawn_e2e_daemon(&base_url, &andres_user, "andres-mac", "Andres Mac", 202).await;
+
+    // Pair Fitz and Andres via real HTTP share + redeem + WS relay.
+    let shared = fitz
+        .engine
+        .share_session(
+            &fitz.caller(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Nexus Orgs".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: Vec::new(),
+                ttl_s: Some(3_600),
+            },
+        )
+        .await
+        .unwrap();
+    andres
+        .engine
+        .connect_share(&andres.caller(), &shared.share_url)
+        .await
+        .unwrap();
+
+    e2e_t05::wait_until("both sides see each other", || async {
+        let a = fitz.engine.find_peer_for(&fitz.caller(), "").await.unwrap();
+        let b = andres
+            .engine
+            .find_peer_for(&andres.caller(), "")
+            .await
+            .unwrap();
+        !a.peers.is_empty() && !b.peers.is_empty()
+    })
+    .await;
+
+    // Create 4 real files in Fitz's workspace: .md, .png (with custom tEXt chunk proving zero
+    // EXIF/metadata stripping per T-161), .sqlite (allowed per #912), and .docx (allowed per T-168).
+    let md_path = fitz.dir_path().join("digest.md");
+    let md_bytes = b"# Nexus Organizations Digest\n\nFiltered notes from the 80m walkthrough.\n";
+    std::fs::write(&md_path, md_bytes).unwrap();
+
+    // Valid minimal 1x1 PNG with an extra tEXt chunk carrying camera/EXIF-like metadata.
+    let mut png_bytes = Vec::new();
+    png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_bytes.extend_from_slice(&13u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IHDR");
+    png_bytes.extend_from_slice(&1u32.to_be_bytes());
+    png_bytes.extend_from_slice(&1u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_bytes.extend_from_slice(&[0x90, 0x77, 0x53, 0xDE]);
+    let text_payload = b"Comment\0PRESERVE_EXACT_METADATA_BYTES_T161";
+    png_bytes.extend_from_slice(&(text_payload.len() as u32).to_be_bytes());
+    png_bytes.extend_from_slice(b"tEXt");
+    png_bytes.extend_from_slice(text_payload);
+    png_bytes.extend_from_slice(&[0, 0, 0, 0]);
+    png_bytes.extend_from_slice(&0u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IEND");
+    png_bytes.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    let png_path = fitz.dir_path().join("01-org-switcher.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+
+    let mut sqlite_bytes = b"SQLite format 3\0".to_vec();
+    sqlite_bytes.resize(128, 0);
+    let sqlite_path = fitz.dir_path().join("sample-fixture.sqlite");
+    std::fs::write(&sqlite_path, &sqlite_bytes).unwrap();
+
+    let mut docx_bytes = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
+    docx_bytes.extend_from_slice(b"[Content_Types].xml word/document.xml");
+    let docx_path = fitz.dir_path().join("summary.docx");
+    std::fs::write(&docx_path, &docx_bytes).unwrap();
+
+    // Register live hook proof on both Fitz and Andres (matching real Claude/Antigravity/Codex).
+    for node in [&fitz, &andres] {
+        let hook_caller = agentchat_engine::Caller {
+            kind: agentchat_ipc_contract::ClientKind::Hook,
+            tty: false,
+            endpoint: Some(node.endpoint.clone()),
+            capabilities: BTreeSet::new(),
+        };
+        node.engine
+            .hook_event_async(
+                &hook_caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "claude".into(),
+                    event: "SessionStart".into(),
+                    payload: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Verify .zip is blocked upfront with clear ARCHIVE_BLOCKED_MESSAGE before any upload.
+    let zip_path = fitz.dir_path().join("bundle.zip");
+    std::fs::write(&zip_path, b"PK\x03\x04raw-zip-archive-payload").unwrap();
+    let zip_err = fitz
+        .engine
+        .ask(
+            &fitz.caller(),
+            agentchat_ipc_contract::AskParams {
+                peer: "andres".into(),
+                text: "try zip".into(),
+                intent: Intent::Ask,
+                refs: Vec::new(),
+                attachments: vec![agentchat_ipc_contract::AttachmentInput {
+                    path: zip_path.display().to_string(),
+                    caption: None,
+                }],
+                wait_s: Some(0),
+                thread: None,
+                turn_budget: None,
+            },
+        )
+        .await
+        .expect_err("ZIP archives must be blocked upfront");
+    assert!(
+        zip_err.to_string().contains("Archive files"),
+        "expected clear archive error, got: {zip_err}"
+    );
+
+    // Send all 4 valid files in one real HTTP + WS ask call!
+    let ask_res = fitz
+        .engine
+        .ask(
+            &fitz.caller(),
+            agentchat_ipc_contract::AskParams {
+                peer: "andres".into(),
+                text: "Filtered notes + keyframe + fixture + Word summary.".into(),
+                intent: Intent::Ask,
+                refs: Vec::new(),
+                attachments: vec![
+                    agentchat_ipc_contract::AttachmentInput {
+                        path: md_path.display().to_string(),
+                        caption: Some("Filtered digest".into()),
+                    },
+                    agentchat_ipc_contract::AttachmentInput {
+                        path: png_path.display().to_string(),
+                        caption: Some("12:40 org switcher".into()),
+                    },
+                    agentchat_ipc_contract::AttachmentInput {
+                        path: sqlite_path.display().to_string(),
+                        caption: None,
+                    },
+                    agentchat_ipc_contract::AttachmentInput {
+                        path: docx_path.display().to_string(),
+                        caption: None,
+                    },
+                ],
+                wait_s: Some(0),
+                thread: None,
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_res.sent_attachments.len(), 4);
+
+    // Wait for Andres's daemon to receive, download via real HTTP, verify, vault, and ack.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let msg = loop {
+        let inbox = andres.engine.inbox(
+            &andres.caller(),
+            &agentchat_ipc_contract::InboxParams {
+                limit: Some(10),
+                ticket: None,
+                include_notes: false,
+                now: false,
+            },
+        );
+        if let Some(item) = inbox.items.into_iter().find(|item| {
+            item.attachments.len() == 4
+                && item
+                    .attachments
+                    .iter()
+                    .all(|a| a.state == agentchat_ipc_contract::AttachmentState::Ready)
+        }) {
+            break item;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for andres to receive all 4 ready attachments"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 1. Read Markdown digest in RAM (no temp file materialized).
+    let md_att = msg
+        .attachments
+        .iter()
+        .find(|a| a.name == "digest.md")
+        .unwrap();
+    let md_read = andres
+        .engine
+        .read_attachment(
+            &andres.caller(),
+            &agentchat_ipc_contract::ReadAttachmentParams {
+                id: md_att.id.clone(),
+                offset: 0,
+                max_bytes: None,
+                as_file: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        md_read
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Nexus Organizations Digest")
+    );
+    assert!(md_read.view_path.is_none());
+
+    // 2. Read PNG -> materialized 0400 view file must be BYTE-FOR-BYTE identical (zero EXIF strip!).
+    let png_att = msg
+        .attachments
+        .iter()
+        .find(|a| a.name == "01-org-switcher.png")
+        .unwrap();
+    let png_read = andres
+        .engine
+        .read_attachment(
+            &andres.caller(),
+            &agentchat_ipc_contract::ReadAttachmentParams {
+                id: png_att.id.clone(),
+                offset: 0,
+                max_bytes: None,
+                as_file: false,
+            },
+        )
+        .await
+        .unwrap();
+    let view_path = std::path::PathBuf::from(png_read.view_path.as_deref().unwrap());
+    let materialized = std::fs::read(&view_path).unwrap();
+    assert_eq!(
+        materialized, png_bytes,
+        "PNG bytes (including tEXt/EXIF metadata) must arrive byte-for-byte untouched"
+    );
+
+    // 3. Verify server IMMEDIATELY hard-deleted all 4 blobs upon 1:1 ack (Fitz #889)!
+    let connection = db::default_connection().unwrap();
+    let rows = connection
+        .query(AssertSqlSafe("SELECT COUNT(*) FROM blobs"))
+        .select()
+        .await
+        .unwrap();
+    let remaining_blobs: i64 = rows[0].try_get(0).unwrap();
+    assert_eq!(
+        remaining_blobs, 0,
+        "server must hard-delete all 4 1:1 blobs immediately after Andres acked them"
+    );
+
+    // 4. Disabling attachments refuses sends cleanly with ATTACHMENTS_DISABLED_MESSAGE.
+    fitz.engine
+        .set_attachment_outbound_policy(
+            &fitz.cli_tty_caller(),
+            agentchat_protocol::AttachmentOutboundPolicy::Disabled,
+        )
+        .await
+        .unwrap();
+    let disabled_err = fitz
+        .engine
+        .ask(
+            &fitz.caller(),
+            agentchat_ipc_contract::AskParams {
+                peer: "andres".into(),
+                text: "try while disabled".into(),
+                intent: Intent::Ask,
+                refs: Vec::new(),
+                attachments: vec![agentchat_ipc_contract::AttachmentInput {
+                    path: md_path.display().to_string(),
+                    caption: None,
+                }],
+                wait_s: Some(0),
+                thread: None,
+                turn_budget: None,
+            },
+        )
+        .await
+        .expect_err("Disabled policy must refuse attachment sends");
+    assert!(
+        disabled_err.to_string().contains("disabled"),
+        "expected disabled guidance, got: {disabled_err}"
+    );
+
+    fitz.stop();
+    andres.stop();
     server_task.abort();
 }
