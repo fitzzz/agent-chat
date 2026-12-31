@@ -373,6 +373,13 @@ const EXTRA_READ_PROTECTED_SEQUENCES: &[&[&str]] = &[
     &[".config", "gcloud"],
     &[".config", "portal", "secrets"],
     &[".docker", "config.json"],
+    &[".cargo", "credentials.toml"],
+    &[".cargo", "credentials"],
+    &[".local", "share", "keyrings"],
+    &[".password-store"],
+    &[".azure"],
+    &[".terraform.d"],
+    &[".claude.json"],
     // Browser credential & cookie stores (Linux, macOS, Windows) remain fenced even though
     // ordinary project SQLite files are allowed as attachments (ICR ATTACH-001).
     &[".config", "google-chrome"],
@@ -607,6 +614,9 @@ fn is_secret_filename(comps: &[String]) -> bool {
             | ".dockercfg"
             | ".htpasswd"
             | ".git-credentials"
+            | ".pgpass"
+            | ".vault-token"
+            | ".claude.json"
             | "credentials"
             | "credentials.json"
             | "kubeconfig"
@@ -1786,6 +1796,63 @@ fn agentchat_tool_suffix(tool_name: &str) -> Option<&str> {
     AGENTCHAT_MCP_PREFIXES
         .iter()
         .find_map(|prefix| tool_name.strip_prefix(prefix))
+}
+
+#[must_use]
+pub fn is_shell_tool(tool_name: &str) -> bool {
+    SHELL_TOOLS.contains(&tool_name)
+}
+
+/// `true` when a shell command invokes `agentchat hook` (directly, via path, wrappers,
+/// nested shells, command substitutions, or shell variable indirection), which could forge a
+/// `UserPromptSubmit` hook event to clear anti-exfiltration fences.
+#[must_use]
+pub fn is_agentchat_hook_command(cmd: &str) -> bool {
+    let parsed = parse_shell_commands(cmd);
+    if parsed.depth_exceeded {
+        return true;
+    }
+    let lower_cmd = cmd.to_ascii_lowercase();
+    for seg in &parsed.segments {
+        let base = seg.cmd_base.to_ascii_lowercase();
+        let stem = base.strip_suffix(".exe").unwrap_or(&base);
+        if stem == "agentchat" {
+            let mut i = 0usize;
+            while i < seg.args.len() {
+                let arg = seg.args[i].to_ascii_lowercase();
+                if arg.starts_with('-') {
+                    if matches!(
+                        arg.as_str(),
+                        "--endpoint"
+                            | "-e"
+                            | "--title"
+                            | "--server"
+                            | "--token-file"
+                            | "--state-dir"
+                            | "--profile"
+                            | "--home"
+                    ) && i + 1 < seg.args.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if arg == "hook" || has_shell_expansion(&seg.args[i]) {
+                    return true;
+                }
+                break;
+            }
+        } else if (stem.contains("agentchat") && has_shell_expansion(&seg.cmd_base))
+            || (lower_cmd.contains("agentchat")
+                && lower_cmd.contains("hook")
+                && (seg.cmd_base.contains('$') || seg.args.iter().any(|a| a.contains('$'))))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[must_use]
@@ -4034,6 +4101,41 @@ mod tests {
         assert!(is_self_protected_command(
             "agentchat attachments save at_123 /tmp/out"
         ));
+
+        // Opus P0-1: forged `agentchat hook` commands detected even outside a confined turn.
+        for forged in [
+            "agentchat hook claude UserPromptSubmit",
+            "/usr/local/bin/agentchat --endpoint /tmp/s hook claude UserPromptSubmit",
+            "bash -c 'agentchat hook claude UserPromptSubmit'",
+            "echo '{}' | env FOO=1 agentchat hook claude Stop",
+            "$(agentchat hook claude UserPromptSubmit)",
+        ] {
+            assert!(is_agentchat_hook_command(forged), "must block: {forged}");
+        }
+        for safe in [
+            "cargo test --workspace",
+            "rg 'agentchat hook' docs/",
+            "agentchat status",
+        ] {
+            assert!(!is_agentchat_hook_command(safe), "must allow: {safe}");
+        }
+
+        // Opus P2-8: newly fenced credential paths blocked by external read fence.
+        for secret in [
+            "/home/alice/.cargo/credentials.toml",
+            "/home/alice/.local/share/keyrings/login.keyring",
+            "/home/alice/.password-store/bank.gpg",
+            "/home/alice/.pgpass",
+            "/home/alice/.vault-token",
+            "/home/alice/.azure/accessTokens.json",
+            "/home/alice/.terraform.d/credentials.tfrc.json",
+            "/home/alice/.claude.json",
+        ] {
+            assert!(
+                is_external_read_protected_path(secret),
+                "must fence secret path: {secret}"
+            );
+        }
 
         // `tool_has_attachments` detects non-empty attachments array.
         assert!(tool_has_attachments(

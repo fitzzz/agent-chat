@@ -2,9 +2,10 @@
 //! ICR ATTACH-001).
 //!
 //! Supports up to 25 MiB (`BLOB_PART_SEALED_MAX_BYTES = 26_214_400`) encrypted parts with a
-//! dedicated 60-second per-part transfer timeout, strict response-size bounds, and coarse status
-//! code mapping (`401/403 -> Unauthorized`, `404/410 -> NotFound`, `409 -> Conflict`,
-//! `413 -> TooLarge`, `429 -> Quota`, `503 -> Unsupported`).
+//! dedicated 300-second per-part transfer timeout (supporting slow uplinks, Opus P1-7), strict
+//! response-size bounds, and coarse status code mapping (`401/403 -> Unauthorized`,
+//! `404/410 -> NotFound`, `409 -> Conflict`, `413 -> TooLarge`, `429 -> Quota`,
+//! `501 -> Unsupported`, `503 -> Network` transient retry).
 
 use std::time::Duration;
 
@@ -26,8 +27,9 @@ pub const HEADER_PART_SHA256: &str = "x-agentchat-part-sha256";
 /// HTTP header carrying the unpadded base64url `fetch_token` derived via HKDF-SHA256.
 pub const HEADER_BLOB_TOKEN: &str = "x-agentchat-blob-token";
 
-/// Per-part transfer timeout for uploading or downloading up to 25 MiB encrypted parts (`T-163`).
-pub const BLOB_PART_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-part transfer timeout for uploading or downloading up to 25 MiB encrypted parts (`T-163`,
+/// raised to 5 minutes for slow uplinks — Opus P1-7).
+pub const BLOB_PART_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -62,7 +64,10 @@ fn map_blob_status(status: StatusCode, body: String) -> BlobError {
         StatusCode::CONFLICT => BlobError::Conflict,
         StatusCode::PAYLOAD_TOO_LARGE => BlobError::TooLarge,
         StatusCode::TOO_MANY_REQUESTS => BlobError::Quota,
-        StatusCode::SERVICE_UNAVAILABLE => BlobError::Unsupported,
+        StatusCode::NOT_IMPLEMENTED => BlobError::Unsupported,
+        StatusCode::SERVICE_UNAVAILABLE => {
+            BlobError::Network(format!("HTTP 503 Service Unavailable: {body}"))
+        }
         other => BlobError::Network(format!("HTTP {other}: {body}")),
     }
 }

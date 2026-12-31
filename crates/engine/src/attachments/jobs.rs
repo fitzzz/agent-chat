@@ -34,8 +34,10 @@ use crate::room::model::{DeliveryClass, FanoutSpec, HostRoomMember, MessageParts
 pub const ATTACHMENT_JOBS_KEY: &str = "agentchat/attachment-jobs-v1";
 pub(crate) const ATTACHMENT_JOBS_AAD: &[u8] = b"agentchat/v1/attachment-jobs-v1";
 
-/// Maximum concurrent part PUTs per blob upload.
+/// Maximum concurrent part PUTs for small (<= 1 MiB) parts; larger parts upload 1 at a time so
+/// slow uplinks do not split bandwidth (Opus P1-7).
 const UPLOAD_CONCURRENCY: usize = 2;
+const LARGE_PART_SEQUENTIAL_THRESHOLD_BYTES: u32 = 1_024 * 1_024;
 
 /// One encrypted blob tracked inside a [`PendingUploadJob`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,12 +203,14 @@ pub(crate) enum UploadRunOutcome {
 }
 
 fn is_permanent_blob_error(err: &BlobError) -> bool {
+    // Opus P2-10: treat `BlobError::Quota` (HTTP 429 rate-limit/quota) and `BlobError::Network`
+    // (including HTTP 503 during rolling server deploys) as transient retries rather than
+    // permanently aborting the upload job.
     matches!(
         err,
         BlobError::Unsupported
             | BlobError::Unauthorized
             | BlobError::TooLarge
-            | BlobError::Quota
             | BlobError::Conflict
     )
 }
@@ -226,6 +230,8 @@ fn static_mime_for_kind(mime: &str) -> &'static str {
         "image/jpeg" => "image/jpeg",
         "image/webp" => "image/webp",
         "image/gif" => "image/gif",
+        "image/heic" => "image/heic",
+        "image/avif" => "image/avif",
         "application/pdf" => "application/pdf",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -397,18 +403,52 @@ impl Engine {
                 if engine.inner.shutdown.is_cancelled() {
                     break;
                 }
-                let cancelled = engine
-                    .state()
-                    .attachment_jobs
-                    .get(&task)
-                    .is_none_or(|j| j.cancelled);
-                if cancelled {
+                let maybe_job = engine.state().attachment_jobs.get(&task).cloned();
+                let Some(job_snap) = maybe_job else {
+                    break;
+                };
+                if job_snap.cancelled {
+                    break;
+                }
+                // Opus P1-7: enforce a terminal deadline at `blob.expires_at` so a job never
+                // stays `Uploading` forever on an unreachable uplink.
+                let now = engine.now();
+                if job_snap.blobs.iter().any(|b| now >= b.expires_at) {
+                    engine.abort_upload_job(&task, ReasonCode::Expired).await;
                     break;
                 }
                 match engine.upload_job_blobs(&task).await {
                     Ok(()) => {
-                        let _ = engine.finalize_upload_job(&task, None).await;
-                        break;
+                        // Astra P1-3: retry `finalize_upload_job` on transient relay errors
+                        // instead of breaking out of the loop!
+                        match engine.finalize_upload_job(&task, None).await {
+                            Ok(_) => break,
+                            Err(
+                                EngineError::Forbidden(_)
+                                | EngineError::Invalid(_)
+                                | EngineError::NotFound(_),
+                            ) => {
+                                engine
+                                    .abort_upload_job(&task, ReasonCode::NotAuthorized)
+                                    .await;
+                                break;
+                            }
+                            Err(err) => {
+                                attempt = attempt.saturating_add(1);
+                                tracing::debug!(
+                                    target: "agentchat::attachments",
+                                    %task,
+                                    %err,
+                                    attempt,
+                                    "transient finalize_upload_job failure; retrying"
+                                );
+                                let delay_s = (1u64 << attempt.min(5)).min(30);
+                                tokio::select! {
+                                    () = engine.inner.shutdown.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_secs(delay_s)) => {}
+                                }
+                            }
+                        }
                     }
                     Err(err) if is_permanent_blob_error(&err) => {
                         engine
@@ -445,6 +485,98 @@ impl Engine {
         }
     }
 
+    /// Refreshes active room member grants and anchor grant for host group jobs before each
+    /// `POST /blobs` attempt so a single departed/revoked member never fails the whole upload
+    /// when other capable room members remain active (Astra P1-4).
+    async fn refresh_host_group_job_grants(
+        &self,
+        task: &TaskId,
+    ) -> Result<(GrantId, Vec<GrantId>, bool), BlobError> {
+        let job = self
+            .state()
+            .attachment_jobs
+            .get(task)
+            .cloned()
+            .ok_or(BlobError::NotFound)?;
+
+        let (room_session, required_target) = match &job.target {
+            PendingUploadTarget::HostGroupFanout { room_session, .. } => (room_session, None),
+            PendingUploadTarget::HostGroupDirected {
+                room_session,
+                target_grant,
+                ..
+            } => (room_session, Some(target_grant)),
+            PendingUploadTarget::Envelope { .. } => {
+                return Ok((job.grant, job.recipient_grants, false));
+            }
+        };
+
+        let (live_remotes, has_local_member) = {
+            let st = self.state();
+            let Some(hr) = st.host_rooms.get(room_session) else {
+                return Err(BlobError::Unauthorized);
+            };
+            if let Some(tg) = required_target
+                && !hr.members.contains_key(tg)
+            {
+                return Err(BlobError::Unauthorized);
+            }
+            let mut remotes = Vec::new();
+            let mut has_local = false;
+            for m in hr.members.values() {
+                if !crate::room::roster::member_attachments_capable(&st, m) {
+                    continue;
+                }
+                if m.local_pair {
+                    has_local = true;
+                } else {
+                    remotes.push(m.grant.clone());
+                }
+            }
+            (remotes, has_local)
+        };
+
+        if live_remotes.is_empty() {
+            if has_local_member {
+                // All remaining capable members are on this same PC — skip remote blob upload.
+                return Ok((job.grant, Vec::new(), true));
+            }
+            return Err(BlobError::Unauthorized);
+        }
+
+        // Preserve any originally targeted subset that is still live; fall back to full live
+        // remote cohort if all originally listed grants were replaced/rebound.
+        let mut filtered: Vec<GrantId> = job
+            .recipient_grants
+            .iter()
+            .filter(|g| live_remotes.contains(g))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            if required_target.is_some() {
+                return Err(BlobError::Unauthorized);
+            }
+            filtered = live_remotes;
+        }
+        let anchor = if filtered.contains(&job.grant) {
+            job.grant.clone()
+        } else {
+            filtered[0].clone()
+        };
+
+        if anchor != job.grant || filtered != job.recipient_grants {
+            {
+                let mut st = self.state();
+                if let Some(j) = st.attachment_jobs.get_mut(task) {
+                    j.grant = anchor.clone();
+                    j.recipient_grants = filtered.clone();
+                }
+            }
+            self.persist_attachment_jobs().await;
+        }
+        Ok((anchor, filtered, false))
+    }
+
     /// Uploads all remaining parts and calls `complete` for every blob in `task`.
     async fn upload_job_blobs(&self, task: &TaskId) -> Result<(), BlobError> {
         let job = {
@@ -454,6 +586,12 @@ impl Engine {
         .ok_or(BlobError::NotFound)?;
         if job.cancelled {
             return Err(BlobError::NotFound);
+        }
+
+        let (active_grant, active_recipients, skip_remote_upload) =
+            self.refresh_host_group_job_grants(task).await?;
+        if skip_remote_upload {
+            return Ok(());
         }
 
         for blob_idx in 0..job.blobs.len() {
@@ -482,8 +620,8 @@ impl Engine {
 
             let req = CreateBlobRequest {
                 id: blob_entry.blob.clone(),
-                grant: job.grant.clone(),
-                recipient_grants: job.recipient_grants.clone(),
+                grant: active_grant.clone(),
+                recipient_grants: active_recipients.clone(),
                 fetch_verifier: B64(keys.fetch_verifier.to_vec()),
                 sealed_bytes,
                 part_bytes: sealed_part_bytes,
@@ -512,7 +650,13 @@ impl Engine {
                 .filter(|p| !server_uploaded.contains(p))
                 .collect();
 
-            // Upload missing parts with bounded concurrency (2 concurrent PUTs).
+            // Upload > 1 MiB parts sequentially (1 at a time) so slow uplinks never split
+            // bandwidth across concurrent 25 MiB PUTs (Opus P1-7).
+            let concurrency = if blob_entry.part_size > LARGE_PART_SEQUENTIAL_THRESHOLD_BYTES {
+                1
+            } else {
+                UPLOAD_CONCURRENCY
+            };
             let blob_id = blob_entry.blob.clone();
             let part_hashes = blob_entry.part_sha256s.clone();
             let results: Vec<Result<u32, BlobError>> = stream::iter(missing_parts)
@@ -538,7 +682,7 @@ impl Engine {
                         Ok(part_idx)
                     }
                 })
-                .buffer_unordered(UPLOAD_CONCURRENCY)
+                .buffer_unordered(concurrency)
                 .collect()
                 .await;
 
@@ -653,6 +797,9 @@ impl Engine {
             return Err(EngineError::NotFound(format!("upload job {task}")));
         };
         if job.cancelled {
+            for b in &job.blobs {
+                let _ = self.inner.blobs.delete(&b.blob).await;
+            }
             self.cleanup_upload_job(task, &job).await;
             return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
         }
@@ -941,6 +1088,13 @@ impl Engine {
             .map(|b| b.to_sent_summary(final_state, fail_reason))
             .collect();
 
+        // Astra P1-3: if finalization returned Held/Blocked, revoke every uploaded server blob
+        // before removing the local upload job so no orphan ciphertext remains on the server.
+        if !sent_ok {
+            for b in &job.blobs {
+                let _ = self.inner.blobs.delete(&b.blob).await;
+            }
+        }
         self.cleanup_upload_job(task, &job).await;
         {
             let mut st = self.state();
@@ -954,6 +1108,7 @@ impl Engine {
                         b.attachment_id.clone(),
                         StoredAttachment {
                             id: b.attachment_id.clone(),
+                            wire_id: None,
                             blob: b.blob.clone(),
                             secret: b.secret.clone(),
                             ticket: task.clone(),
@@ -996,11 +1151,15 @@ impl Engine {
         Ok(send_outcome)
     }
 
-    /// Aborts a failed or revoked upload job, cleans up outbound parts, and updates ticket state.
+    /// Aborts a failed or revoked upload job, revokes any uploaded server blobs, cleans up
+    /// outbound parts, and updates ticket state (Astra P1-3).
     pub(crate) async fn abort_upload_job(&self, task: &TaskId, reason: ReasonCode) {
         let Some(job) = self.state().attachment_jobs.get(task).cloned() else {
             return;
         };
+        for b in &job.blobs {
+            let _ = self.inner.blobs.delete(&b.blob).await;
+        }
         let summaries: Vec<SentAttachmentSummary> = job
             .blobs
             .iter()
@@ -1050,6 +1209,7 @@ impl Engine {
                     b.attachment_id.clone(),
                     StoredAttachment {
                         id: b.attachment_id.clone(),
+                        wire_id: None,
                         blob: b.blob.clone(),
                         secret: b.secret.clone(),
                         ticket: task.clone(),

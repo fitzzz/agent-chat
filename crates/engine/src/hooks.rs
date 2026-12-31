@@ -129,14 +129,19 @@ impl Engine {
         }
 
         if matches!(event.as_str(), "userpromptsubmit" | "user_prompt_submit") {
-            let is_daemon_or_machine = extract_prompt_input(&params.payload).is_some_and(|text| {
+            let prompt_class =
+                extract_prompt_input(&params.payload).map(|text| classify_prompt(&text));
+            let is_daemon_or_machine = prompt_class.is_some_and(|c| {
                 matches!(
-                    classify_prompt(&text),
+                    c,
                     PromptClass::AgentChatWake | PromptClass::MachineNotification
                 )
             });
             if !is_daemon_or_machine {
                 self.clear_peer_widening_fence(endpoint);
+            }
+            if prompt_class.is_none_or(|c| c == PromptClass::Human) {
+                self.clear_peer_influenced(endpoint);
             }
         }
 

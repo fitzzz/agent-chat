@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -199,7 +200,25 @@ impl PrivateFs for LinuxPrivateFs {
                 path.display()
             )));
         }
-        if let Ok(canon) = std::fs::canonicalize(path)
+        // Resolve the opened fd's real kernel path via `/proc/self/fd/<fd>` (100% safe Rust,
+        // Opus P1-1) so a concurrent parent-directory symlink swap is caught before any read.
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(fd_path) = std::fs::read_link(&fd_link) {
+            if is_linux_pseudo_fs(&fd_path) {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "refusing pseudo-filesystem target {}",
+                    fd_path.display()
+                )));
+            }
+            if let Ok(lmeta) = std::fs::symlink_metadata(path)
+                && (lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino())
+            {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} changed concurrently during open",
+                    path.display()
+                )));
+            }
+        } else if let Ok(canon) = std::fs::canonicalize(path)
             && is_linux_pseudo_fs(&canon)
         {
             return Err(PlatformError::PermissionDenied(format!(
@@ -263,6 +282,18 @@ impl PrivateFs for LinuxPrivateFs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io("remove", path, &e)),
         }
+    }
+
+    fn opened_file_identity(&self, file: &File) -> (Option<PathBuf>, Option<(u64, u64)>) {
+        let real_path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok();
+        let dev_ino = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+        (real_path, dev_ino)
+    }
+
+    fn path_file_identity(&self, path: &Path) -> Option<(u64, u64)> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
     }
 
     fn create_private_file(&self, path: &Path) -> Result<File, PlatformError> {

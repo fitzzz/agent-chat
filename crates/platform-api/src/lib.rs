@@ -488,6 +488,19 @@ pub trait PrivateFs: Send + Sync {
     /// treating missing files as `Ok(())`.
     fn remove_file_if_exists(&self, path: &Path) -> Result<(), PlatformError>;
 
+    /// Resolves the opened regular file handle's kernel-verified canonical path and/or opaque
+    /// inode identity `(dev, ino)` when supported by the OS, allowing callers to detect
+    /// concurrent parent-directory symlink swaps between path fencing and opening.
+    fn opened_file_identity(&self, _file: &std::fs::File) -> (Option<PathBuf>, Option<(u64, u64)>) {
+        (None, None)
+    }
+
+    /// Captures the pre-open opaque inode identity `(dev, ino)` of `path` without following a
+    /// final symlink when supported by the OS.
+    fn path_file_identity(&self, _path: &Path) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Creates a new owner-only read/write file at `path` (`0600` on Unix; inherits owner-only
     /// DACL on Windows) failing if `path` already exists. Used for ephemeral staging snapshots.
     fn create_private_file(&self, path: &Path) -> Result<std::fs::File, PlatformError> {

@@ -1076,6 +1076,17 @@ pub enum VaultError {
 
 type StagedRangeReader = Box<dyn Fn(u64, usize) -> Result<Vec<u8>, VaultError> + Send + Sync>;
 
+/// Kernel-observed identity of the opened source file handle captured during staging (used by
+/// `engine::attachments::outbound` to detect parent-directory symlink swaps between path fencing
+/// and `open_regular_nofollow` — Opus P1-1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedSourceIdentity {
+    /// Kernel-resolved real path of the opened handle when supported by the OS platform crate.
+    pub real_path: Option<PathBuf>,
+    /// Opaque `(dev, ino)` file identity of the opened handle when supported by the OS.
+    pub dev_ino: Option<(u64, u64)>,
+}
+
 /// Immutable daemon-owned staging snapshot of an outbound source file.
 ///
 /// Dropping a `StagedFile` deletes its ephemeral staging file automatically via the RAII cleanup
@@ -1085,6 +1096,7 @@ pub struct StagedFile {
     size: u64,
     sha256: [u8; 32],
     head: Vec<u8>,
+    source_identity: StagedSourceIdentity,
     reader: StagedRangeReader,
     cleanup: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -1114,9 +1126,23 @@ impl StagedFile {
             size,
             sha256,
             head,
+            source_identity: StagedSourceIdentity::default(),
             reader: Box::new(reader),
             cleanup: Some(Box::new(cleanup)),
         }
+    }
+
+    /// Attaches kernel-observed identity of the opened source handle (Opus P1-1).
+    #[must_use]
+    pub fn with_source_identity(mut self, identity: StagedSourceIdentity) -> Self {
+        self.source_identity = identity;
+        self
+    }
+
+    /// Kernel-observed identity of the opened source handle, if available on this OS/vault.
+    #[must_use]
+    pub fn source_identity(&self) -> &StagedSourceIdentity {
+        &self.source_identity
     }
 
     /// Creates an in-memory staged snapshot (used by `MemVault` in tests).
@@ -1130,6 +1156,7 @@ impl StagedFile {
             size,
             sha256,
             head,
+            source_identity: StagedSourceIdentity::default(),
             reader: Box::new(move |offset, len| {
                 let start = usize::try_from(offset)
                     .map_err(|_| VaultError::Integrity("staged read offset overflow".into()))?;
@@ -1195,6 +1222,23 @@ pub trait AttachmentVault: Send + Sync {
         id: &AttachmentId,
         sealed_parts: &[Vec<u8>],
     ) -> Result<(), VaultError>;
+    /// Copies an already-stored sealed blob (`from`) to a newly receiver-minted local `AttachmentId`
+    /// (`to`) for same-PC loopback isolation (Opus P0-2).
+    async fn copy_received_sealed(
+        &self,
+        from: &AttachmentId,
+        to: &AttachmentId,
+    ) -> Result<(), VaultError>;
+    /// Opens, AEAD-verifies, and decrypts all parts of a stored received sealed blob in RAM (used
+    /// to recover from local vault on server 404 before marking `Unavailable` and to verify
+    /// same-PC loopback blobs).
+    async fn read_received_plaintext(
+        &self,
+        id: &AttachmentId,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+    ) -> Result<Vec<u8>, VaultError>;
     #[allow(
         clippy::too_many_arguments,
         reason = "ICR ATTACH-001 frozen AttachmentVault::read_text_page port signature"
@@ -1280,6 +1324,22 @@ impl AttachmentVault for NoAttachmentVault {
         _sealed_parts: &[Vec<u8>],
     ) -> Result<(), VaultError> {
         Err(VaultError::NotImplemented("store_received_sealed"))
+    }
+    async fn copy_received_sealed(
+        &self,
+        _from: &AttachmentId,
+        _to: &AttachmentId,
+    ) -> Result<(), VaultError> {
+        Err(VaultError::NotImplemented("copy_received_sealed"))
+    }
+    async fn read_received_plaintext(
+        &self,
+        _id: &AttachmentId,
+        _keys: &BlobKeys,
+        _layout: &BlobLayout,
+        _plain_size: u64,
+    ) -> Result<Vec<u8>, VaultError> {
+        Err(VaultError::NotImplemented("read_received_plaintext"))
     }
     async fn read_text_page(
         &self,

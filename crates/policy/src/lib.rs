@@ -49,10 +49,12 @@ pub use attach::{
     AttachCaller, AttachFacts, AttachScope, AttachVerdict, AttachmentFrame, AttachmentLine,
     DENIED_PATH_MESSAGE, EMPTY_FILE_MESSAGE, ENCRYPTED_PDF_BLOCKED_MESSAGE,
     EXECUTABLE_BLOCKED_MESSAGE, FILE_TOO_LARGE_MESSAGE, IMAGE_DIMS_EXCEEDED_MESSAGE,
-    MAX_ATTACHMENT_CAPTION_CHARS, OFFICE_MACRO_BLOCKED_MESSAGE, OutboundAttachment,
-    OutboundAttachmentInput, SAFE_FILE_NAME_MAX_CHARS, SCOPE_DENIED_MESSAGE, SafeFileName,
-    UNSUPPORTED_BINARY_BLOCKED_MESSAGE, attach_scope, clear_outbound_attachment,
-    frame_attachment_list, frame_peer_attachment, is_attachment_view_path,
+    IMAGE_DIMS_UNREADABLE_MESSAGE, MAX_ATTACHMENT_CAPTION_CHARS, MAX_BLOB_PARTS,
+    OFFICE_MACRO_BLOCKED_MESSAGE, OutboundAttachment, OutboundAttachmentInput,
+    SAFE_FILE_NAME_MAX_CHARS, SCOPE_DENIED_MESSAGE, SafeFileName,
+    UNSUPPORTED_BINARY_BLOCKED_MESSAGE, attach_scope, attachment_view_endpoint_hash,
+    clear_outbound_attachment, frame_attachment_list, frame_peer_attachment,
+    is_attachment_view_path, path_touches_attachment_views,
 };
 pub use sanitize::{
     has_mixed_script_token, is_forbidden_code_point, normalize_nfc, removal_total, sanitize,
@@ -3361,7 +3363,8 @@ pub struct PeerFrame<'a> {
     pub text: &'a str,
 }
 
-const fn demote_sentinel(c: char) -> char {
+#[must_use]
+pub const fn demote_sentinel(c: char) -> char {
     match c {
         FRAME_OPEN_SENTINEL => '[',
         FRAME_CLOSE_SENTINEL => ']',

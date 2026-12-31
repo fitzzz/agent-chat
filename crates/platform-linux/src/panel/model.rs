@@ -1544,4 +1544,64 @@ mod tests {
             "Line1\nLine2!"
         );
     }
+
+    #[test]
+    fn card_model_renders_one_file_and_multi_file_attachment_chips_sanitized() {
+        use agentchat_protocol::AttachmentKind;
+        use agentchat_viewmodel::AttachmentSummaryView;
+
+        let mut single = ask_card();
+        single.attachments = vec![AttachmentSummaryView {
+            id: "at_01J00000000000000000000001".into(),
+            name: "a\u{202e}gpj.exe\x1b[31m.png".into(),
+            kind: AttachmentKind::Image,
+            mime: "image/png".into(),
+            size_bytes: 4096,
+            dims: Some((640, 480)),
+            caption: None,
+            chips: Vec::new(),
+        }];
+        let m1 = card_model(&single, CardLayout::Floating);
+        let c1 = m1.cautions.expect("single-file chip present");
+        assert!(c1.starts_with("1 file (agpj.exe.png)"), "{c1}");
+        assert!(!c1.contains('\u{202e}'));
+        assert!(!c1.contains('\x1b'));
+
+        let mut multi = ask_card();
+        multi.attachments = vec![
+            AttachmentSummaryView {
+                id: "at_01J00000000000000000000001".into(),
+                name: "a.png".into(),
+                kind: AttachmentKind::Image,
+                mime: "image/png".into(),
+                size_bytes: 100,
+                dims: Some((10, 10)),
+                caption: None,
+                chips: Vec::new(),
+            },
+            AttachmentSummaryView {
+                id: "at_01J00000000000000000000002".into(),
+                name: "b.pdf".into(),
+                kind: AttachmentKind::Pdf,
+                mime: "application/pdf".into(),
+                size_bytes: 200,
+                dims: None,
+                caption: None,
+                chips: Vec::new(),
+            },
+            AttachmentSummaryView {
+                id: "at_01J00000000000000000000003".into(),
+                name: "c.md".into(),
+                kind: AttachmentKind::Text,
+                mime: "text/markdown".into(),
+                size_bytes: 50,
+                dims: None,
+                caption: None,
+                chips: Vec::new(),
+            },
+        ];
+        let m3 = card_model(&multi, CardLayout::Floating);
+        let c3 = m3.cautions.expect("multi-file chip present");
+        assert!(c3.starts_with("3 files"), "{c3}");
+    }
 }

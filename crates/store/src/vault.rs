@@ -23,7 +23,7 @@ use agentchat_crypto::{
     expected_sealed_len, open_blob_part,
 };
 use agentchat_platform_api::{PlatformError, PrivateFs, ReceivedFiles};
-use agentchat_ports::{AttachmentVault, StagedFile, VaultError};
+use agentchat_ports::{AttachmentVault, StagedFile, StagedSourceIdentity, VaultError};
 use agentchat_protocol::{AttachmentId, BlobId, Timestamp};
 use agentchat_scanner::ViewExt;
 use async_trait::async_trait;
@@ -34,12 +34,6 @@ const MAX_SOURCE_PATH_BYTES: usize = 4_096;
 const STAGE_COPY_BUF_BYTES: usize = 64 * 1024;
 const STAGE_HEAD_CAP_BYTES: usize = 64 * 1024;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-const RESERVED_WINDOWS_DEVICES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
-    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
-    "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -78,17 +72,6 @@ fn validate_lexical_path(path: &Path) -> Result<(), VaultError> {
             "refusing UNC or device path: {}",
             path.display()
         )));
-    }
-    for seg in raw.split(['/', '\\']) {
-        let stem = seg.split('.').next().unwrap_or(seg).trim_end();
-        if RESERVED_WINDOWS_DEVICES
-            .iter()
-            .any(|dev| stem.eq_ignore_ascii_case(dev))
-        {
-            return Err(VaultError::InvalidPath(format!(
-                "refusing reserved device name `{seg}`"
-            )));
-        }
     }
     Ok(())
 }
@@ -479,6 +462,11 @@ impl AttachmentVault for FsAttachmentVault {
                     resolved.display()
                 )));
             }
+            // Capture kernel-observed identity of the opened handle BEFORE copying any bytes
+            // via Ring-1 `PrivateFs::opened_file_identity` so `outbound.rs` catches any concurrent
+            // parent-directory symlink swap without OS-specific code in Ring 2 (Law L1 / Opus P1-1).
+            let (real_path, dev_ino) = inner.fs.opened_file_identity(&src);
+            let source_identity = StagedSourceIdentity { real_path, dev_ino };
             if before.len() == 0 {
                 return Err(VaultError::EmptyFile);
             }
@@ -583,7 +571,8 @@ impl AttachmentVault for FsAttachmentVault {
                 move || {
                     let _ = cleanup_fs.remove_file_if_exists(&cleanup_path);
                 },
-            ))
+            )
+            .with_source_identity(source_identity))
         })
         .await
     }
@@ -662,6 +651,60 @@ impl AttachmentVault for FsAttachmentVault {
                 .fs
                 .write_readonly_quarantine_file(&path, &combined, false)
                 .map_err(map_platform_err)
+        })
+        .await
+    }
+
+    async fn copy_received_sealed(
+        &self,
+        from: &AttachmentId,
+        to: &AttachmentId,
+    ) -> Result<(), VaultError> {
+        if from == to {
+            return Ok(());
+        }
+        let from = from.clone();
+        let to = to.clone();
+        self.run_blocking(move |inner| {
+            let src_path = inner.blob_file_path(&from);
+            let mut src = inner
+                .fs
+                .open_regular_nofollow(&src_path)
+                .map_err(map_platform_err)?;
+            let mut bytes = Vec::new();
+            src.read_to_end(&mut bytes)
+                .map_err(|e| VaultError::Io(format!("read {}: {e}", src_path.display())))?;
+            if bytes.is_empty() {
+                return Err(VaultError::Integrity(
+                    "cannot copy empty sealed attachment".into(),
+                ));
+            }
+            inner
+                .fs
+                .ensure_private_dir(&inner.blobs_dir())
+                .map_err(map_platform_err)?;
+            let dst_path = inner.blob_file_path(&to);
+            inner
+                .fs
+                .write_readonly_quarantine_file(&dst_path, &bytes, false)
+                .map_err(map_platform_err)
+        })
+        .await
+    }
+
+    async fn read_received_plaintext(
+        &self,
+        id: &AttachmentId,
+        keys: &BlobKeys,
+        layout: &BlobLayout,
+        plain_size: u64,
+    ) -> Result<Vec<u8>, VaultError> {
+        let id = id.clone();
+        let keys = keys.clone();
+        let layout = layout.clone();
+        self.run_blocking(move |inner| {
+            let plain = inner.decrypt_all_plaintext(&id, &keys, &layout, plain_size)?;
+            Ok(plain.to_vec())
         })
         .await
     }

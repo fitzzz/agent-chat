@@ -141,13 +141,37 @@ fn write_zone_identifier(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+const RESERVED_WINDOWS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
+    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+    "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn validate_windows_file_path(path: &Path) -> Result<(), PlatformError> {
+    validate_safe_file_path(path)?;
+    let raw = path.to_string_lossy();
+    for seg in raw.split(['/', '\\']) {
+        let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+        if RESERVED_WINDOWS_DEVICES
+            .iter()
+            .any(|dev| stem.eq_ignore_ascii_case(dev))
+        {
+            return Err(PlatformError::PermissionDenied(format!(
+                "refusing reserved Windows device path component `{seg}` in {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Windows [`PrivateFs`] implementation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsPrivateFs;
 
 impl PrivateFs for WindowsPrivateFs {
     fn open_regular_nofollow(&self, path: &Path) -> Result<File, PlatformError> {
-        validate_safe_file_path(path)?;
+        validate_windows_file_path(path)?;
         #[cfg(windows)]
         {
             use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -167,6 +191,15 @@ impl PrivateFs for WindowsPrivateFs {
             if !meta.file_type().is_file() {
                 return Err(PlatformError::PermissionDenied(format!(
                     "{} is not a regular disk file",
+                    path.display()
+                )));
+            }
+            if let Ok(lmeta) = std::fs::symlink_metadata(path)
+                && ((lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || lmeta.file_size() != meta.file_size())
+            {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} changed concurrently during open",
                     path.display()
                 )));
             }

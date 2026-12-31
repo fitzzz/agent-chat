@@ -484,6 +484,8 @@ impl Engine {
     /// Idempotent: returns `1` when an active endpoint newly transitions to parked, `0` when it
     /// had no active shares or was already parked.
     pub(crate) async fn park_dead_endpoint(&self, endpoint: &EndpointId, reason: &str) -> usize {
+        // Wipe ephemeral plaintext attachment views as soon as the session exits/parks (Opus P2-6).
+        self.remove_views_for_endpoint(endpoint).await;
         let (removed_hook, removed_anchor, removed_lease) = {
             let mut st = self.state();
             let h = st.hooks.remove(endpoint).is_some();

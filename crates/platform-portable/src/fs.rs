@@ -14,14 +14,10 @@ use async_trait::async_trait;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const RESERVED_WINDOWS_DEVICES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
-    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
-    "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// Rejects lexically unsafe attachment paths (empty, NUL, UNC network shares, Windows device
-/// prefixes, and reserved Windows device names) before any filesystem call.
+/// Rejects lexically unsafe attachment paths (empty, NUL, UNC network shares, and raw device
+/// prefixes) before any filesystem call. Windows reserved device names (`CON`, `AUX`, `NUL`,
+/// `PRN`, `COM1`..`LPT9`) are enforced strictly in `agentchat-platform-windows` so Linux and
+/// macOS developers can attach files like `aux.rs` or `con.md` (Opus P2-11).
 ///
 /// # Errors
 /// Returns [`PlatformError::PermissionDenied`] when `path` matches a forbidden lexical pattern.
@@ -42,19 +38,6 @@ pub fn validate_safe_file_path(path: &Path) -> Result<(), PlatformError> {
             "refusing UNC or device path: {}",
             path.display()
         )));
-    }
-    // Check every path component for reserved Windows device names (e.g. `CON`, `NUL.txt`).
-    for seg in raw.split(['/', '\\']) {
-        let stem = seg.split('.').next().unwrap_or(seg).trim_end();
-        if RESERVED_WINDOWS_DEVICES
-            .iter()
-            .any(|dev| stem.eq_ignore_ascii_case(dev))
-        {
-            return Err(PlatformError::PermissionDenied(format!(
-                "refusing reserved device path component `{seg}` in {}",
-                path.display()
-            )));
-        }
     }
     Ok(())
 }
@@ -268,8 +251,10 @@ mod tests {
         assert!(validate_safe_file_path(Path::new("//server/share/file.txt")).is_err());
         assert!(validate_safe_file_path(Path::new(r"\\?\C:\foo")).is_err());
         assert!(validate_safe_file_path(Path::new(r"\\.\PhysicalDrive0")).is_err());
-        assert!(validate_safe_file_path(Path::new("C:/tmp/CON.txt")).is_err());
-        assert!(validate_safe_file_path(Path::new("/tmp/NUL")).is_err());
+        assert!(validate_safe_file_path(Path::new("/tmp/aux.rs")).is_ok());
+        assert!(validate_safe_file_path(Path::new("/tmp/con.md")).is_ok());
+        assert!(validate_safe_file_path(Path::new("/tmp/nul.txt")).is_ok());
+        assert!(validate_safe_file_path(Path::new("/tmp/prn.csv")).is_ok());
         assert!(validate_safe_file_path(Path::new("/tmp/normal-file.png")).is_ok());
     }
 

@@ -24,7 +24,7 @@
 //!   are rung in arrival order once the turn ends (same-peer follow-ups flow during `Cooling`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentchat_connector_api::{ProcessRef, RingMode};
@@ -427,6 +427,61 @@ fn is_agentchat_send_tool(tool_name: &str) -> bool {
                 .map(|rest| rest.trim_start_matches('_'))
                 .is_some_and(|tool| matches!(tool, "ask" | "message"))
         })
+}
+
+/// Canonicalizes `path` (or its nearest existing ancestor when the leaf does not exist yet),
+/// normalizing Windows verbatim drive prefixes (`\\?\C:\...`) and lexical `..` segments so
+/// symlinks and `..` traversals targeting `attachments/view` are always resolved accurately.
+fn canonicalize_nearest_ancestor(path: &Path) -> String {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let raw = canon.to_string_lossy();
+        return crate::attachments::strip_windows_verbatim_drive(&raw).to_string();
+    }
+    // Walk up until an existing ancestor can be canonicalized, keeping trailing components.
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() || parent == cur {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = PathBuf::from(crate::attachments::strip_windows_verbatim_drive(
+                &canon_parent.to_string_lossy(),
+            ));
+            for seg in tail.into_iter().rev() {
+                if seg == ".." {
+                    out.pop();
+                } else if seg != "." {
+                    out.push(seg);
+                }
+            }
+            return out.to_string_lossy().into_owned();
+        }
+        cur = parent.to_path_buf();
+    }
+    // Virtual path (e.g. MemVault in tests): resolve lexical `.` and `..` cleanly.
+    let raw = path.to_string_lossy();
+    let stripped = crate::attachments::strip_windows_verbatim_drive(&raw);
+    let unified = stripped.replace('\\', "/");
+    let leading_slash = unified.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in unified.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
 }
 
 fn is_agentchat_attach_tool(tool_name: &str) -> bool {
@@ -1479,6 +1534,7 @@ impl Engine {
                 if active_endpoints.contains(&ep) {
                     parked_total += self.park_dead_endpoint(&ep, "host_absent").await;
                 } else {
+                    self.remove_views_for_endpoint(&ep).await;
                     let mut st = self.state();
                     st.host_endpoint_missing_since.remove(&ep);
                     if st.session_anchors.remove(&ep).is_some() {
@@ -1502,6 +1558,7 @@ impl Engine {
             if active_endpoints.contains(&ep) {
                 parked_total += self.park_dead_endpoint(&ep, "process_exit").await;
             } else {
+                self.remove_views_for_endpoint(&ep).await;
                 let mut st = self.state();
                 if st.session_anchors.remove(&ep).is_some() {
                     anchors_pruned = true;
@@ -2479,6 +2536,7 @@ impl Engine {
                 {
                     let mut st = self.state();
                     st.confined_turn_generation = st.confined_turn_generation.max(turn.generation);
+                    st.peer_influenced_endpoints.insert(ep.clone());
                     st.turns.insert(ep, turn.clone());
                 }
                 restored.push(turn);
@@ -2945,6 +3003,7 @@ impl Engine {
             }
             return Err(err);
         }
+        self.mark_peer_influenced(endpoint);
         for (t, _) in &resolved {
             if t.state == TaskState::DeliveryUncertain {
                 // Resuming an uncertain-wake ticket on content pull restores `Working` (ES-66).
@@ -3921,6 +3980,19 @@ impl Engine {
         // attachment view path or read of another session's view path is always hard-denied.
         if is_pre_tool {
             let (tool_name, tool_input) = extract_hook_tool(payload);
+            // Block forged `agentchat hook ...` shell commands whenever peer influence is active
+            // (even after `Stop` released a confined turn, Opus P0-1) so an injected agent cannot
+            // forge `UserPromptSubmit` to clear anti-exfiltration fences.
+            if (self.is_peer_influenced(endpoint)
+                || self.has_peer_widening_fence(endpoint, self.now()))
+                && agentchat_policy::confine::is_shell_tool(&tool_name)
+                && agentchat_policy::confine::tool_command(&tool_input)
+                    .is_some_and(|cmd| agentchat_policy::confine::is_agentchat_hook_command(&cmd))
+            {
+                return Some(block(
+                    agentchat_policy::confine::reasons::SELF_PROTECTED_COMMAND,
+                ));
+            }
             if is_agentchat_attach_tool(&tool_name)
                 && agentchat_policy::confine::tool_has_attachments(&tool_input)
             {
@@ -3947,44 +4019,84 @@ impl Engine {
                 }
             }
             let view_paths = tool_paths(&tool_input);
-            if view_paths
-                .iter()
-                .any(|p| agentchat_policy::is_attachment_view_path(p))
+            let parsed_harness = HarnessKind::parse(harness).unwrap_or(HarnessKind::Claude);
+            let is_read = is_read_tool(parsed_harness, &tool_name);
+            let own_hash = crate::attachments::index::endpoint_view_hash(endpoint);
+
+            // Hardened pre-confined attachment view isolation (Neon P1-1 / Opus P2-5):
+            // 1. Shell commands referencing `attachments/view` (normalized separators, case-
+            //    insensitive) are always blocked — agents must use their Read tool on their own
+            //    released view path, never shell utilities (`cat`, `chmod`, `rm`, `cp`).
+            if agentchat_policy::confine::is_shell_tool(&tool_name)
+                && let Some(cmd) = agentchat_policy::confine::tool_command(&tool_input)
             {
-                let parsed_harness = HarnessKind::parse(harness).unwrap_or(HarnessKind::Claude);
-                let is_read = is_read_tool(parsed_harness, &tool_name);
+                let norm_cmd = cmd.replace('\\', "/").to_ascii_lowercase();
+                let touches_view_in_cmd = norm_cmd.contains("attachments/view")
+                    || cmd.split_whitespace().any(|tok| {
+                        let cleaned = tok.trim_matches(|c: char| {
+                            matches!(c, '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                        });
+                        if cleaned.is_empty() {
+                            return false;
+                        }
+                        let canon = canonicalize_nearest_ancestor(Path::new(cleaned));
+                        agentchat_policy::path_touches_attachment_views(cleaned)
+                            || agentchat_policy::path_touches_attachment_views(&canon)
+                    });
+                if touches_view_in_cmd {
+                    return Some(block(
+                        "Attachment view files are isolated per session and cannot be accessed through shell commands.",
+                    ));
+                }
+            }
+
+            // 2. For every path argument (Read, Write, Edit, Grep, Glob, etc.), canonicalize via
+            //    nearest existing ancestor so `..` traversal and symlinks targeting
+            //    `attachments/view` are caught and rejected; compare the extracted 16-hex hash
+            //    against `own_hash` rather than raw case-sensitive substrings.
+            for p in &view_paths {
+                let canonical = canonicalize_nearest_ancestor(Path::new(p));
+                let touches = agentchat_policy::path_touches_attachment_views(p)
+                    || agentchat_policy::path_touches_attachment_views(&canonical);
+                if !touches {
+                    continue;
+                }
                 if !is_read {
                     return Some(block(
                         "Attachment view files are read-only and cannot be modified or executed.",
                     ));
                 }
-                let own_hash = crate::attachments::index::endpoint_view_hash(endpoint);
-                let own_posix = format!("/view/{own_hash}/");
-                let own_win = format!("\\view\\{own_hash}\\");
-                let any_foreign = view_paths.iter().any(|p| {
-                    agentchat_policy::is_attachment_view_path(p)
-                        && !p.contains(&own_posix)
-                        && !p.contains(&own_win)
-                });
-                if any_foreign {
+                // Reject `..` traversal, symlinks escaping/entering views, directory-level
+                // Grep/Glob over `attachments/view`, or any foreign session's `<hash>`.
+                let raw_ok = agentchat_policy::is_attachment_view_path(p);
+                let canon_hash = agentchat_policy::attachment_view_endpoint_hash(&canonical);
+                let raw_hash = agentchat_policy::attachment_view_endpoint_hash(p);
+                if !raw_ok
+                    || canon_hash.as_deref() != Some(own_hash.as_str())
+                    || raw_hash.as_deref() != Some(own_hash.as_str())
+                {
                     return Some(block(
                         "Attachment view files are isolated per session and cannot be read from another session.",
                     ));
                 }
             }
         }
-        // Clear any same-turn `peer_widening_fences` on a fresh human `UserPromptSubmit` even
-        // when no `ConfinedTurn` is active (e.g. human read a peer attachment during a clean turn).
+        // Clear any same-turn `peer_widening_fences` and persistent `peer_influenced_endpoints`
+        // on a fresh verified human `UserPromptSubmit` even when no `ConfinedTurn` is active.
         if is_prompt && !not_a_takeover {
-            let prompt_is_human =
-                crate::human_turn::extract_prompt_input(payload).is_none_or(|t| {
-                    !matches!(
-                        classify_prompt(&t),
-                        PromptClass::AgentChatWake | PromptClass::MachineNotification
-                    )
-                });
-            if prompt_is_human {
+            let prompt_class =
+                crate::human_turn::extract_prompt_input(payload).map(|t| classify_prompt(&t));
+            let clears_widening = prompt_class.is_none_or(|c| {
+                !matches!(
+                    c,
+                    PromptClass::AgentChatWake | PromptClass::MachineNotification
+                )
+            });
+            if clears_widening {
                 self.clear_peer_widening_fence(endpoint);
+            }
+            if prompt_class.is_none_or(|c| c == PromptClass::Human) {
+                self.clear_peer_influenced(endpoint);
             }
         }
         let turn = self.confined_turn(endpoint)?;
@@ -3995,6 +4107,11 @@ impl Engine {
                 return None;
             }
             self.clear_peer_widening_fence(endpoint);
+            let is_human_prompt = crate::human_turn::extract_prompt_input(payload)
+                .is_none_or(|t| classify_prompt(&t) == PromptClass::Human);
+            if is_human_prompt {
+                self.clear_peer_influenced(endpoint);
+            }
             self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                 .await;
             return None;
@@ -4011,13 +4128,17 @@ impl Engine {
         {
             match turn.user_input_hash {
                 Some(prev_hash) if prev_hash != cur_hash => {
-                    let takes_over = match classify_prompt(input_text) {
+                    let class = classify_prompt(input_text);
+                    let takes_over = match class {
                         PromptClass::Human => true,
                         PromptClass::AutomationRelay => turn.phase == ConfinePhase::Cooling,
                         PromptClass::AgentChatWake | PromptClass::MachineNotification => false,
                     };
                     if takes_over {
                         self.clear_peer_widening_fence(endpoint);
+                        if class == PromptClass::Human {
+                            self.clear_peer_influenced(endpoint);
+                        }
                         self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                             .await;
                         return None;
@@ -4052,6 +4173,12 @@ impl Engine {
                     self.persist_confined_turns().await;
                 } else {
                     self.clear_peer_widening_fence(endpoint);
+                    if current_input
+                        .as_deref()
+                        .is_some_and(|t| classify_prompt(t) == PromptClass::Human)
+                    {
+                        self.clear_peer_influenced(endpoint);
+                    }
                     self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                         .await;
                 }

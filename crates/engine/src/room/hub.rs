@@ -2669,7 +2669,7 @@ impl Engine {
             .members
             .get(&bridge.asker_grant)
             .is_some_and(|m| super::roster::member_attachments_capable(&self.state(), m));
-        let (bridged_text, bridged_attachments) =
+        let (bridged_text, mut bridged_attachments) =
             if !reply.attachments.is_empty() && !asker_can_attach {
                 (
                     crate::attachments::append_legacy_omitted_notice(
@@ -2681,6 +2681,46 @@ impl Engine {
             } else {
                 (d.sanitized_text.clone(), reply.attachments.clone())
             };
+        let (relayed_cleared, relay_delivery) = if bridge.private && !bridged_attachments.is_empty()
+        {
+            let sender_local = room_snapshot
+                .members
+                .get(&bridge.target_grant)
+                .is_some_and(|m| m.local_pair);
+            let asker_local = room_snapshot
+                .members
+                .get(&bridge.asker_grant)
+                .is_some_and(|m| m.local_pair);
+            match self
+                .relay_private_attachments_to_member(
+                    &bridged_attachments,
+                    sender_local,
+                    &bridge.asker_grant,
+                    asker_local,
+                )
+                .await
+            {
+                Ok(Some((new_refs, new_cleared))) => {
+                    bridged_attachments = new_refs;
+                    (new_cleared, None)
+                }
+                Ok(None) => (Vec::new(), Some(delivery)),
+                Err(crate::EngineError::Forbidden(_) | crate::EngineError::Invalid(_)) => {
+                    let closed = self.state().mark_relay_terminal(
+                        task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                    );
+                    if let Some(bridge) = closed {
+                        self.settle_closed_relay(&bridge).await;
+                    }
+                    return Some(true);
+                }
+                Err(_) => return Some(false),
+            }
+        } else {
+            (Vec::new(), Some(delivery))
+        };
         let bridged_reply = EnvelopeBody {
             thread: bridge.thread.clone(),
             task: wire_asker_task,
@@ -2702,8 +2742,8 @@ impl Engine {
                 &bridge.asker_grant,
                 bridged_reply,
                 false,
-                &[],
-                Some(delivery),
+                &relayed_cleared,
+                relay_delivery,
             )
             .await
         {

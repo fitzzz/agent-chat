@@ -975,9 +975,19 @@ pub struct State {
     pub attachment_jobs: BTreeMap<TaskId, crate::attachments::jobs::PendingUploadJob>,
     /// Active background upload tasks currently running (prevents duplicate concurrent uploads).
     pub active_upload_jobs: BTreeSet<TaskId>,
+    /// Single-flight in-flight inbound attachment downloads keyed by local `AttachmentId`
+    /// (prevents concurrent duplicate fetches and decouples download completion from the 8 s
+    /// grace timeout — Opus P0-3).
+    pub in_flight_attachment_fetches:
+        BTreeMap<agentchat_protocol::AttachmentId, Arc<tokio::sync::Notify>>,
     /// Timestamp of the last peer content released to each endpoint (for hookless 900 s quiet
     /// window in `policy::attach::attach_scope`).
     pub last_peer_content_at: BTreeMap<EndpointId, Timestamp>,
+    /// Endpoints that have received peer content or run a peer turn since the last verified
+    /// human prompt (`UserPromptSubmit` / `agy` new human input). Persisted across daemon
+    /// restarts in `SecretStore("agentchat/peer-influenced-v1")` and NEVER cleared on `Stop`,
+    /// turn release, or cooling (Opus P0-1).
+    pub peer_influenced_endpoints: BTreeSet<EndpointId>,
     /// Rate-limiter for 60 s-spaced `SessionConnect` cap refreshes before refusing stale 1:1 caps.
     pub attach_caps_refresh_at: BTreeMap<GrantId, Timestamp>,
     /// Outbound attachment send summaries keyed by ticket `TaskId`.
@@ -1294,21 +1304,135 @@ impl Engine {
         Ok(())
     }
 
-    /// Arms the per-endpoint post-peer mode-widening fence (`FIX-C1`) and records
+    /// Arms the per-endpoint post-peer mode-widening fence (`FIX-C1`), marks the endpoint as
+    /// peer-influenced until a verified human prompt (Opus P0-1), and records
     /// `last_peer_content_at` for hookless attachment quiet-window enforcement (`ICR ATTACH-001`).
     pub(crate) fn arm_peer_widening_fence(&self, endpoint: &EndpointId) {
         let now = self.now();
-        let mut st = self.state();
-        st.peer_widening_fences.insert(endpoint.clone(), now);
-        st.last_peer_content_at.insert(endpoint.clone(), now);
+        let newly_influenced = {
+            let mut st = self.state();
+            st.peer_widening_fences.insert(endpoint.clone(), now);
+            st.last_peer_content_at.insert(endpoint.clone(), now);
+            st.peer_influenced_endpoints.insert(endpoint.clone())
+        };
+        if newly_influenced {
+            self.spawn_persist_peer_influenced();
+        }
     }
 
-    /// Arms the mode-widening fence when untrusted `PeerOrigin::Peer` items (excluding
-    /// daemon-authored notices) are returned to an `McpShim` endpoint.
-    pub(crate) fn arm_peer_widening_fence_for_items(&self, caller: &Caller, items: &[InboxItem]) {
-        if caller.kind != ClientKind::McpShim {
+    /// Marks `endpoint` as peer-influenced until a verified human prompt arrives (persisted across
+    /// daemon restarts; NEVER cleared on `Stop` or turn release).
+    pub(crate) fn mark_peer_influenced(&self, endpoint: &EndpointId) {
+        let now = self.now();
+        let newly_influenced = {
+            let mut st = self.state();
+            st.last_peer_content_at.insert(endpoint.clone(), now);
+            st.peer_influenced_endpoints.insert(endpoint.clone())
+        };
+        if newly_influenced {
+            self.spawn_persist_peer_influenced();
+        }
+    }
+
+    /// Clears `endpoint`'s persistent peer-influenced marker on a verified human prompt.
+    pub(crate) fn clear_peer_influenced(&self, endpoint: &EndpointId) {
+        let removed = self.state().peer_influenced_endpoints.remove(endpoint);
+        if removed {
+            self.spawn_persist_peer_influenced();
+        }
+    }
+
+    /// `true` if `endpoint` has received peer content or run a peer turn since the last verified
+    /// human prompt.
+    #[must_use]
+    pub(crate) fn is_peer_influenced(&self, endpoint: &EndpointId) -> bool {
+        self.state().peer_influenced_endpoints.contains(endpoint)
+    }
+
+    pub(crate) fn spawn_persist_peer_influenced(&self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.clone();
+            self.inner.tasks.spawn(async move {
+                engine.persist_peer_influenced_endpoints().await;
+            });
+        }
+    }
+
+    /// Loads persisted `peer_influenced_endpoints` from `SecretStore("agentchat/peer-influenced-v1")`.
+    pub(crate) async fn load_peer_influenced_endpoints(&self) {
+        #[derive(serde::Deserialize)]
+        struct StoredPeerInfluenced {
+            #[serde(default)]
+            endpoints: BTreeSet<EndpointId>,
+            #[serde(default)]
+            owner_participant: Option<ParticipantId>,
+            #[serde(default)]
+            server_url: Option<String>,
+        }
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<StoredPeerInfluenced>(
+                crate::attachments::index::PEER_INFLUENCED_KEY,
+                crate::attachments::index::PEER_INFLUENCED_AAD,
+            )
+            .await
+        };
+        let Some(stored) = loaded else {
+            return;
+        };
+        let me = self.me();
+        let current_server = self.state().server_url.clone();
+        if stored
+            .owner_participant
+            .as_ref()
+            .is_some_and(|p| p != &me.participant)
+        {
             return;
         }
+        if let (Some(a), Some(b)) = (&stored.server_url, &current_server)
+            && a != b
+        {
+            return;
+        }
+        self.state()
+            .peer_influenced_endpoints
+            .extend(stored.endpoints);
+    }
+
+    /// Persists `peer_influenced_endpoints` to `SecretStore("agentchat/peer-influenced-v1")`.
+    pub(crate) async fn persist_peer_influenced_endpoints(&self) {
+        #[derive(serde::Serialize)]
+        struct StoredPeerInfluenced {
+            endpoints: BTreeSet<EndpointId>,
+            owner_participant: Option<ParticipantId>,
+            server_url: Option<String>,
+        }
+        let snapshot = {
+            let me = self.me();
+            let st = self.state();
+            StoredPeerInfluenced {
+                endpoints: st.peer_influenced_endpoints.clone(),
+                owner_participant: Some(me.participant),
+                server_url: st.server_url.clone(),
+            }
+        };
+        let _guard = self.inner.secrets_lock.lock().await;
+        if let Err(err) = self
+            .put_encrypted_secret(
+                crate::attachments::index::PEER_INFLUENCED_KEY,
+                crate::attachments::index::PEER_INFLUENCED_AAD,
+                &snapshot,
+            )
+            .await
+        {
+            tracing::warn!(target: "agentchat::attachments", %err, "failed to persist peer-influenced endpoints");
+        }
+    }
+
+    /// Arms the mode-widening fence and persistent peer-influenced marker when untrusted
+    /// `PeerOrigin::Peer` items (excluding daemon-authored notices) are returned to an
+    /// endpoint-bound caller.
+    pub(crate) fn arm_peer_widening_fence_for_items(&self, caller: &Caller, items: &[InboxItem]) {
         let Some(ep) = caller.endpoint.as_ref() else {
             return;
         };
@@ -1316,24 +1440,32 @@ impl Engine {
             item.source == PeerOrigin::Peer && item.item_kind != Some(InboxItemKind::DaemonNotice)
         });
         if has_peer_content {
-            self.arm_peer_widening_fence(ep);
+            if caller.kind == ClientKind::McpShim {
+                self.arm_peer_widening_fence(ep);
+            } else {
+                self.mark_peer_influenced(ep);
+            }
         }
     }
 
-    /// Arms the mode-widening fence when untrusted `PeerOrigin::Peer` reply text is returned to an
-    /// `McpShim` endpoint via `ask(wait_s)`, `ticket_status`, or `mcp.wait`.
+    /// Arms the mode-widening fence and persistent peer-influenced marker when untrusted
+    /// `PeerOrigin::Peer` reply text is returned to an endpoint-bound caller via `ask(wait_s)`,
+    /// `ticket_status`, or `mcp.wait`.
     pub(crate) fn arm_peer_widening_fence_for_reply(
         &self,
         caller: &Caller,
         has_reply: bool,
         source: PeerOrigin,
     ) {
-        if caller.kind == ClientKind::McpShim
-            && has_reply
+        if has_reply
             && source == PeerOrigin::Peer
             && let Some(ep) = caller.endpoint.as_ref()
         {
-            self.arm_peer_widening_fence(ep);
+            if caller.kind == ClientKind::McpShim {
+                self.arm_peer_widening_fence(ep);
+            } else {
+                self.mark_peer_influenced(ep);
+            }
         }
     }
 
