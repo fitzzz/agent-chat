@@ -63,15 +63,15 @@ pub fn routes(route: &mut Router) {
                 .put("/blobs/{id}/parts/{n}", blobs::put_part)
                 .middleware((
                     LimitBody::bytes(BLOB_PART_MAX_BYTES),
-                    Timeout::after(2.minutes()),
+                    Timeout::after(10.minutes()),
                 ));
             route
                 .post("/blobs/{id}/complete", blobs::complete)
-                .middleware(Timeout::after(2.minutes()));
+                .middleware(Timeout::after(5.minutes()));
             route.get("/blobs/{id}", blobs::show);
             route
                 .get("/blobs/{id}/parts/{n}", blobs::get_part)
-                .middleware(Timeout::after(2.minutes()));
+                .middleware(Timeout::after(10.minutes()));
             route.post("/blobs/{id}/ack", blobs::ack);
             route.delete("/blobs/{id}", blobs::delete);
         });

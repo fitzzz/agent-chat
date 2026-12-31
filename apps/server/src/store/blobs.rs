@@ -1,8 +1,12 @@
-//! Blind encrypted blob metadata persistence (`blobs`, `blob_parts`, `blob_recipients`) and
-//! `laravel::storage` object backend (`LocalDisk` default / `LaravelCloudDisk` on Laravel Cloud).
+//! Blind encrypted blob metadata persistence (`blobs`, `blob_parts`, `blob_recipients`,
+//! `blob_deletions`) and `laravel::storage` object backend (`LocalDisk` default /
+//! `LaravelCloudDisk` on Laravel Cloud).
 //!
 //! Enforces Law L7 (Server Blindness): stores ONLY opaque `bl_` IDs, SHA-256 fetch verifier,
-//! ciphertext sizes/digests, cohort references, and per-recipient ack timestamps.
+//! ciphertext sizes/digests, per-upload part nonces, cohort references, per-recipient ack
+//! timestamps, and durable storage deletion tombstones.
+
+use std::collections::HashMap;
 
 use agentchat_protocol::BlobId;
 use agentchat_server_contract::{BlobStatus, BlobStoreInfo};
@@ -15,7 +19,7 @@ use crate::domain::limits::{
     BLOB_INCOMPLETE_TTL_S, BLOB_MAX_SEALED_BYTES, BLOB_PART_MAX_BYTES, BLOB_QUOTA_BYTES_PER_DEVICE,
     BLOB_QUOTA_BYTES_PER_GRANT, BLOB_TTL_S,
 };
-use crate::domain::{now_ms, to_ts};
+use crate::domain::{now_ms, secrets, to_ts};
 
 /// Application singleton wrapping the configured encrypted blob storage disk (`None` when
 /// disabled via `AGENTCHAT_BLOBS=off`).
@@ -105,38 +109,270 @@ pub fn blob_dir(public_id: &str) -> String {
     format!("blobs/{public_id}")
 }
 
-/// Safe storage object key for a single encrypted part of a validated `bl_` public ID.
-#[must_use]
-pub fn part_key(public_id: &str, part_index: u32) -> String {
-    format!("blobs/{public_id}/{part_index:06}.part")
+/// Generates a unique 20-char lowercase hex nonce (`80 bits` CSPRNG) for an immutable part upload.
+pub fn generate_part_nonce() -> laravel::Result<String> {
+    Ok(hex::encode(secrets::random_bytes10()?))
 }
 
-/// Deletes all stored part objects for `public_ids` on `disk`, logging any transient I/O errors
-/// without aborting already-committed database changes.
-pub async fn delete_storage_on_disk(disk: &Disk, public_ids: &[String]) {
-    for public_id in public_ids {
-        if let Err(error) = disk.delete_directory(&blob_dir(public_id)).await {
-            tracing::warn!(%error, blob = %public_id, "failed deleting blob storage directory");
+/// Safe immutable storage object key for a single encrypted part upload of a validated `bl_`
+/// public ID. Including `part_nonce` prevents concurrent/late `PUT` requests from ever overwriting
+/// a winning part object on either `LocalDisk` or S3/R2.
+#[must_use]
+pub fn part_key(public_id: &str, part_index: u32, part_nonce: &str) -> String {
+    format!("blobs/{public_id}/{part_index:06}_{part_nonce}.part")
+}
+
+/// A durable storage deletion tombstone recorded inside the same DB transaction that deletes a
+/// `blobs` row (or enqueued when cleaning up a losing/errored part object fails transiently).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingBlobDeletion {
+    pub id: i64,
+    pub public_id: String,
+    pub part_keys: Vec<String>,
+    pub delete_dir: bool,
+}
+
+#[derive(Clone, Debug, db::FromRow)]
+struct BlobDeletionRow {
+    id: i64,
+    public_id: String,
+    part_keys: String,
+    delete_dir: bool,
+}
+
+impl From<BlobDeletionRow> for PendingBlobDeletion {
+    fn from(row: BlobDeletionRow) -> Self {
+        let part_keys = serde_json::from_str::<Vec<String>>(&row.part_keys).unwrap_or_default();
+        Self {
+            id: row.id,
+            public_id: row.public_id,
+            part_keys,
+            delete_dir: row.delete_dir,
         }
     }
 }
 
-/// Resolves `BlobStorage` from the active Laravel application context and purges storage objects
-/// for `public_ids` (no-op if empty or blob storage is disabled).
-pub async fn delete_storage_for_public_ids(public_ids: &[String]) {
-    if public_ids.is_empty() {
+#[derive(Clone, Debug, db::FromRow)]
+struct BlobPublicIdRow {
+    id: i64,
+    public_id: String,
+}
+
+#[derive(Clone, Debug, db::FromRow)]
+struct BlobPartKeyRow {
+    blob_id: i64,
+    part_index: i32,
+    part_nonce: String,
+}
+
+/// Captures exact `part_keys` for `blob_ids`, deletes those `blobs` rows (cascading `blob_parts`
+/// and `blob_recipients`), and inserts durable `blob_deletions` tombstones inside the SAME
+/// database transaction.
+async fn enqueue_deletions_and_delete_blobs_in_tx(
+    blob_ids: &[i64],
+    now: i64,
+) -> laravel::Result<Vec<PendingBlobDeletion>> {
+    if blob_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_ids = blob_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    let blobs_to_delete =
+        db::query!("SELECT id, public_id FROM blobs WHERE id IN ({...unique_ids}) ORDER BY id")
+            .select_as::<BlobPublicIdRow>()
+            .await?;
+    if blobs_to_delete.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let part_rows = db::query!(
+        "SELECT blob_id, part_index, part_nonce FROM blob_parts \
+         WHERE blob_id IN ({...unique_ids}) ORDER BY blob_id, part_index"
+    )
+    .select_as::<BlobPartKeyRow>()
+    .await?;
+
+    let mut parts_by_blob: HashMap<i64, Vec<(u32, String)>> = HashMap::new();
+    for row in part_rows {
+        if let Ok(idx) = u32::try_from(row.part_index) {
+            parts_by_blob
+                .entry(row.blob_id)
+                .or_default()
+                .push((idx, row.part_nonce));
+        }
+    }
+
+    let actual_ids: Vec<i64> = blobs_to_delete.iter().map(|b| b.id).collect();
+    db::query!("DELETE FROM blobs WHERE id IN ({...actual_ids})")
+        .delete()
+        .await?;
+
+    let delete_dir = true;
+    let mut pending = Vec::with_capacity(blobs_to_delete.len());
+    for row in blobs_to_delete {
+        let part_keys: Vec<String> = parts_by_blob
+            .remove(&row.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(idx, nonce)| part_key(&row.public_id, idx, &nonce))
+            .collect();
+        let part_keys_json = serde_json::to_string(&part_keys).unwrap_or_else(|_| "[]".to_owned());
+        let public_id = &row.public_id;
+        let deletion_id = db::query!(
+            "INSERT INTO blob_deletions \
+             (public_id, part_keys, delete_dir, created_at, attempts, last_error_at) \
+             VALUES ({public_id}, {part_keys_json}, {delete_dir}, {now}, 0, NULL) \
+             RETURNING id"
+        )
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::abort_with(500, "inserted blob_deletions row vanished"))?;
+        pending.push(PendingBlobDeletion {
+            id: deletion_id,
+            public_id: row.public_id,
+            part_keys,
+            delete_dir,
+        });
+    }
+    Ok(pending)
+}
+
+/// Records a durable single-object deletion tombstone when cleaning up a losing or errored
+/// `put_part` temporary object fails transiently. `delete_dir` is `false` so retries never touch
+/// the active blob's winning parts.
+pub async fn enqueue_orphan_key_deletion(public_id: &str, key: &str) -> laravel::Result<()> {
+    let now = now_ms();
+    let part_keys_json = serde_json::to_string(&[key]).unwrap_or_else(|_| "[]".to_owned());
+    let delete_dir = false;
+    db::query!(
+        "INSERT INTO blob_deletions \
+         (public_id, part_keys, delete_dir, created_at, attempts, last_error_at) \
+         VALUES ({public_id}, {part_keys_json}, {delete_dir}, {now}, 1, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+/// Deletes stored part objects for `pending` tombstones on `disk`, removing each `blob_deletions`
+/// row only after every listed key (and directory when `delete_dir = true`) is confirmed deleted
+/// or already `NotFound`. Transient failures are logged loudly and retained for `mailbox:prune`.
+pub async fn process_blob_deletions_on_disk(disk: &Disk, pending: &[PendingBlobDeletion]) -> u64 {
+    let mut cleared = 0u64;
+    for item in pending {
+        let mut failed_error: Option<String> = None;
+        for key in &item.part_keys {
+            match disk.delete(key).await {
+                Ok(()) => {}
+                Err(error) if error.is::<laravel::storage::NotFound>() => {}
+                Err(error) => {
+                    failed_error = Some(format!("delete `{key}`: {error}"));
+                    break;
+                }
+            }
+        }
+        if failed_error.is_none() && item.delete_dir {
+            let dir = blob_dir(&item.public_id);
+            match disk.delete_directory(&dir).await {
+                Ok(()) => {}
+                Err(error) if error.is::<laravel::storage::NotFound>() => {}
+                Err(error) => {
+                    failed_error = Some(format!("delete_directory `{dir}`: {error}"));
+                }
+            }
+        }
+
+        let deletion_id = item.id;
+        if let Some(error) = failed_error {
+            tracing::error!(
+                deletion_id,
+                blob = %item.public_id,
+                %error,
+                "failed deleting encrypted blob storage object; tombstone retained for retry"
+            );
+            let now = now_ms();
+            if let Err(db_err) = db::query!(
+                "UPDATE blob_deletions SET attempts = attempts + 1, last_error_at = {now} \
+                 WHERE id = {deletion_id}"
+            )
+            .update()
+            .await
+            {
+                tracing::error!(
+                    deletion_id,
+                    blob = %item.public_id,
+                    error = %db_err,
+                    "failed updating blob_deletions retry metadata"
+                );
+            }
+        } else if let Err(db_err) =
+            db::query!("DELETE FROM blob_deletions WHERE id = {deletion_id}")
+                .delete()
+                .await
+        {
+            tracing::error!(
+                deletion_id,
+                blob = %item.public_id,
+                error = %db_err,
+                "failed removing completed blob_deletions tombstone"
+            );
+        } else {
+            cleared = cleared.saturating_add(1);
+        }
+    }
+    cleared
+}
+
+/// Resolves `BlobStorage` from the active Laravel application context and processes `pending`
+/// storage deletion tombstones (leaving rows intact for `mailbox:prune` on any transient error).
+pub async fn process_blob_deletions(pending: &[PendingBlobDeletion]) {
+    if pending.is_empty() {
         return;
     }
     match laravel::resolve::<BlobStorage>().await {
         Ok(storage) => {
             if let Some(disk) = storage.disk() {
-                delete_storage_on_disk(disk, public_ids).await;
+                let _ = process_blob_deletions_on_disk(disk, pending).await;
             }
         }
         Err(error) => {
-            tracing::warn!(%error, "could not resolve BlobStorage to purge deleted blobs");
+            tracing::error!(
+                %error,
+                count = pending.len(),
+                "could not resolve BlobStorage to purge deleted blobs; tombstones retained for retry"
+            );
         }
     }
+}
+
+/// Retries all durable `blob_deletions` tombstones against the configured `BlobStorage` disk.
+/// Returns the number of tombstones confirmed deleted and removed.
+pub async fn retry_pending_deletions() -> laravel::Result<u64> {
+    let rows =
+        db::query!("SELECT id, public_id, part_keys, delete_dir FROM blob_deletions ORDER BY id")
+            .select_as::<BlobDeletionRow>()
+            .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let pending: Vec<PendingBlobDeletion> = rows.into_iter().map(Into::into).collect();
+    let storage = match laravel::resolve::<BlobStorage>().await {
+        Ok(storage) => storage,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                count = pending.len(),
+                "could not resolve BlobStorage to retry pending blob deletions"
+            );
+            return Ok(0);
+        }
+    };
+    let Some(disk) = storage.disk() else {
+        return Ok(0);
+    };
+    Ok(process_blob_deletions_on_disk(disk, &pending).await)
 }
 
 #[derive(Clone, Debug, db::FromRow)]
@@ -219,6 +455,7 @@ pub struct BlobPartRow {
     pub part_index: i32,
     pub sealed_bytes: i32,
     pub part_sha256_hex: String,
+    pub part_nonce: String,
     pub created_at: i64,
 }
 
@@ -229,6 +466,7 @@ pub struct NewBlob<'a> {
     pub grant_id: i64,
     pub shared_session_id: i64,
     pub group_cohort: bool,
+    pub is_host: bool,
     pub expect_host_ack: bool,
     pub fetch_verifier_hex: &'a str,
     pub sealed_bytes: i64,
@@ -246,6 +484,8 @@ pub enum CreateBlobOutcome {
     Existing(BlobRow, Vec<u32>),
     Conflict,
     QuotaExceeded,
+    NoActiveRecipients,
+    Unauthorized,
 }
 
 pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<BlobRow>> {
@@ -284,7 +524,7 @@ pub async fn uploaded_part_indices(blob_id: i64) -> laravel::Result<Vec<u32>> {
 
 pub async fn list_parts(blob_id: i64) -> laravel::Result<Vec<BlobPartRow>> {
     db::query!(
-        "SELECT blob_id, part_index, sealed_bytes, part_sha256_hex, created_at \
+        "SELECT blob_id, part_index, sealed_bytes, part_sha256_hex, part_nonce, created_at \
          FROM blob_parts WHERE blob_id = {blob_id} ORDER BY part_index"
     )
     .select_as()
@@ -293,7 +533,7 @@ pub async fn list_parts(blob_id: i64) -> laravel::Result<Vec<BlobPartRow>> {
 
 pub async fn find_part(blob_id: i64, part_index: i32) -> laravel::Result<Option<BlobPartRow>> {
     db::query!(
-        "SELECT blob_id, part_index, sealed_bytes, part_sha256_hex, created_at \
+        "SELECT blob_id, part_index, sealed_bytes, part_sha256_hex, part_nonce, created_at \
          FROM blob_parts WHERE blob_id = {blob_id} AND part_index = {part_index}"
     )
     .select_one_as()
@@ -306,12 +546,20 @@ async fn recipient_grant_ids(blob_id: i64) -> laravel::Result<Vec<i64>> {
         .await
 }
 
-fn params_match(existing: &BlobRow, new: &NewBlob<'_>, existing_recipients: &[i64]) -> bool {
-    let mut expected_recipients = new.recipient_grant_ids.to_vec();
-    expected_recipients.sort_unstable();
-    expected_recipients.dedup();
+fn params_match(
+    existing: &BlobRow,
+    new: &NewBlob<'_>,
+    resolved_grant_id: i64,
+    existing_recipients: &[i64],
+    expected_recipients: &[i64],
+) -> bool {
+    let grant_matches = if new.group_cohort && new.is_host {
+        true
+    } else {
+        existing.grant_id == Some(resolved_grant_id)
+    };
     existing.uploader_device_id == new.uploader_device_id
-        && existing.grant_id == Some(new.grant_id)
+        && grant_matches
         && existing.shared_session_id == new.shared_session_id
         && existing.group_cohort == new.group_cohort
         && existing.expect_host_ack == new.expect_host_ack
@@ -321,7 +569,7 @@ fn params_match(existing: &BlobRow, new: &NewBlob<'_>, existing_recipients: &[i6
         && existing.part_count == new.part_count
         && existing.sealed_sha256_hex == new.sealed_sha256_hex
         && existing.delete_on_ack == new.delete_on_ack
-        && existing_recipients == expected_recipients.as_slice()
+        && existing_recipients == expected_recipients
 }
 
 /// Fast-path idempotency check before consuming rate-limit budget.
@@ -333,7 +581,18 @@ pub async fn check_existing_create(
         return Ok(None);
     };
     let existing_recipients = recipient_grant_ids(existing.id).await?;
-    if now < existing.expires_at && params_match(&existing, new, &existing_recipients) {
+    let mut expected_recipients = new.recipient_grant_ids.to_vec();
+    expected_recipients.sort_unstable();
+    expected_recipients.dedup();
+    if now < existing.expires_at
+        && params_match(
+            &existing,
+            new,
+            new.grant_id,
+            &existing_recipients,
+            &expected_recipients,
+        )
+    {
         let parts = uploaded_part_indices(existing.id).await?;
         Ok(Some(CreateBlobOutcome::Existing(existing, parts)))
     } else {
@@ -341,14 +600,16 @@ pub async fn check_existing_create(
     }
 }
 
-/// Atomically creates a new blob and its `blob_recipients` rows while enforcing per-device and
-/// per-grant active byte quotas, or returns idempotently on an exact retry.
+/// Atomically creates a new blob and its `blob_recipients` rows while locking candidate grants,
+/// revalidating/pruning revoked group cohort grants inside the transaction, and enforcing
+/// per-device and per-grant active byte quotas, or returns idempotently on an exact retry.
 pub async fn create_blob(new: &NewBlob<'_>) -> laravel::Result<CreateBlobOutcome> {
     let public_id = new.public_id;
     let uploader = new.uploader_device_id;
-    let grant_id = new.grant_id;
+    let initial_grant_id = new.grant_id;
     let session_id = new.shared_session_id;
     let group_cohort = new.group_cohort;
+    let is_host = new.is_host;
     let expect_host_ack = new.expect_host_ack;
     let verifier = new.fetch_verifier_hex;
     let sealed_bytes = new.sealed_bytes;
@@ -360,20 +621,86 @@ pub async fn create_blob(new: &NewBlob<'_>) -> laravel::Result<CreateBlobOutcome
     let max_device_bytes = BLOB_QUOTA_BYTES_PER_DEVICE;
     let max_grant_bytes = BLOB_QUOTA_BYTES_PER_GRANT;
 
+    let mut lock_grant_ids = Vec::with_capacity(new.recipient_grant_ids.len() + 1);
+    lock_grant_ids.push(initial_grant_id);
+    lock_grant_ids.extend_from_slice(new.recipient_grant_ids);
+    lock_grant_ids.sort_unstable();
+    lock_grant_ids.dedup();
+
     db::transaction(async |_tx| {
-        // Serialize concurrent creates per uploader device and grant.
+        // Serialize concurrent creates per uploader device and candidate grants (sorted order
+        // avoids lock inversion with grant revocation transactions).
         db::query!("UPDATE devices SET last_seen_at = last_seen_at WHERE id = {uploader}")
             .update()
             .await?;
-        db::query!("UPDATE grants SET muted = muted WHERE id = {grant_id}")
+        if !lock_grant_ids.is_empty() {
+            db::query!(
+                "UPDATE grants SET muted = muted WHERE id IN ({...lock_grant_ids})"
+            )
             .update()
             .await?;
+        }
 
         let now = now_ms();
+        let active_session = db::query!(
+            "SELECT COUNT(*) FROM shared_sessions WHERE id = {session_id} AND stopped_at IS NULL"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+        if active_session == 0 {
+            return Ok(CreateBlobOutcome::Unauthorized);
+        }
+
+        let (grant_id, live_recipients) = if group_cohort {
+            let active_cohort = active_group_grant_ids(session_id, now).await?;
+            if !is_host && !active_cohort.contains(&initial_grant_id) {
+                return Ok(CreateBlobOutcome::Unauthorized);
+            }
+            let mut filtered: Vec<i64> = new
+                .recipient_grant_ids
+                .iter()
+                .copied()
+                .filter(|id| active_cohort.contains(id))
+                .collect();
+            filtered.sort_unstable();
+            filtered.dedup();
+            if filtered.is_empty() && !expect_host_ack {
+                return Ok(CreateBlobOutcome::NoActiveRecipients);
+            }
+            let anchor = if is_host && !active_cohort.contains(&initial_grant_id) {
+                filtered[0]
+            } else {
+                initial_grant_id
+            };
+            (anchor, filtered)
+        } else {
+            let active_direct = db::query!(
+                "SELECT COUNT(*) FROM grants g \
+                 LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
+                 WHERE g.id = {initial_grant_id} \
+                   AND g.revoked_at IS NULL AND g.expires_at > {now} \
+                   AND (g.grantee_device_id IS NULL OR (gd.id IS NOT NULL AND gd.revoked_at IS NULL))"
+            )
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+            if active_direct == 0 {
+                return Ok(CreateBlobOutcome::Unauthorized);
+            }
+            (initial_grant_id, vec![initial_grant_id])
+        };
+
         if let Some(existing) = find_by_public_id(public_id).await? {
             let existing_recipients = recipient_grant_ids(existing.id).await?;
-            return if now < existing.expires_at && params_match(&existing, new, &existing_recipients)
-            {
+            return if now < existing.expires_at
+                && params_match(
+                    &existing,
+                    new,
+                    grant_id,
+                    &existing_recipients,
+                    &live_recipients,
+                ) {
                 let parts = uploaded_part_indices(existing.id).await?;
                 Ok(CreateBlobOutcome::Existing(existing, parts))
             } else {
@@ -402,10 +729,7 @@ pub async fn create_blob(new: &NewBlob<'_>) -> laravel::Result<CreateBlobOutcome
             return Ok(CreateBlobOutcome::QuotaExceeded);
         };
 
-        let mut recipients = new.recipient_grant_ids.to_vec();
-        recipients.sort_unstable();
-        recipients.dedup();
-        for recipient_grant_id in recipients {
+        for recipient_grant_id in live_recipients {
             db::query!(
                 "INSERT INTO blob_recipients (blob_id, grant_id, acked_at) \
                  VALUES ({blob_pk}, {recipient_grant_id}, NULL)"
@@ -471,13 +795,16 @@ pub enum RecordPartOutcome {
     NotFound,
 }
 
-/// Atomically records an uploaded blob part, verifying the blob is still active and incomplete.
+/// Atomically records an uploaded blob part with its immutable `part_nonce`, verifying the blob is
+/// still active and incomplete. Because each `PUT` writes to a request-unique key, losing
+/// concurrent `PUT`s never overwrite the winning object.
 pub async fn record_part(
     blob_id: i64,
     uploader_device_id: i64,
     part_index: i32,
     sealed_bytes: i32,
     part_sha256_hex: &str,
+    part_nonce: &str,
 ) -> laravel::Result<RecordPartOutcome> {
     let now = now_ms();
     db::transaction(async |_tx| {
@@ -510,38 +837,85 @@ pub async fn record_part(
             };
         }
         db::query!(
-            "INSERT INTO blob_parts (blob_id, part_index, sealed_bytes, part_sha256_hex, created_at) \
-             VALUES ({blob_id}, {part_index}, {sealed_bytes}, {part_sha256_hex}, {now})"
+            "INSERT INTO blob_parts \
+             (blob_id, part_index, sealed_bytes, part_sha256_hex, part_nonce, created_at) \
+             VALUES ({blob_id}, {part_index}, {sealed_bytes}, {part_sha256_hex}, {part_nonce}, {now}) \
+             ON CONFLICT(blob_id, part_index) DO NOTHING"
         )
         .insert()
         .await?;
-        Ok(RecordPartOutcome::Recorded)
+
+        let Some(winner) = find_part(blob_id, part_index).await? else {
+            return Ok(RecordPartOutcome::NotFound);
+        };
+        if winner.part_nonce == part_nonce {
+            Ok(RecordPartOutcome::Recorded)
+        } else if winner.part_sha256_hex == part_sha256_hex && winner.sealed_bytes == sealed_bytes {
+            Ok(RecordPartOutcome::AlreadyMatches)
+        } else {
+            Ok(RecordPartOutcome::Conflict)
+        }
     })
     .await
 }
 
-/// Marks a blob as completed (idempotent). Returns `None` if the blob vanished or expired.
+#[derive(Clone, Debug)]
+pub enum MarkCompletedOutcome {
+    Completed(BlobRow),
+    Incomplete,
+    NotFound,
+}
+
+/// Atomically marks a blob as completed under the blob row lock after confirming `blob_parts`
+/// matches the exact `verified_parts` (`(part_index, part_nonce)`) that were hashed and
+/// `COUNT(blob_parts) == part_count`.
 pub async fn mark_completed(
     blob_id: i64,
     uploader_device_id: i64,
-) -> laravel::Result<Option<BlobRow>> {
+    verified_parts: &[(i32, String)],
+) -> laravel::Result<MarkCompletedOutcome> {
     let now = now_ms();
     db::transaction(async |_tx| {
+        let locked = db::query!(
+            "UPDATE blobs SET expires_at = expires_at \
+             WHERE id = {blob_id} AND uploader_device_id = {uploader_device_id}"
+        )
+        .update()
+        .await?;
+        if locked == 0 {
+            return Ok(MarkCompletedOutcome::NotFound);
+        }
         let Some(blob) = find(blob_id).await? else {
-            return Ok(None);
+            return Ok(MarkCompletedOutcome::NotFound);
         };
-        if blob.uploader_device_id != uploader_device_id || now >= blob.expires_at {
-            return Ok(None);
+        if now >= blob.expires_at {
+            return Ok(MarkCompletedOutcome::NotFound);
         }
-        if blob.completed_at.is_none() {
-            db::query!(
-                "UPDATE blobs SET completed_at = {now} \
-                 WHERE id = {blob_id} AND completed_at IS NULL"
-            )
-            .update()
-            .await?;
+        if blob.completed_at.is_some() {
+            return Ok(MarkCompletedOutcome::Completed(blob));
         }
-        find(blob_id).await
+
+        let db_parts = list_parts(blob_id).await?;
+        let expected_count = usize::try_from(blob.part_count).unwrap_or(usize::MAX);
+        if db_parts.len() != expected_count || db_parts.len() != verified_parts.len() {
+            return Ok(MarkCompletedOutcome::Incomplete);
+        }
+        for (row, (idx, nonce)) in db_parts.iter().zip(verified_parts.iter()) {
+            if row.part_index != *idx || row.part_nonce != *nonce {
+                return Ok(MarkCompletedOutcome::Incomplete);
+            }
+        }
+
+        db::query!(
+            "UPDATE blobs SET completed_at = {now} \
+             WHERE id = {blob_id} AND completed_at IS NULL"
+        )
+        .update()
+        .await?;
+        match find(blob_id).await? {
+            Some(updated) => Ok(MarkCompletedOutcome::Completed(updated)),
+            None => Ok(MarkCompletedOutcome::NotFound),
+        }
     })
     .await
 }
@@ -565,17 +939,18 @@ async fn unacked_active_recipient_count_in_tx(blob_id: i64, now: i64) -> laravel
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AckOutcome {
-    /// Blob was acked and remains stored for remaining unacked recipients (or `delete_on_ack = false`).
+    /// Blob was acked and remains stored for remaining unacked recipients.
     Retained,
-    /// Zero active unacked recipients remained and `delete_on_ack = true`; DB row was deleted and
-    /// caller must purge storage objects for the returned `public_id`.
-    Deleted(String),
+    /// Zero active unacked recipients remained; DB row was deleted and a durable `blob_deletions`
+    /// tombstone was recorded in the same transaction for immediate post-commit storage purge.
+    Deleted(PendingBlobDeletion),
     /// Blob was not found (e.g. already deleted by a concurrent final ack).
     NotFound,
 }
 
-/// Records an ack for `blob_id` inside a transaction and immediately deletes the DB row when
-/// `delete_on_ack` is true and zero unacked active recipients remain.
+/// Records an ack for `blob_id` inside a transaction and immediately deletes the DB row (recording
+/// a durable `blob_deletions` tombstone in the same transaction) when `delete_on_ack` is true and
+/// zero unacked active recipients remain.
 pub async fn ack_and_maybe_delete(
     blob_id: i64,
     caller_device_id: i64,
@@ -635,10 +1010,11 @@ pub async fn ack_and_maybe_delete(
             let unacked_grants = unacked_active_recipient_count_in_tx(blob_id, now).await?;
             let host_pending = blob.expect_host_ack && !host_acked;
             if unacked_grants == 0 && !host_pending {
-                db::query!("DELETE FROM blobs WHERE id = {blob_id}")
-                    .delete()
-                    .await?;
-                return Ok(AckOutcome::Deleted(blob.public_id));
+                let mut pending = enqueue_deletions_and_delete_blobs_in_tx(&[blob_id], now).await?;
+                if let Some(tombstone) = pending.pop() {
+                    return Ok(AckOutcome::Deleted(tombstone));
+                }
+                return Ok(AckOutcome::NotFound);
             }
         }
 
@@ -647,11 +1023,13 @@ pub async fn ack_and_maybe_delete(
     .await
 }
 
-/// Uploader-initiated revoke (`DELETE /api/v1/blobs/{id}`). Returns `Some(public_id)` if deleted.
+/// Uploader-initiated revoke (`DELETE /api/v1/blobs/{id}`). Records a durable `blob_deletions`
+/// tombstone in the same transaction and returns it for immediate post-commit storage purge.
 pub async fn delete_by_uploader(
     public_id: &str,
     uploader_device_id: i64,
-) -> laravel::Result<Option<String>> {
+) -> laravel::Result<Option<PendingBlobDeletion>> {
+    let now = now_ms();
     db::transaction(async |_tx| {
         let Some(blob) = find_by_public_id(public_id).await? else {
             return Ok(None);
@@ -659,64 +1037,68 @@ pub async fn delete_by_uploader(
         if blob.uploader_device_id != uploader_device_id {
             return Ok(None);
         }
-        let id = blob.id;
-        let deleted = db::query!("DELETE FROM blobs WHERE id = {id}")
-            .delete()
-            .await?;
-        Ok((deleted > 0).then_some(blob.public_id))
+        let mut pending = enqueue_deletions_and_delete_blobs_in_tx(&[blob.id], now).await?;
+        Ok(pending.pop())
     })
     .await
 }
 
 #[derive(Clone, Debug, db::FromRow)]
-struct BlobCleanupRow {
+struct GroupBlobCleanupRow {
     id: i64,
-    public_id: String,
+    uploader_device_id: i64,
+    grant_id: Option<i64>,
+    session_device_id: i64,
     expect_host_ack: bool,
     host_acked_at: Option<i64>,
+    completed_at: Option<i64>,
     delete_on_ack: bool,
 }
 
 /// Cascade DB cleanup inside an existing transaction after `revoked_grant_ids` have been marked
 /// `revoked_at = now`:
 /// 1. Deletes all 1:1 (`group_cohort = FALSE`) blobs whose `grant_id` is in `revoked_grant_ids`.
-/// 2. Removes `blob_recipients` rows for `revoked_grant_ids` on group blobs and immediately
-///    deletes any group blob with `delete_on_ack = TRUE` that now has zero remaining active
-///    unacked recipients (including host ack when `expect_host_ack = TRUE`).
-///
-/// Returns the deleted blobs' `public_id`s so the caller purges their storage objects after commit.
+/// 2. Finds group blobs referencing any revoked grant via EITHER `blob_recipients.grant_id` OR
+///    `blobs.grant_id` (guest uploader's anchor grant). Removes revoked `blob_recipients` rows,
+///    clears unreachable `expect_host_ack` when a guest uploader's anchor grant was revoked, and
+///    immediately deletes any group blob with zero remaining active unacked recipients (or an
+///    uncompletable incomplete upload from the revoked guest).
+/// 3. Records durable `blob_deletions` tombstones in the same transaction and returns them for
+///    immediate post-commit storage removal.
 pub(crate) async fn cleanup_after_grants_revoked_in_tx(
     revoked_grant_ids: &[i64],
     now: i64,
-) -> laravel::Result<Vec<String>> {
+) -> laravel::Result<Vec<PendingBlobDeletion>> {
     if revoked_grant_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut deleted_public_ids = Vec::new();
+    let mut pending = Vec::new();
 
     // 1. Delete all 1:1 blobs anchored to any revoked grant.
-    let direct_blobs = db::query!(
-        "SELECT id, public_id, expect_host_ack, host_acked_at, delete_on_ack FROM blobs \
+    let direct_ids = db::query!(
+        "SELECT id FROM blobs \
          WHERE group_cohort = FALSE AND grant_id IN ({...revoked_grant_ids})"
     )
-    .select_as::<BlobCleanupRow>()
+    .select_as::<i64>()
     .await?;
-    if !direct_blobs.is_empty() {
-        let direct_ids: Vec<i64> = direct_blobs.iter().map(|b| b.id).collect();
-        db::query!("DELETE FROM blobs WHERE id IN ({...direct_ids})")
-            .delete()
-            .await?;
-        deleted_public_ids.extend(direct_blobs.into_iter().map(|b| b.public_id));
+    if !direct_ids.is_empty() {
+        pending.extend(enqueue_deletions_and_delete_blobs_in_tx(&direct_ids, now).await?);
     }
 
-    // 2. Find group blobs that referenced any revoked grant in `blob_recipients`.
+    // 2. Find group blobs that referenced any revoked grant in `blob_recipients` OR `blobs.grant_id`.
+    let revoked_a = revoked_grant_ids;
+    let revoked_b = revoked_grant_ids;
     let candidate_group_blobs = db::query!(
-        "SELECT DISTINCT b.id, b.public_id, b.expect_host_ack, b.host_acked_at, b.delete_on_ack \
+        "SELECT DISTINCT b.id, b.uploader_device_id, b.grant_id, \
+                s.device_id AS session_device_id, \
+                b.expect_host_ack, b.host_acked_at, b.completed_at, b.delete_on_ack \
          FROM blobs b \
-         JOIN blob_recipients br ON br.blob_id = b.id \
-         WHERE b.group_cohort = TRUE AND br.grant_id IN ({...revoked_grant_ids})"
+         JOIN shared_sessions s ON s.id = b.shared_session_id \
+         LEFT JOIN blob_recipients br ON br.blob_id = b.id \
+         WHERE b.group_cohort = TRUE \
+           AND (br.grant_id IN ({...revoked_a}) OR b.grant_id IN ({...revoked_b}))"
     )
-    .select_as::<BlobCleanupRow>()
+    .select_as::<GroupBlobCleanupRow>()
     .await?;
 
     // Remove the revoked grants' recipient rows so they no longer count as recipients.
@@ -726,81 +1108,76 @@ pub(crate) async fn cleanup_after_grants_revoked_in_tx(
 
     let mut group_ids_to_delete = Vec::new();
     for blob in candidate_group_blobs {
+        let guest_anchor_revoked = blob.uploader_device_id != blob.session_device_id
+            && blob
+                .grant_id
+                .is_some_and(|gid| revoked_grant_ids.contains(&gid));
+
+        if guest_anchor_revoked && blob.expect_host_ack && blob.host_acked_at.is_none() {
+            let blob_id = blob.id;
+            db::query!("UPDATE blobs SET expect_host_ack = FALSE WHERE id = {blob_id}")
+                .update()
+                .await?;
+        }
+
+        if guest_anchor_revoked && blob.completed_at.is_none() {
+            group_ids_to_delete.push(blob.id);
+            continue;
+        }
+
         if !blob.delete_on_ack {
             continue;
         }
         let unacked = unacked_active_recipient_count_in_tx(blob.id, now).await?;
-        let host_pending = blob.expect_host_ack && blob.host_acked_at.is_none();
+        let host_pending =
+            blob.expect_host_ack && blob.host_acked_at.is_none() && !guest_anchor_revoked;
         if unacked == 0 && !host_pending {
             group_ids_to_delete.push(blob.id);
-            deleted_public_ids.push(blob.public_id);
         }
     }
     if !group_ids_to_delete.is_empty() {
-        db::query!("DELETE FROM blobs WHERE id IN ({...group_ids_to_delete})")
-            .delete()
-            .await?;
+        pending.extend(enqueue_deletions_and_delete_blobs_in_tx(&group_ids_to_delete, now).await?);
     }
 
-    deleted_public_ids.sort();
-    deleted_public_ids.dedup();
-    Ok(deleted_public_ids)
+    Ok(pending)
 }
 
 /// Cascade DB cleanup inside an existing transaction when shared session(s) are stopped:
-/// deletes all blobs anchored to `session_ids` and returns their `public_id`s for post-commit
-/// storage removal.
+/// deletes all blobs anchored to `session_ids`, records durable `blob_deletions` tombstones, and
+/// returns them for immediate post-commit storage removal.
 pub(crate) async fn cleanup_for_sessions_in_tx(
     session_ids: &[i64],
-) -> laravel::Result<Vec<String>> {
+    now: i64,
+) -> laravel::Result<Vec<PendingBlobDeletion>> {
     if session_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = db::query!(
-        "SELECT id, public_id, expect_host_ack, host_acked_at, delete_on_ack \
-         FROM blobs WHERE shared_session_id IN ({...session_ids})"
-    )
-    .select_as::<BlobCleanupRow>()
-    .await?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    db::query!("DELETE FROM blobs WHERE id IN ({...ids})")
-        .delete()
+    let ids = db::query!("SELECT id FROM blobs WHERE shared_session_id IN ({...session_ids})")
+        .select_as::<i64>()
         .await?;
-    let mut out: Vec<String> = rows.into_iter().map(|r| r.public_id).collect();
-    out.sort();
-    out.dedup();
-    Ok(out)
+    enqueue_deletions_and_delete_blobs_in_tx(&ids, now).await
 }
 
 /// Sweeps expired blobs (`expires_at <= now`, 7-day ceiling) and stale incomplete uploads older
-/// than 24 h (`completed_at IS NULL AND created_at <= now - 24 h`) from DB and storage.
+/// than 24 h (`completed_at IS NULL AND created_at <= now - 24 h`) from DB into durable
+/// `blob_deletions` tombstones, then retries ALL pending `blob_deletions` tombstones on storage.
 pub async fn prune_expired_and_incomplete(now: i64) -> laravel::Result<u64> {
     let incomplete_ttl_ms = i64::try_from(BLOB_INCOMPLETE_TTL_S * 1_000).unwrap_or(86_400_000);
     let incomplete_cutoff = now.saturating_sub(incomplete_ttl_ms);
 
-    let deleted_public_ids = db::transaction(async |_tx| {
-        let expired = db::query!(
-            "SELECT id, public_id, expect_host_ack, host_acked_at, delete_on_ack FROM blobs \
+    let pruned_count = db::transaction(async |_tx| {
+        let expired_ids = db::query!(
+            "SELECT id FROM blobs \
              WHERE expires_at <= {now} \
                 OR (completed_at IS NULL AND created_at <= {incomplete_cutoff})"
         )
-        .select_as::<BlobCleanupRow>()
+        .select_as::<i64>()
         .await?;
-        if expired.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<i64> = expired.iter().map(|r| r.id).collect();
-        db::query!("DELETE FROM blobs WHERE id IN ({...ids})")
-            .delete()
-            .await?;
-        Ok(expired.into_iter().map(|r| r.public_id).collect::<Vec<_>>())
+        let pending = enqueue_deletions_and_delete_blobs_in_tx(&expired_ids, now).await?;
+        Ok(u64::try_from(pending.len()).unwrap_or(u64::MAX))
     })
     .await?;
 
-    let count = u64::try_from(deleted_public_ids.len()).unwrap_or(u64::MAX);
-    delete_storage_for_public_ids(&deleted_public_ids).await;
-    Ok(count)
+    let _ = retry_pending_deletions().await?;
+    Ok(pruned_count)
 }

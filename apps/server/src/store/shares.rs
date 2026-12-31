@@ -488,11 +488,9 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
         )
         .update()
         .await?;
-        let mut deleted_blobs = super::blobs::cleanup_for_sessions_in_tx(&[id]).await?;
+        let mut deleted_blobs = super::blobs::cleanup_for_sessions_in_tx(&[id], now).await?;
         deleted_blobs
             .extend(super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?);
-        deleted_blobs.sort();
-        deleted_blobs.dedup();
         super::settings::expire_pending_for_session(id).await?;
         let retired_grantee_devices =
             retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
@@ -507,17 +505,17 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
         ))
     })
     .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok(outcome)
 }
 
 /// Runs the per-device session/share/grant/blob teardown inside an existing database transaction.
-/// Returns the stop outcome plus deleted blob `public_id`s whose storage objects must be purged
-/// after commit.
+/// Returns the stop outcome plus durable `blob_deletions` tombstones whose storage objects must be
+/// purged after commit.
 pub(crate) async fn stop_all_for_device_in_tx(
     device_id: i64,
     now: i64,
-) -> laravel::Result<(StopOutcome, Vec<String>)> {
+) -> laravel::Result<(StopOutcome, Vec<super::blobs::PendingBlobDeletion>)> {
     let device_public: String = db::query!("SELECT public_id FROM devices WHERE id = {device_id}")
         .scalar::<String>()
         .await?
@@ -613,11 +611,10 @@ pub(crate) async fn stop_all_for_device_in_tx(
     )
     .update()
     .await?;
-    let mut deleted_blobs = super::blobs::cleanup_for_sessions_in_tx(&owned_session_ids).await?;
+    let mut deleted_blobs =
+        super::blobs::cleanup_for_sessions_in_tx(&owned_session_ids, now).await?;
     deleted_blobs
         .extend(super::blobs::cleanup_after_grants_revoked_in_tx(&revoked_grant_ids, now).await?);
-    deleted_blobs.sort();
-    deleted_blobs.dedup();
     let retired_grantee_devices =
         retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
     Ok((
@@ -638,7 +635,7 @@ pub async fn stop_all_for_device(device_id: i64) -> laravel::Result<StopOutcome>
     let (outcome, deleted_blobs) =
         laravel::db::transaction(async |_tx| stop_all_for_device_in_tx(device_id, now).await)
             .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok(outcome)
 }
 
@@ -958,7 +955,7 @@ pub async fn revoke_share(id: i64) -> laravel::Result<RevokeShareOutcome> {
         ))
     })
     .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok(outcome)
 }
 
@@ -1348,7 +1345,7 @@ pub async fn revoke_grant(grant_pk: i64) -> laravel::Result<RevokeGrantOutcome> 
         ))
     })
     .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok(outcome)
 }
 
@@ -1867,7 +1864,7 @@ pub async fn revoke_group_member(
         ))
     })
     .await?;
-    super::blobs::delete_storage_for_public_ids(&deleted_blobs).await;
+    super::blobs::process_blob_deletions(&deleted_blobs).await;
     Ok(outcome)
 }
 
